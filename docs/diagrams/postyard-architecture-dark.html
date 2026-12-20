@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>How mail moves through saasmail — dark</title>
+    <title>How mail moves through Postyard — dark</title>
     <link
       href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap"
       rel="stylesheet"
@@ -71,21 +71,21 @@
   </head>
   <body>
     <div class="frame">
-      <p class="eyebrow">Architecture · saasmail</p>
-      <h1>How mail moves through saasmail</h1>
+      <p class="eyebrow">Architecture · Postyard</p>
+      <h1>How mail moves through Postyard</h1>
 
       <svg
         viewBox="0 0 960 528"
         xmlns="http://www.w3.org/2000/svg"
         role="img"
-        aria-labelledby="saasmail-architecture-dark-title saasmail-architecture-dark-desc"
+        aria-labelledby="postyard-architecture-dark-title postyard-architecture-dark-desc"
       >
-        <title id="saasmail-architecture-dark-title">
-          How mail moves through saasmail
+        <title id="postyard-architecture-dark-title">
+          How mail moves through Postyard
         </title>
-        <desc id="saasmail-architecture-dark-desc">
+        <desc id="postyard-architecture-dark-desc">
           Inbound customer email arrives through Cloudflare Email Routing into a
-          single saasmail Worker, which keeps mail and contacts in D1,
+          single Postyard Worker, which keeps mail and contacts in D1,
           attachments in R2, and scheduled sequence steps in a Queue; replies
           leave through one outbound provider — Cloudflare Email Sending,
           Resend, Bavimail, or Postmark — and land back with the customer.
@@ -360,7 +360,7 @@
           MX · catch-all rule
         </text>
 
-        <!-- saasmail Worker (FOCAL) -->
+        <!-- Postyard Worker (FOCAL) -->
         <rect x="496" y="196" width="200" height="88" rx="6" fill="#0f1729" />
         <rect
           x="496"
@@ -402,7 +402,7 @@
           font-family="'Inter', sans-serif"
           text-anchor="middle"
         >
-          saasmail Worker
+          Postyard Worker
         </text>
         <text
           x="596"
@@ -683,7 +683,7 @@
           font-family="'Geist Mono', monospace"
           letter-spacing="0.06em"
         >
-          SAASMAIL WORKER
+          POSTYARD WORKER
         </text>
 
         <rect
