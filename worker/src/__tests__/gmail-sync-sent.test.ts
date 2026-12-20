@@ -445,7 +445,7 @@ describe("syncAccount — mirroring the Sent folder", () => {
     ).toBe(true);
   });
 
-  it("mirrors a SENT message we did not send from saasmail", async () => {
+  it("mirrors a SENT message we did not send from Postyard", async () => {
     await seedAccount();
     await seedInbox();
     await seedPerson("jane@example.com");
