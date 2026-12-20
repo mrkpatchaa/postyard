@@ -461,7 +461,7 @@ describe("EventSource push: disconnects, races and the query budget", () => {
     const counted = instrumentedD1();
     const { text, elapsedMs } = await runWithChangeEveryTick(
       new Request("http://localhost/jmap/eventsource/?types=*&ping=0", {
-        headers: { Cookie: `saasmail.session_token=${token}.${signature}` },
+        headers: { Cookie: `postyard.session_token=${token}.${signature}` },
       }),
       {
         ...env,
@@ -796,7 +796,7 @@ describe("EventSource push: the auth instance each connect builds", () => {
       token,
       (env as any).BETTER_AUTH_SECRET as string,
     );
-    return `saasmail.session_token=${token}.${signature}`;
+    return `postyard.session_token=${token}.${signature}`;
   }
 
   /**

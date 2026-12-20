@@ -811,7 +811,7 @@ describe("the mail_export queue message", () => {
     const retried: (number | undefined)[] = [];
     return {
       batch: {
-        queue: "saasmail-sequence-emails",
+        queue: "postyard-sequence-emails",
         messages: [
           {
             id: "0",
@@ -872,7 +872,7 @@ describe("the mail_export queue message", () => {
     }));
     await handleQueueBatch(
       {
-        queue: "saasmail-sequence-emails",
+        queue: "postyard-sequence-emails",
         messages,
         ackAll: () => {},
         retryAll: () => {},
