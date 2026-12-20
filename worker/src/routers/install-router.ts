@@ -3,7 +3,7 @@ import { drizzle } from "drizzle-orm/d1";
 import { eq } from "drizzle-orm";
 import { schema } from "../db/schema";
 
-/** Public: what `yarn saasmail install` reads to recognise an existing installation. Never the nonce. */
+/** Public: what `yarn postyard install` reads to recognise an existing installation. Never the nonce. */
 export const installRouter = new Hono<{ Bindings: CloudflareBindings }>();
 
 function installationIdOf(raw: string | undefined): string | null {
