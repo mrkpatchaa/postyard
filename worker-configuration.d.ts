@@ -27,6 +27,8 @@ declare namespace Cloudflare {
 		VAPID_PUBLIC_KEY: "";
 		VAPID_SUBJECT: "mailto:admin@<your-domain>";
 		/** Written by `yarn postyard install`: JSON `{ installationId, ownershipNonce }`. Empty when not installed by the installer. */
+		POSTYARD_INSTALLATION: "";
+		POSTYARD_VERSION: "";
 		SAASMAIL_INSTALLATION: "";
 		SAASMAIL_VERSION: "";
 		/** Secret: set via `wrangler secret put VAPID_PRIVATE_KEY`. Not emitted by `wrangler types`; added manually. */

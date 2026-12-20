@@ -49,8 +49,9 @@ export function moveLegacyState(m: StateMove): string {
     );
   let backup = `${m.from}.bak`;
   for (let n = 2; existsSync(backup); n++) backup = `${m.from}.bak-${n}`;
+  // Back up first: if the copy fails, nothing has moved yet.
+  cpSync(m.from, backup, { recursive: true, preserveTimestamps: true });
   renameSync(m.from, m.to);
-  cpSync(m.to, backup, { recursive: true, preserveTimestamps: true });
   return backup;
 }
 
