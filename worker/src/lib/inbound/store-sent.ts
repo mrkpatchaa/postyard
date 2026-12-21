@@ -1,5 +1,5 @@
 import type { DrizzleD1Database } from "drizzle-orm/d1";
-import { and, eq, getTableColumns, sql, type SQL } from "drizzle-orm";
+import { and, eq, getTableColumns, is, sql, SQL } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { people } from "../../db/people.schema";
 import { sentEmails } from "../../db/sent-emails.schema";
@@ -206,8 +206,19 @@ function selectUnlessMessageIdStored(
 ): SQL {
   const values = Object.entries(getTableColumns(sentEmails)).map(
     ([key, column]) => {
-      const value = row[key as keyof typeof row] ?? column.default ?? null;
-      return sql.param(value, column);
+      const given = row[key as keyof typeof row];
+      // Only literal defaults can be filled in here: a `$defaultFn` or an SQL
+      // default would be written as NULL, so a schema change that adds one
+      // must set the value in the row instead.
+      if (
+        given === undefined &&
+        (column.defaultFn !== undefined || is(column.default, SQL))
+      ) {
+        throw new Error(
+          `sent_emails.${column.name} needs a value: its default cannot be used in INSERT … SELECT`,
+        );
+      }
+      return sql.param(given ?? column.default ?? null, column);
     },
   );
   return sql`SELECT ${sql.join(values, sql`, `)} WHERE NOT EXISTS (
