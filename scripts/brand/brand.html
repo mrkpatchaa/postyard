@@ -158,6 +158,52 @@
       alt=""
     />
 
+    <!-- Push badge: Android keeps only the alpha channel, so the mark is white on
+         transparent, the unlit cells fainter, the envelope cut out of the lit one. -->
+    <svg
+      data-out="public/favicon/badge-96x96.png"
+      viewBox="0 0 100 100"
+      width="96"
+      height="96"
+      aria-hidden="true"
+    >
+      <defs>
+        <mask id="badge-envelope">
+          <rect width="100" height="100" fill="#fff" />
+          <g
+            fill="none"
+            stroke="#000"
+            stroke-width="3.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <rect x="75" y="78" width="16" height="11" rx="1.5" />
+            <path d="M76.5 80 83 84.5l6.5-4.5" />
+          </g>
+        </mask>
+      </defs>
+      <g fill="#fff">
+        <g opacity="0.45">
+          <rect x="4" y="4" width="26" height="26" rx="6" />
+          <rect x="37" y="4" width="26" height="26" rx="6" />
+          <rect x="70" y="4" width="26" height="26" rx="6" />
+          <rect x="4" y="37" width="26" height="26" rx="6" />
+          <rect x="37" y="37" width="26" height="26" rx="6" />
+          <rect x="70" y="37" width="26" height="26" rx="6" />
+          <rect x="4" y="70" width="26" height="26" rx="6" />
+          <rect x="37" y="70" width="26" height="26" rx="6" />
+        </g>
+        <rect
+          x="70"
+          y="70"
+          width="26"
+          height="26"
+          rx="6"
+          mask="url(#badge-envelope)"
+        />
+      </g>
+    </svg>
+
     <svg width="0" height="0" style="position: absolute" aria-hidden="true">
       <defs>
         <g id="grid" transform="translate(8 8) scale(0.84)">

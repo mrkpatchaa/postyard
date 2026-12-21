@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **New logo.** Postyard's mark is a grid of inboxes with the newest one lit, next to a lowercase "postyard" in JetBrains Mono. The favicon, the home-screen icons, the link-preview image (now `/og-image.png`; `/og-image.svg` is gone), `postyard-logo.png` and the mark in the sidebar and sign-in screens all use it; in the app the mark takes the theme's accent colour. The brand name in the sidebar and sign-in screens is now lowercase JetBrains Mono instead of uppercase Inter Tight. An instance that ships its own `public/postyard-logo.png` keeps it.
 
+### Fixed
+
+- **Push-notification icons.** Notifications showed the wide `postyard-logo.png`, squeezed into a square, as both icon and status-bar badge. They now use the square app icon (`public/favicon/android-chrome-192x192.png`) and a new white badge (`public/favicon/badge-96x96.png`). An instance that replaced `postyard-logo.png` to brand its notifications now replaces `android-chrome-192x192.png` instead.
+
 ## [1.0.0] - 2026-12-21
 
 ### Upgrading: the project is now Postyard
