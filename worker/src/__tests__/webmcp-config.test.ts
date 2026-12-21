@@ -47,7 +47,7 @@ describe("GET /api/config webmcpEnabled", () => {
 
 // The SPA catch-all (`app.all("*")` in `worker/src/index.ts`) is supposed to
 // attach `Permissions-Policy: tools=(self)` to HTML document responses. That
-// can't be exercised end-to-end here: vitest-pool-workers runs against an
+// can't be exercised end-to-end here: vitest-plugin runs against an
 // empty `dist/client` directory (see `wrangler.jsonc.ci`, which the CI
 // workflow copies over `wrangler.jsonc`, plus a `mkdir -p dist/client` step —
 // there's no built SPA for the ASSETS binding to serve), so `GET /` returns a

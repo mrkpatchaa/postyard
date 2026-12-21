@@ -123,7 +123,7 @@ type WebhookResult = { ok: boolean; status?: number; error?: string };
 /**
  * Awaitable single POST. Never throws; returns a delivery result.
  * `fetchImpl` is injectable so tests don't have to mutate the global `fetch`
- * (which leaks across the parallel vitest-pool-workers isolates).
+ * (which leaks across the parallel vitest-plugin isolates).
  */
 export async function sendWebhook(
   config: WebhookTarget,

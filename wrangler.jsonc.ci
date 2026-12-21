@@ -1,6 +1,6 @@
 {
   // CI-only wrangler config. Used by .github/workflows/test.yml to satisfy
-  // vitest-pool-workers, which requires a wrangler.jsonc to be present.
+  // vitest-plugin, which requires a wrangler.jsonc to be present.
   // Values here are placeholders sufficient for unit tests — not for deploy.
   "name": "postyard",
   "main": "worker/src/index.ts",

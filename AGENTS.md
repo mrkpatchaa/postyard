@@ -30,7 +30,7 @@ there and link it from the index rather than growing `README.md`.
 
 ### Local `yarn test` prerequisites
 
-Vitest uses `@cloudflare/vitest-pool-workers`, which requires a present `wrangler.jsonc` (gitignored) and `dist/client/`. Match CI:
+Vitest uses `@cloudflare/vitest-plugin`, which requires a present `wrangler.jsonc` (gitignored) and `dist/client/`. Match CI:
 
 ```bash
 cp wrangler.jsonc.ci wrangler.jsonc

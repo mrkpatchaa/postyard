@@ -21,7 +21,7 @@ jobs:
           node-version: 22
           cache: yarn
       - run: yarn install --frozen-lockfile
-      - name: Seed wrangler.jsonc (gitignored; needed by vitest-pool-workers)
+      - name: Seed wrangler.jsonc (gitignored; needed by vitest-plugin)
         run: cp wrangler.jsonc.ci wrangler.jsonc
       - name: Create empty assets dir (referenced by wrangler.jsonc)
         run: mkdir -p dist/client
