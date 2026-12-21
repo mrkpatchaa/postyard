@@ -71,7 +71,7 @@ Your Cloudflare Workers configuration. `yarn postyard install` generates it from
   [prompt-injection check](agent.md#guard_model), on the agent's provider.
   Falls back to `TRIAGE_MODEL`, then `AGENT_MODEL`. Not a secret.
 
-To rebrand the UI, drop a replacement `public/postyard-logo.png` — it's used as both the favicon and the in-app logo. Replace it before or after `yarn postyard install`; the `/postyard-onboarding` skill can do it for you.
+To rebrand the icons, replace `public/favicon.svg` and the PNGs in `public/favicon/` (the browser tab and home-screen icons) and `public/postyard-logo.png` (the push-notification icon). The name in the app's sidebar and sign-in screens is the brand name in Settings. Replace the files before or after `yarn postyard install`; the `/postyard-onboarding` skill can swap the logo for you. Postyard's own images are rendered from `scripts/brand/brand.html` by `node scripts/brand/render.mjs`.
 
 ## .dev.vars
 

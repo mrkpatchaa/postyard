@@ -1,7 +1,8 @@
 import { Link, NavLink, useLocation } from "react-router-dom";
-import { Mail, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { useSession } from "@/lib/auth-client";
 import { useBranding } from "@/lib/branding";
+import { BrandMark } from "@/components/BrandMark";
 import {
   ADMIN_LINKS,
   MAIL_VIEWS,
@@ -73,7 +74,7 @@ export default function Rail({ drawer }: { drawer: boolean }) {
     >
       <Link to="/" className="snav-brand" title={brandName}>
         <span className="brand-mark" aria-hidden>
-          <Mail size={14} strokeWidth={2.4} />
+          <BrandMark size={16} />
         </span>
         <span className="brand-wordmark">{brandName}</span>
       </Link>

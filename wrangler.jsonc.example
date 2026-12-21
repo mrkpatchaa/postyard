@@ -121,8 +121,8 @@
     "TRUSTED_ORIGINS": "http://localhost:8080,http://localhost:8788,<your-deployed-url>",
 
     // Prefix for better-auth session cookies. Changing it on a running
-    // instance signs everyone out. Drop a replacement logo into
-    // public/postyard-logo.png to rebrand the favicon and in-app logo.
+    // instance signs everyone out. To rebrand the icons, replace
+    // public/favicon.svg, public/favicon/ and public/postyard-logo.png.
     "COOKIE_PREFIX": "postyard",
 
     // Drizzle SQL logging is disabled by default. Enabling it logs bound
