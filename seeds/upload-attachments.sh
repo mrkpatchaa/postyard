@@ -3,7 +3,7 @@
 # Uploads demo attachments to the local R2 bucket.
 set -e
 
-BUCKET=saasmail-attachments
+BUCKET=postyard-attachments
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 npx wrangler r2 object put "$BUCKET/attachments/e_0001/a_0000/screenshot.png" --file="$SCRIPT_DIR/attachments/screenshot.png" --local

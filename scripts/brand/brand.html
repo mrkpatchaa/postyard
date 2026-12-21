@@ -35,6 +35,8 @@
         color: #bfff00;
       }
       .ink {
+        box-sizing: border-box;
+        padding: 48px;
         background: #0a0a0a;
         display: flex;
         align-items: center;
@@ -43,7 +45,7 @@
     </style>
   </head>
   <body>
-    <!-- README hero and the default in-app logo: public/postyard-logo.png -->
+    <!-- README hero and push-notification icon: public/postyard-logo.png -->
     <div
       data-out="public/postyard-logo.png"
       class="ink"
@@ -121,7 +123,7 @@
     <div
       data-out="public/favicon/apple-touch-icon.png"
       class="ink"
-      style="width: 180px; height: 180px"
+      style="width: 180px; height: 180px; padding: 0"
     >
       <svg viewBox="0 0 100 100" width="180" height="180" aria-hidden="true">
         <use href="#grid" />
