@@ -1,5 +1,9 @@
 import { env, exports } from "cloudflare:workers";
-import { applyD1Migrations, type D1Migration } from "cloudflare:test";
+import {
+  applyD1Migrations,
+  introspectWorkflow,
+  type D1Migration,
+} from "cloudflare:test";
 import { createDb } from "../db/client";
 import { users } from "../db/auth.schema";
 import { sessions } from "../db/auth.schema";
@@ -338,4 +342,30 @@ export async function cleanDb() {
     db.prepare("PRAGMA defer_foreign_keys = ON"),
     ...tables.map((name) => db.prepare(`DELETE FROM "${name}"`)),
   ]);
+}
+
+/**
+ * Runs `fn` with the import Workflow intercepted: every job it starts stops
+ * at its first chunk instead of calling Gmail, and is awaited and disposed
+ * before this returns. A job left running outlives its test file and keeps
+ * the test pool from shutting down.
+ */
+export async function withImportJobs<T>(fn: () => Promise<T>): Promise<T> {
+  const introspector = await introspectWorkflow(env.GMAIL_BACKFILL);
+  try {
+    await introspector.modifyAll(async (m) => {
+      await m.disableSleeps();
+      await m.mockStepResult(
+        { name: "chunk 0" },
+        { status: "stopped", handled: 0, reason: "complete" },
+      );
+    });
+    const result = await fn();
+    for (const instance of await introspector.get()) {
+      await instance.waitForStatus("complete");
+    }
+    return result;
+  } finally {
+    await introspector.dispose();
+  }
 }

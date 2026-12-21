@@ -16,6 +16,7 @@ import { decryptSecret } from "../lib/crypto";
 import { signState, verifyState } from "../lib/gmail/state";
 import {
   getDb,
+  withImportJobs,
   applyMigrations,
   cleanDb,
   createTestUser,
@@ -379,9 +380,11 @@ describe("GET /api/admin/gmail/callback", () => {
     });
 
     const state = await signState(userId, KEY);
-    await authFetch(
-      `/api/admin/gmail/callback?code=abc&state=${encodeURIComponent(state)}`,
-      { apiKey, redirect: "manual" },
+    await withImportJobs(() =>
+      authFetch(
+        `/api/admin/gmail/callback?code=abc&state=${encodeURIComponent(state)}`,
+        { apiKey, redirect: "manual" },
+      ),
     );
 
     const [row] = await getDb().select().from(gmailAccounts);
