@@ -20,7 +20,7 @@ import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
 import { sequenceEmails } from "../db/sequence-emails.schema";
 import { encryptSecret } from "../lib/crypto";
 import { syncAccount } from "../lib/gmail/sync";
-import { getDb, applyMigrations, cleanDb } from "./helpers";
+import { getDb, applyMigrations, cleanDb, withoutTable } from "./helpers";
 
 const KEY = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 const CFG = { clientId: "cid", clientSecret: "csec", encryptionKey: KEY };
@@ -326,8 +326,7 @@ describe("syncAccount — mirroring the Sent folder", () => {
       },
     });
 
-    await env.DB.exec("DROP TABLE sequence_enrollments");
-    try {
+    await withoutTable("sequence_enrollments", async () => {
       const res = await sync();
       // Not counted as a failed message, and not left for a retry that can
       // never happen.
@@ -336,11 +335,7 @@ describe("syncAccount — mirroring the Sent folder", () => {
       const rows = await getDb().select().from(sentEmails);
       expect(rows).toHaveLength(1);
       expect(rows[0].gmailMessageId).toBe("m1");
-    } finally {
-      // Every statement is CREATE TABLE IF NOT EXISTS, so this just puts the
-      // dropped table back for the rest of the file.
-      await applyMigrations();
-    }
+    });
   });
 
   it("leaves sequences alone when the Sent message's recipient is unknown", async () => {

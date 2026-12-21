@@ -29,6 +29,7 @@ import {
 import {
   getDb,
   applyMigrations,
+  withoutTable,
   cleanDb,
   createTestUser,
   createTestPerson,
@@ -1124,10 +1125,9 @@ describe("ingestParsedEmail — a failure part-way through", () => {
     // guards the identical call for the identical reason; the inbound path
     // did not.
     //
-    // The failure is real, not mocked: dropping the table makes the cancel's
-    // own SELECT throw the way a genuine database fault would.
-    await env.DB.exec("DROP TABLE sequence_enrollments");
-    try {
+    // The failure is real, not mocked: with the table gone, the cancel's own
+    // SELECT throws the way a genuine database fault would.
+    await withoutTable("sequence_enrollments", async () => {
       const outcome = await ingest({
         from: "jane@example.com",
         to: "support@acme.dev",
@@ -1136,11 +1136,7 @@ describe("ingestParsedEmail — a failure part-way through", () => {
       });
       expect(outcome.status).toBe("stored");
       expect(await getDb().select().from(emails)).toHaveLength(1);
-    } finally {
-      // Every statement is CREATE TABLE IF NOT EXISTS, so this just puts the
-      // dropped table back for the rest of the file.
-      await applyMigrations();
-    }
+    });
   });
 
   it("does not count the person twice when the same message is retried", async () => {

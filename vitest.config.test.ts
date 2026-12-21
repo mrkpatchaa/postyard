@@ -1,7 +1,16 @@
 import { defineConfig } from "vitest/config";
-import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import {
+  cloudflareTest,
+  readD1Migrations,
+} from "@cloudflare/vitest-pool-workers";
 import path from "path";
 import { readdirSync } from "fs";
+
+// The real migrations, in order: `applyMigrations()` in
+// `worker/src/__tests__/helpers.ts` applies them to the test D1.
+const migrations = await readD1Migrations(
+  path.resolve(__dirname, "migrations"),
+);
 
 export default defineConfig({
   // A fixed build stamp for the Worker (the real one comes from
@@ -41,6 +50,7 @@ export default defineConfig({
       },
       miniflare: {
         bindings: {
+          TEST_MIGRATIONS: migrations,
           // `wrangler.jsonc` ships a `<your-deployed-url>` placeholder so new
           // clones don't accidentally send tests to a real deployment. Override
           // with a valid URL so BetterAuth initializes during tests.

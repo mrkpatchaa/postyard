@@ -5,8 +5,8 @@ import {
   createTestUser,
   authFetch,
   getDb,
+  withoutTable,
 } from "./helpers";
-import { env } from "cloudflare:workers";
 import { invitations } from "../db/invitations.schema";
 
 describe("invites router", () => {
@@ -156,8 +156,7 @@ describe("invites router", () => {
       // and a D1 error's message names the statement it was running, on a
       // path whose bound parameters are the credentials being registered.
       const invite = await createInvite();
-      await env.DB.prepare("DROP TABLE accounts").run();
-      try {
+      await withoutTable("accounts", async () => {
         const res = await authFetch("/api/invites/accept", {
           method: "POST",
           body: JSON.stringify({
@@ -175,9 +174,7 @@ describe("invites router", () => {
         expect(body.error).not.toMatch(/insert|select|sql|d1_error/i);
         // Still says what happened, in the visitor's terms.
         expect(body.error).toMatch(/try again/i);
-      } finally {
-        await applyMigrations();
-      }
+      });
     });
 
     it("forwards better-auth's own message for an address already registered", async () => {

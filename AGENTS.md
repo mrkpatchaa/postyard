@@ -80,7 +80,7 @@ Do **not** hand-author `migrations/*.sql` or edit `migrations/meta/_journal.json
 
 `yarn db:generate` needs a local D1 under `.wrangler/` (run `yarn dev` once, or e2e setup, if it says `D1 directory not found`).
 
-The test database schema in `worker/src/__tests__/helpers.ts` is hand-maintained. Every schema migration must update `applyMigrations()` there in the same change.
+Worker tests build their database from the real `migrations/*.sql` files: `applyMigrations()` in `worker/src/__tests__/helpers.ts` applies them in order and `cleanDb()` empties every table they create, so a new migration needs no test-side copy. A seed that breaks on a new constraint is a seed to fix, not a schema to loosen.
 
 Details: [`migrations/README.md`](./migrations/README.md). Apply with `yarn db:migrate:dev` / `yarn db:migrate:prod`.
 

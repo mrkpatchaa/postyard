@@ -1,6 +1,11 @@
-import { env } from "cloudflare:workers";
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
-import { applyMigrations, cleanDb, createTestUser, authFetch } from "./helpers";
+import {
+  applyMigrations,
+  cleanDb,
+  createTestUser,
+  authFetch,
+  withoutTable,
+} from "./helpers";
 
 describe("setup router", () => {
   beforeAll(async () => {
@@ -29,9 +34,7 @@ describe("setup router", () => {
     });
 
     it("tells operators to run production migrations when users table is missing", async () => {
-      await env.DB.exec("DROP TABLE users");
-
-      try {
+      await withoutTable("users", async () => {
         const res = await authFetch("/api/setup/status");
         expect(res.status).toBe(503);
         const data = (await res.json()) as {
@@ -45,9 +48,7 @@ describe("setup router", () => {
         expect(data.error).toBe(
           "Database migrations have not been applied yet. Run `yarn db:migrate:prod` to create the production D1 tables, or run `yarn postyard install --resume` to continue setup, then reload Postyard.",
         );
-      } finally {
-        await applyMigrations();
-      }
+      });
     });
   });
 
@@ -98,8 +99,7 @@ describe("setup router", () => {
       // writes to makes createUser throw a raw D1 error instead of its own
       // APIError, and a D1 error's message names the statement it was
       // running — whose bound parameters here are the credentials.
-      await env.DB.prepare("DROP TABLE accounts").run();
-      try {
+      await withoutTable("accounts", async () => {
         const res = await authFetch("/api/setup", {
           method: "POST",
           body: JSON.stringify({
@@ -116,9 +116,7 @@ describe("setup router", () => {
         expect(body.error).not.toMatch(/insert|select|sql|d1_error/i);
         // Still says what happened, in the visitor's terms.
         expect(body.error).toMatch(/try again/i);
-      } finally {
-        await applyMigrations();
-      }
+      });
     });
 
     it("rejects short password", async () => {
