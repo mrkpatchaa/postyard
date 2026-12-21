@@ -12,7 +12,7 @@
 // It creates the administrator "Postyard Demo" with a random password, switches the
 // account to dark mode, adds a newsletter and some automations, then saves each view.
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync } from "node:fs";
@@ -40,9 +40,12 @@ async function api(ctx, method, path, body) {
 
 /** The administrator, dark mode, a newsletter and a few automations. */
 async function prepare(ctx) {
-  let creds = existsSync(CREDS)
-    ? JSON.parse(readFileSync(CREDS, "utf8"))
-    : null;
+  let creds = null;
+  try {
+    creds = JSON.parse(readFileSync(CREDS, "utf8"));
+  } catch {
+    // No saved sign-in yet: set up the administrator below.
+  }
   const status = await api(ctx, "GET", "/api/setup/status");
   if (status.setupRequired) {
     creds = {
@@ -50,7 +53,7 @@ async function prepare(ctx) {
       password: randomBytes(18).toString("base64url"),
     };
     await api(ctx, "POST", "/api/setup", { name: "Postyard Demo", ...creds });
-    writeFileSync(CREDS, JSON.stringify(creds));
+    writeFileSync(CREDS, JSON.stringify(creds), { mode: 0o600 });
   } else if (!creds) {
     throw new Error(
       `setup is done but ${CREDS} is missing: start from an empty local database`,
