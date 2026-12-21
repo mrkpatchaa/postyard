@@ -71,7 +71,7 @@ Everything runs inside a single Cloudflare Worker — no separate mail server to
 
 ## Demo Video
 
-One person's mail across four inboxes in a single timeline, the table overview, the mailbox view with folders, automations, a newsletter campaign in the block editor, and a browser agent working through unread mail over WebMCP.
+One person's mail across four inboxes in a single timeline, the table overview, the mailbox view with folders, automations, a newsletter campaign in the block editor, and the Gmail- and Outlook-style layouts.
 
 https://github.com/user-attachments/assets/937d45e9-744e-461f-83fd-71e90a4c38b0
 

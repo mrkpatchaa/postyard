@@ -2444,7 +2444,7 @@ function renderUploadScript(attachments: Attachment[]): string {
   lines.push("# Uploads demo attachments to the local R2 bucket.");
   lines.push("set -e");
   lines.push("");
-  lines.push("BUCKET=saasmail-attachments");
+  lines.push("BUCKET=postyard-attachments");
   lines.push('SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"');
   lines.push("");
   // Dedupe by r2_key — same key shouldn't be uploaded twice. r2_keys are
