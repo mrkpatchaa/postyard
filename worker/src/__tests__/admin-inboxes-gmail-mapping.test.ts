@@ -16,6 +16,7 @@ import {
   createTestPerson,
   createTestUser,
   getDb,
+  withImportJobs,
 } from "./helpers";
 import { senderIdentities } from "../db/sender-identities.schema";
 import { gmailAccounts } from "../db/gmail-accounts.schema";
@@ -221,10 +222,12 @@ describe("admin inboxes router — Gmail mapping", () => {
     await seedGmailAccount({ backfillCompletedAt: null });
     stubSendAs({ addresses: ["a@x.com"] }, { emptyMailbox: true });
 
-    const res = await patchInbox(apiKey, "a@x.com", {
-      source: "gmail",
-      gmailAccountId: "acct-1",
-    });
+    const res = await withImportJobs(() =>
+      patchInbox(apiKey, "a@x.com", {
+        source: "gmail",
+        gmailAccountId: "acct-1",
+      }),
+    );
     expect(res.status).toBe(200);
 
     const [account] = await getDb()
