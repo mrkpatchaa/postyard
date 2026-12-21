@@ -1,8 +1,5 @@
 import { defineConfig } from "vitest/config";
-import {
-  cloudflareTest,
-  readD1Migrations,
-} from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-plugin";
 import path from "path";
 import { readdirSync } from "fs";
 
@@ -83,12 +80,6 @@ export default defineConfig({
   ],
   test: {
     globals: true,
-    // Print console output directly instead of sending it through Vitest. The
-    // Workers pool holds back a log made inside a Durable Object until the next
-    // message to Vitest, but a finished test file sends none until every log is
-    // acknowledged: a late log (NotificationsHub's "[push] deliver") then hangs
-    // the run forever, after all tests have passed.
-    disableConsoleIntercept: true,
     include: ["worker/src/__tests__/**/*.test.ts"],
     // Every test here boots a real workerd instance and talks to a real D1, and
     // CI runs the whole suite on a two-core runner. Vitest's 5s default is a

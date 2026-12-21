@@ -42,7 +42,7 @@ function makeSender(
 // throws "Illegal invocation" in the Workers runtime (see the constructor).
 // We deliberately do NOT unit-test the un-injected default path here, same
 // as PostmarkSender: exercising it makes a real outbound fetch, which the
-// vitest-pool-workers runtime blocks in a way that leaks across isolates.
+// vitest-plugin runtime blocks in a way that leaks across isolates.
 
 describe("toBase64Url", () => {
   it("substitutes - and _ for + and /, and strips padding", () => {

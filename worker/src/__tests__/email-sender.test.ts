@@ -555,7 +555,7 @@ describe("PostmarkSender", () => {
   // unbound global fetch invoked as a method reference (`this.fetchFn(...)`)
   // throws "Illegal invocation" in the Workers runtime (see the constructor).
   // We deliberately do NOT unit-test the un-injected default path here:
-  // exercising it makes a real outbound fetch, which the vitest-pool-workers
+  // exercising it makes a real outbound fetch, which the vitest-plugin
   // runtime blocks with a "Network connection lost" rejection that leaks across
   // isolates and fails unrelated tests. The binding is covered by production
   // verification instead.

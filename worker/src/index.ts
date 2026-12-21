@@ -439,7 +439,7 @@ app.doc("/doc", {
 // browser enables the WebMCP API for in-page AI agents. Other assets (JS,
 // CSS, images, etc.) pass through untouched. Exported (rather than inlined in
 // the handler below) so it can be unit-tested directly — the `ASSETS` binding
-// doesn't serve real files in the vitest-pool-workers test environment (the
+// doesn't serve real files in the vitest-plugin test environment (the
 // `dist/client` directory is empty there), so exercising this via an actual
 // `GET /` request isn't possible in tests.
 export function applyPermissionsPolicyToHtml(res: Response): Response {
