@@ -4,6 +4,11 @@ import { pushSubscriptions } from "../db/push-subscriptions.schema";
 import { sendPush, type PushPayload, type VapidConfig } from "../lib/web-push";
 import { pushBody } from "../lib/push-preview";
 
+// The app icon, and a white mark on transparent for the status-bar badge
+// (Android draws only the badge's alpha channel). Both from scripts/brand/.
+const PUSH_ICON = "/favicon/android-chrome-192x192.png";
+const PUSH_BADGE = "/favicon/badge-96x96.png";
+
 export class NotificationsHub implements DurableObject {
   ctx: DurableObjectState;
   env: CloudflareBindings;
@@ -102,8 +107,8 @@ export class NotificationsHub implements DurableObject {
           title: "Your export is ready",
           body: `Your export of ${payload.inbox} is ready to download.`,
           tag: `export:${payload.jobId}`,
-          icon: "/postyard-logo.png",
-          badge: "/postyard-logo.png",
+          icon: PUSH_ICON,
+          badge: PUSH_BADGE,
           data: { url: "/settings#data" },
         },
         sockets.length,
@@ -118,8 +123,8 @@ export class NotificationsHub implements DurableObject {
           title: "Your import is done",
           body: `${imported} ${imported === 1 ? "message" : "messages"} imported into ${payload.inbox}${skipped > 0 ? `, ${skipped} skipped` : ""}.`,
           tag: `import:${payload.jobId}`,
-          icon: "/postyard-logo.png",
-          badge: "/postyard-logo.png",
+          icon: PUSH_ICON,
+          badge: PUSH_BADGE,
           data: { url: "/settings#data" },
         },
         sockets.length,
@@ -165,8 +170,8 @@ export class NotificationsHub implements DurableObject {
       // Subject, then the first lines of the message, like a mail app.
       body: pushBody(payload.subject ?? "", payload.bodyPreview ?? ""),
       tag: `thread:${payload.threadId}`,
-      icon: "/postyard-logo.png",
-      badge: "/postyard-logo.png",
+      icon: PUSH_ICON,
+      badge: PUSH_BADGE,
       data: {
         url: `/inbox/${encodeURIComponent(payload.inbox)}/${payload.personId}`,
         threadId: payload.threadId,

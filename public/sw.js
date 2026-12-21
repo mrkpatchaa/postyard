@@ -13,8 +13,8 @@ self.addEventListener("push", (event) => {
   const options = {
     body: data.body || "",
     tag: data.tag,
-    icon: data.icon || "/postyard-logo.png",
-    badge: data.badge || "/postyard-logo.png",
+    icon: data.icon || "/favicon/android-chrome-192x192.png",
+    badge: data.badge || "/favicon/badge-96x96.png",
     data: data.data || {},
   };
   event.waitUntil(self.registration.showNotification(title, options));

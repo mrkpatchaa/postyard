@@ -42,7 +42,7 @@ Ask the inputs one at a time:
    - `none`: sending fails until a provider is configured.
 6. **Cookie prefix** (rarely changed; `--cookie-prefix`, default `postyard`): only for several deployments on sibling subdomains that must not share cookies.
 
-Optional: the logo. Postyard ships `public/postyard-logo.png` (the push-notification icon; the browser tab icon is `public/favicon.svg`, which this step leaves as it is). If they want their own, ask them to drag a PNG into the chat or say "skip", then `cp <their-file> public/postyard-logo.png` **before** the apply, since it is deployed with the worker. The npm package ships the default logo, so a custom one means a clone install (`yarn postyard install`). Wide logos (about 3:1 to 4:1, icon on the left) look best.
+Optional: the icon. Postyard ships `public/favicon/android-chrome-192x192.png` (the home-screen and push-notification icon; the browser tab icon is `public/favicon.svg`, which this step leaves as it is). If they want their own, ask them to drag a square PNG, at least 192×192, into the chat or say "skip", then `cp <their-file> public/favicon/android-chrome-192x192.png` **before** the apply, since it is deployed with the worker. The npm package ships the default icons, so a custom one means a clone install (`yarn postyard install`).
 
 ## Deployment
 
