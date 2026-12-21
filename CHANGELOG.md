@@ -321,6 +321,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Saving one setting of an inbox no longer reverts another setting an admin saved at the same moment.** `PATCH /api/admin/inboxes/{email}` now writes only the fields it was sent (the mapping as one), and its answer reports what is stored.
 - **Drafts and Undo Send no longer overwrite each other.** Opening a new message while another waited out its Undo Send delay brought back the message being sent; it now starts empty, and Undo still reopens the sent message. Once a message goes, its draft is removed only if no newer draft was saved in its place, so a draft written in the meantime is no longer deleted (default, Gmail and Outlook layouts).
 - **Gmail layout: switching a reply from Reply all to Reply drops the hidden Cc.** The Cc row disappeared but its recipients were still copied; switching back to Reply all brings them back.
 - **A quick reply that fails after you leave the conversation is kept.** In the chat view, a message whose delayed send failed after you closed its conversation was lost. It is now kept as a draft on that conversation, attachments included (attachments are kept until the tab is reloaded), and the error toast says so; an undone message to a contact with no earlier mail is kept the same way. Pressing Undo just as the undo window ends no longer reopens a message that is already being sent.
