@@ -11,9 +11,8 @@ permissions:
 jobs:
   vitest:
     runs-on: ubuntu-latest
-    # A full run takes 17-30 minutes. The worker suite sometimes finishes every
-    # file and then never exits; without a limit that holds a runner for
-    # GitHub's 6 hours and queues every other job behind it.
+    # A full run takes 17-30 minutes. Without a limit, a hung run holds a runner
+    # for GitHub's 6 hours and queues every other job behind it.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7

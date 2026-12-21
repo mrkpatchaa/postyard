@@ -347,8 +347,7 @@ export async function cleanDb() {
 /**
  * Runs `fn` with the import Workflow intercepted: every job it starts stops
  * at its first chunk instead of calling Gmail, and is awaited and disposed
- * before this returns. A job left running outlives its test file and keeps
- * the test pool from shutting down.
+ * before this returns, so no job outlives the test that started it.
  */
 export async function withImportJobs<T>(fn: () => Promise<T>): Promise<T> {
   const introspector = await introspectWorkflow(env.GMAIL_BACKFILL);
