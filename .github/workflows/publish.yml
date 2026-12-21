@@ -2,11 +2,14 @@ name: Publish
 
 # Publishes the npm package `postyard` when a release is published. Never runs on pull requests.
 # Two jobs: `build` installs dependencies, tests and packs with read-only permissions and no
-# OIDC token; `publish` only downloads the packed directory and runs `npm publish`, so no
+# OIDC token; `publish` only downloads the packed directory and runs `npm stage publish`, so no
 # dependency code ever runs where a publish token can be minted. Publishing uses npm trusted
-# publishing (OIDC): no npm token is stored. The package's trusted publisher on npmjs.com must be
-# mrkpatchaa/postyard, workflow publish.yml, with `npm publish` allowed. The owner sets that up on
-# npmjs.com before the first release; until then the publish job fails and nothing is published.
+# publishing (OIDC): no npm token is stored. The package's trusted publisher on npmjs.com is
+# mrkpatchaa/postyard, workflow publish.yml, with only `npm stage publish` allowed.
+# Staged publishing: the workflow only stages the version. It reaches npm users once a maintainer
+# approves it with 2FA, on the package's page on npmjs.com or with `npm stage approve <stage-id>`
+# (`npm stage list postyard` shows the id). A staged version that should not ship is removed with
+# `npm stage reject <stage-id>`; its version number stays taken.
 on:
   release:
     types: [published]
@@ -81,17 +84,24 @@ jobs:
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-      # Trusted publishing needs npm >= 11.5.1; Node 22 ships npm 10.
+      # Trusted publishing needs npm >= 11.5.1 and `npm stage` needs 11.19+; Node 22 ships npm 10.
       - run: npm install -g npm@11.21.0
       - uses: actions/download-artifact@v8
         with:
           name: npm-package
           path: build/npm
-      - name: Publish
+      - name: Stage the publish (a maintainer approves it on npmjs.com)
         env:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          # A prerelease goes to the `next` tag so `latest` stays on the last release.
+          # A prerelease goes to the `next` tag so `latest` stays on the last release. A staged
+          # version's tag cannot be changed later.
           tag=latest
           case "$VERSION" in *-*) tag=next ;; esac
-          npm publish ./build/npm --provenance --access public --tag "$tag" --ignore-scripts
+          npm stage publish ./build/npm --provenance --access public --tag "$tag" --ignore-scripts
+          echo "::notice::postyard@$VERSION is staged. Approve it on npmjs.com (or npm stage approve) to publish it."
+          {
+            echo "### postyard@$VERSION is staged, not yet published"
+            echo
+            echo "Approve it with 2FA on the package's page on npmjs.com, or run \`npm stage list postyard\` and \`npm stage approve <stage-id>\`."
+          } >> "$GITHUB_STEP_SUMMARY"
