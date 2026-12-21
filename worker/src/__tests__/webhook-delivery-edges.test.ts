@@ -29,7 +29,7 @@ import { sql } from "drizzle-orm";
 import { getWebhookConfig, recordFailure } from "../lib/webhook-config";
 import {
   buildWebhookPayload,
-  deliverWebhook,
+  recordReceivedWebhook,
   recordSendWebhook,
   runWebhookDelivery,
   sweepWebhookDeliveries,
@@ -77,7 +77,7 @@ describe("outbound delivery edges", () => {
     vi.unstubAllGlobals();
   });
 
-  it("pauses after 20 deliveries the consumer failed, once, cancels the next pending one, records no more, and still sends message.received", async () => {
+  it("pauses after 20 deliveries the consumer failed, once, cancels the next pending one, records no more, message.received included", async () => {
     await configureWebhook(["message.received", "message.sent"]);
     for (let i = 1; i <= 21; i += 1) await recordSent(`se-${i}`);
     expect(queue.sent).toHaveLength(21);
@@ -117,15 +117,10 @@ describe("outbound delivery edges", () => {
     expect(queue.sent).toEqual([]);
     expect(await deliveryRows()).toHaveLength(21);
 
-    // ...and message.received keeps its single inline attempt.
-    const inbound = scriptedFetch([200]);
-    vi.stubGlobal("fetch", inbound);
-    const waits: Promise<unknown>[] = [];
-    deliverWebhook(
+    // ...and neither does message.received.
+    await recordReceivedWebhook(
+      bindings,
       getDb(),
-      {
-        waitUntil: (p: Promise<unknown>) => waits.push(p),
-      } as unknown as ExecutionContext,
       buildWebhookPayload({
         emailId: "e-1",
         receivedAt: 1717459200,
@@ -140,8 +135,8 @@ describe("outbound delivery edges", () => {
         baseUrl: "https://mail.d.com",
       }),
     );
-    await Promise.all(waits);
-    expect(inbound).toHaveBeenCalledOnce();
+    expect(queue.sent).toEqual([]);
+    expect(await deliveryRows()).toHaveLength(21);
   });
 
   it("pauses after 20 failures in a row even when the earlier ones were pruned from the log", async () => {
