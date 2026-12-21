@@ -64,9 +64,9 @@ When you merge upstream:
    fork's side of `migrations/meta/_journal.json` and of every
    `migrations/meta/*_snapshot.json` exactly.
 2. Re-express the schema change with `yarn db:generate --name=<slug>` under
-   the fork's next number, check that the new file holds only upstream's
-   statements, and update `applyMigrations()` in
-   `worker/src/__tests__/helpers.ts` in the same commit.
+   the fork's next number, and check that the new file holds only upstream's
+   statements. The worker tests apply it with the other migrations, so
+   `yarn test` runs it.
 3. Add a row to the table below.
 
 | Upstream file                              | Fork file                            | Note                                                                                        |
