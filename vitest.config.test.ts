@@ -46,6 +46,10 @@ export default defineConfig({
         configPath: "./wrangler.jsonc",
       },
       miniflare: {
+        // Send to a queue nothing consumes: a test drives the consumer itself,
+        // and a message left by one test would otherwise be delivered during
+        // the next one and run on that test's rows.
+        queueProducers: { EMAIL_QUEUE: "test-unconsumed" },
         bindings: {
           TEST_MIGRATIONS: migrations,
           // `wrangler.jsonc` ships a `<your-deployed-url>` placeholder so new
