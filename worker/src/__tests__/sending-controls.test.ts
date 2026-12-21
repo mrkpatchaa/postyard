@@ -303,8 +303,11 @@ describe("pausing outbound sending", () => {
     expect(wait).toBeGreaterThan(0);
     expect(wait).toBeLessThanOrEqual(30);
 
-    // Both failed: no longer held, so the drain does not try them again.
-    expect(await drainHeldOutbox(bindings, sender)).toBe(wait);
+    // Both failed: no longer held, so the drain does not try them again. Only
+    // held-3 is left, and its countdown may have moved on by a second or more.
+    const later = await drainHeldOutbox(bindings, sender);
+    expect(later).toBeGreaterThan(0);
+    expect(later).toBeLessThanOrEqual(wait!);
     expect(calls).toHaveLength(2);
   });
 
