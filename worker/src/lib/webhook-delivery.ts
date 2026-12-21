@@ -370,7 +370,8 @@ function insertDelivery(
 
 /**
  * `message.received` for a stored inbound message: recorded and queued like
- * the send events, so it is retried, listed and counted toward the pause.
+ * the send events, so it is retried, listed and held while paused; its
+ * failures never count toward the pause (see `failDelivery`).
  * The body is `payload` plus its `deliveryId`, final from the start (no
  * freeze step). Nothing when the event is not wanted, while paused, or in
  * demo mode; a second call for the same email records nothing. Never throws.
@@ -635,7 +636,8 @@ async function finishDelivery(
 }
 
 /**
- * A final failure, counted toward the pause in the same transaction when
+ * A final failure, counted toward the pause (except a `message.received`
+ * delivery) in the same transaction when
  * this call made it: a D1 error leaves both undone (the row stays pending).
  */
 async function failDelivery(
@@ -652,13 +654,18 @@ async function failDelivery(
     guard,
     fields,
     now,
+    // A received message never counts toward the pause: whether a receiver
+    // accepts it can depend on its content, which the sender chooses, and
+    // the pause also stops the events about mail sent from here.
     (done) =>
       failureStatement(
         db,
         row.generation,
         { status: fields.lastStatus, error: fields.lastError },
         now,
-        done,
+        sql`${done} AND NOT EXISTS (SELECT 1 FROM webhook_deliveries AS wr
+                                    WHERE wr.id = ${row.id}
+                                      AND wr.event = 'message.received')`,
       ),
   );
   if (!finished) return false;

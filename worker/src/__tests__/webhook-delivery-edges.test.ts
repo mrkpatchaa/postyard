@@ -139,6 +139,45 @@ describe("outbound delivery edges", () => {
     expect(await deliveryRows()).toHaveLength(21);
   });
 
+  it("never pauses on failed message.received deliveries, whatever the receiver answers", async () => {
+    await configureWebhook(["message.received", "message.sent"]);
+    const received = (i: number) =>
+      buildWebhookPayload({
+        emailId: `e-${i}`,
+        receivedAt: 1717459200,
+        inbox: "support@postyard.test",
+        fromAddress: "stranger@example.com",
+        fromName: null,
+        subject: "Crafted",
+        bodyText: "content the receiver refuses",
+        conversationId: `conv-${i}`,
+        attachments: [],
+        auth: { spf: null, dkim: null, dmarc: null },
+        baseUrl: "https://mail.d.com",
+      });
+    for (let i = 1; i <= 25; i += 1) {
+      await recordReceivedWebhook(bindings, getDb(), received(i));
+    }
+    expect(queue.sent).toHaveLength(25);
+    const fetchImpl = scriptedFetch([400]);
+    for (const body of queue.sent) {
+      const msg = queueMessage(pointerOf(body));
+      await runWebhookDelivery(getDb(), bindings, msg, { fetchImpl });
+      expect(msg.ack).toHaveBeenCalledOnce();
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(25);
+    expect(
+      (await deliveryRows()).filter((r) => r.status === "failed"),
+    ).toHaveLength(25);
+
+    // Not paused: the events about sent mail still go out.
+    const cfg = await getWebhookConfig(getDb());
+    expect(cfg?.disabledAt).toBeNull();
+    queue.sent.length = 0;
+    await recordSent("se-after");
+    expect(queue.sent).toHaveLength(1);
+  });
+
   it("pauses after 20 failures in a row even when the earlier ones were pruned from the log", async () => {
     await configureWebhook(["message.sent"]);
     for (let i = 1; i <= 20; i += 1) await recordSent(`se-${i}`);
