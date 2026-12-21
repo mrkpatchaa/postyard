@@ -1,0 +1,187 @@
+<!doctype html>
+<!--
+  Source of the Postyard brand images. `node scripts/brand/render.mjs` opens this page in
+  Playwright's Chromium and saves each element with a data-out attribute as a PNG.
+  The mark is public/favicon.svg; the wordmark is JetBrains Mono 800, with "yard" in lime.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Postyard brand images</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@500&family=JetBrains+Mono:wght@500;800&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      body {
+        margin: 0;
+        padding: 20px;
+        background: transparent;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 20px;
+      }
+      .word {
+        font-family: "JetBrains Mono", monospace;
+        font-weight: 800;
+        letter-spacing: -0.04em;
+        line-height: 1;
+        color: #fff;
+      }
+      .word span {
+        color: #bfff00;
+      }
+      .ink {
+        background: #0a0a0a;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- README hero and the default in-app logo: public/postyard-logo.png -->
+    <div
+      data-out="public/postyard-logo.png"
+      class="ink"
+      style="width: 1296px; height: 440px; border-radius: 64px; gap: 56px"
+    >
+      <img src="../../public/favicon.svg" width="236" height="236" alt="" />
+      <div class="word" style="font-size: 172px">post<span>yard</span></div>
+    </div>
+
+    <!-- Link previews (og:image) and the GitHub social preview -->
+    <div
+      data-out="public/og-image.png"
+      class="ink"
+      style="width: 1200px; height: 630px; flex-direction: column; gap: 34px"
+    >
+      <div style="display: flex; align-items: center; gap: 36px">
+        <img src="../../public/favicon.svg" width="150" height="150" alt="" />
+        <div class="word" style="font-size: 120px">post<span>yard</span></div>
+      </div>
+      <div
+        style="
+          font-family: Inter, sans-serif;
+          font-weight: 500;
+          font-size: 34px;
+          color: #d4d4cf;
+        "
+      >
+        The centralized inbox for SaaS teams
+      </div>
+      <div
+        style="
+          font-family: &quot;JetBrains Mono&quot;, monospace;
+          font-weight: 500;
+          font-size: 19px;
+          letter-spacing: 0.16em;
+          color: #8a8a83;
+        "
+      >
+        SELF-HOSTED · CLOUDFLARE WORKERS · APACHE 2.0
+      </div>
+    </div>
+    <div
+      data-out="docs/brand/social-preview.png"
+      class="ink"
+      style="width: 1280px; height: 640px; flex-direction: column; gap: 34px"
+    >
+      <div style="display: flex; align-items: center; gap: 36px">
+        <img src="../../public/favicon.svg" width="150" height="150" alt="" />
+        <div class="word" style="font-size: 120px">post<span>yard</span></div>
+      </div>
+      <div
+        style="
+          font-family: Inter, sans-serif;
+          font-weight: 500;
+          font-size: 34px;
+          color: #d4d4cf;
+        "
+      >
+        The centralized inbox for SaaS teams
+      </div>
+      <div
+        style="
+          font-family: &quot;JetBrains Mono&quot;, monospace;
+          font-weight: 500;
+          font-size: 19px;
+          letter-spacing: 0.16em;
+          color: #8a8a83;
+        "
+      >
+        SELF-HOSTED · CLOUDFLARE WORKERS · APACHE 2.0
+      </div>
+    </div>
+
+    <!-- Icons. apple-touch-icon is square and opaque: iOS rounds the corners itself. -->
+    <div
+      data-out="public/favicon/apple-touch-icon.png"
+      class="ink"
+      style="width: 180px; height: 180px"
+    >
+      <svg viewBox="0 0 100 100" width="180" height="180" aria-hidden="true">
+        <use href="#grid" />
+      </svg>
+    </div>
+    <img
+      data-out="public/favicon/android-chrome-512x512.png"
+      src="../../public/favicon.svg"
+      width="512"
+      height="512"
+      alt=""
+    />
+    <img
+      data-out="public/favicon/android-chrome-192x192.png"
+      src="../../public/favicon.svg"
+      width="192"
+      height="192"
+      alt=""
+    />
+    <img
+      data-out="public/favicon/favicon-32x32.png"
+      src="../../public/favicon.svg"
+      width="32"
+      height="32"
+      alt=""
+    />
+    <img
+      data-out="public/favicon/favicon-16x16.png"
+      src="../../public/favicon.svg"
+      width="16"
+      height="16"
+      alt=""
+    />
+
+    <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+      <defs>
+        <g id="grid" transform="translate(8 8) scale(0.84)">
+          <g fill="#4a4a43">
+            <rect x="6" y="6" width="24" height="24" rx="6" />
+            <rect x="38" y="6" width="24" height="24" rx="6" />
+            <rect x="70" y="6" width="24" height="24" rx="6" />
+            <rect x="6" y="38" width="24" height="24" rx="6" />
+            <rect x="38" y="38" width="24" height="24" rx="6" />
+            <rect x="70" y="38" width="24" height="24" rx="6" />
+            <rect x="6" y="70" width="24" height="24" rx="6" />
+            <rect x="38" y="70" width="24" height="24" rx="6" />
+          </g>
+          <rect x="70" y="70" width="24" height="24" rx="6" fill="#bfff00" />
+          <g
+            fill="none"
+            stroke="#0a0a0a"
+            stroke-width="2.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <rect x="74" y="77" width="16" height="12" rx="1.5" />
+            <path d="M75.5 79 82 83l6.5-4" />
+          </g>
+        </g>
+      </defs>
+    </svg>
+  </body>
+</html>

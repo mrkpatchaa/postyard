@@ -1,13 +1,13 @@
-import { Mail } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useBranding } from "@/lib/branding";
+import { BrandMark } from "@/components/BrandMark";
 
 interface WordmarkProps {
   className?: string;
 }
 
 /**
- * Brand mark + uppercase wordmark (Inter Tight 900) for the auth and
+ * Brand mark + lowercase wordmark (JetBrains Mono 800) for the auth and
  * onboarding screens. Sits above the auth card on the navy chrome.
  */
 export function WordmarkLarge({ className }: WordmarkProps) {
@@ -15,7 +15,7 @@ export function WordmarkLarge({ className }: WordmarkProps) {
   return (
     <div className={cn("flex items-center justify-center gap-2.5", className)}>
       <span className="brand-mark !h-8 !w-8 !rounded-[9px]" aria-hidden>
-        <Mail size={16} strokeWidth={2.4} />
+        <BrandMark size={20} />
       </span>
       <span className="brand-wordmark !text-[21px]">{brandName}</span>
     </div>
@@ -28,7 +28,7 @@ export function WordmarkSmall({ className }: WordmarkProps) {
   return (
     <span className={cn("flex items-center gap-2", className)}>
       <span className="brand-mark" aria-hidden>
-        <Mail size={14} strokeWidth={2.4} />
+        <BrandMark size={16} />
       </span>
       <span className="brand-wordmark">{brandName}</span>
     </span>
