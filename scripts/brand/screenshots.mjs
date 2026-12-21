@@ -11,6 +11,9 @@
 //
 // It creates the administrator "Postyard Demo" with a random password, switches the
 // account to dark mode, adds a newsletter and some automations, then saves each view.
+// `mail-agent` runs the native agent on the dev server's Workers AI binding: real model
+// calls, a few cents, on the Cloudflare account wrangler is signed in to. The video
+// opens the conversation it leaves, so take the screenshots before the video.
 import { randomBytes } from "node:crypto";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -197,6 +200,87 @@ async function shot(page, name) {
   console.log(`wrote docs/screenshots/${name}.jpg`);
 }
 
+/**
+ * Stands in for a browser's WebMCP host: the page registers its tools here,
+ * and callTool() invokes them the way a connected agent would, so the Agent
+ * Plan tab and the activity feed render real tool calls on the demo data.
+ */
+function installModelContext() {
+  const tools = new Map();
+  window.__webmcpTools = tools;
+  Object.defineProperty(navigator, "modelContext", {
+    value: {
+      registerTool(descriptor, opts) {
+        tools.set(descriptor.name, descriptor);
+        opts?.signal?.addEventListener("abort", () => {
+          if (tools.get(descriptor.name) === descriptor) {
+            tools.delete(descriptor.name);
+          }
+        });
+      },
+    },
+  });
+}
+
+async function callTool(page, name, args) {
+  await page.waitForFunction((n) => window.__webmcpTools?.has(n), name);
+  const text = await page.evaluate(
+    async ([n, a]) => {
+      const result = await window.__webmcpTools.get(n).execute(a);
+      if (result?.isError) throw new Error(JSON.stringify(result));
+      return result?.content?.[0]?.text ?? "null";
+    },
+    [name, args],
+  );
+  await page.waitForTimeout(700);
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+/**
+ * Runs the summarize-unread playbook through the page's WebMCP tools on the
+ * Agent Plan tab, stopping after `readCount` contacts have been read.
+ */
+async function agentPlan(page, { readCount }) {
+  await page.goto(`${BASE}/?ui=default&view=agent-plan`);
+  await settle(page);
+  const rows = await callTool(page, "list_conversations", { unread: true });
+  const list = Array.isArray(rows)
+    ? rows
+    : (Object.values(rows).find(Array.isArray) ?? []);
+  const names = [
+    ...new Set(
+      list
+        .map((row) => row.name ?? row.contactName ?? row.displayName)
+        .filter(Boolean),
+    ),
+  ].slice(0, 4);
+  if (names.length <= readCount) {
+    throw new Error(`too few unread contacts: ${JSON.stringify(rows)}`);
+  }
+  const steps = [
+    "Find unread mail",
+    ...names.map((name) => `Read unread from ${name}`),
+    "Write summary",
+  ];
+  const plan = (doneCount) => ({
+    title: "Summarize all unread email",
+    steps: steps.map((label, i) => ({
+      label,
+      status: i < doneCount ? "done" : i === doneCount ? "active" : "pending",
+    })),
+  });
+  await callTool(page, "visualize_plan", plan(1));
+  for (const [i, name] of names.slice(0, readCount).entries()) {
+    await callTool(page, "search_emails", { q: name.split(" ")[0] });
+    await callTool(page, "visualize_plan", plan(i + 2));
+  }
+  await callTool(page, "search_emails", { q: names[readCount].split(" ")[0] });
+}
+
 const SHOTS = {
   async "inbox-timeline"(page) {
     await page.goto(`${BASE}/?ui=default`);
@@ -252,6 +336,46 @@ const SHOTS = {
     await page.goto(`${BASE}/admin/audit?ui=default`);
     await shot(page, "audit-log");
   },
+  async "agent-plan"(page) {
+    await agentPlan(page, { readCount: 2 });
+    await shot(page, "agent-plan");
+  },
+  // The native agent on Workers AI: each run makes real model calls, a few
+  // cents on the Cloudflare account the dev server is signed in to.
+  async "mail-agent"(page) {
+    // Start from an empty session list so the shot shows this one run.
+    const { sessions } = await api(
+      page.context(),
+      "GET",
+      "/api/agent/sessions",
+    );
+    for (const session of sessions) {
+      await api(page.context(), "DELETE", `/api/agent/sessions/${session.id}`);
+    }
+    await page.goto(`${BASE}/?ui=default`);
+    await settle(page);
+    await page
+      .getByRole("button", { name: /Toggle mail agent/ })
+      .filter({ visible: true })
+      .first()
+      .click();
+    await page.getByTestId("agent-new-session").click();
+    await page.getByText("Ask about the current inbox").waitFor();
+    const composer = page.getByLabel("Message the mail agent");
+    const send = page.getByRole("button", { name: "Send", exact: true });
+    // The composer remounts once the chat connects, dropping early input.
+    for (let tries = 0; !(await send.isEnabled()); tries++) {
+      if (tries === 20) throw new Error("the agent composer never took input");
+      await composer.fill("Summarize all unread email");
+      await page.waitForTimeout(1000);
+    }
+    await send.click();
+    await page.getByRole("button", { name: "Stop" }).waitFor();
+    await page
+      .getByRole("button", { name: "Stop" })
+      .waitFor({ state: "detached", timeout: 180_000 });
+    await shot(page, "mail-agent");
+  },
   async "table-view"(page) {
     await page.goto(`${BASE}/?ui=default`);
     await settle(page);
@@ -298,6 +422,20 @@ async function walkthrough(page, { campaignId }) {
   await page.mouse.move(VIEWPORT.width / 2, VIEWPORT.height / 2);
   await page.mouse.wheel(0, 200);
   await pause(2500);
+  await agentPlan(page, { readCount: 3 });
+  await pause(2500);
+  // The run the mail-agent shot left in the panel, on a fresh page so the
+  // activity toasts are gone.
+  await page.goto(`${BASE}/?ui=default`);
+  await settle(page);
+  await page
+    .getByRole("button", { name: /Toggle mail agent/ })
+    .filter({ visible: true })
+    .first()
+    .click();
+  await settle(page);
+  await pause(3500);
+  await page.keyboard.press("Escape");
   await page.goto(`${BASE}/?ui=gmail`);
   await settle(page);
   await pause(3000);
@@ -327,6 +465,7 @@ async function video(browser) {
     storageState,
     recordVideo: { dir, size: VIEWPORT },
   });
+  await ctx.addInitScript(installModelContext);
   const page = await ctx.newPage();
   await walkthrough(page, state);
   const webm = await page.video().path();
@@ -370,6 +509,7 @@ async function main() {
       deviceScaleFactor: 2,
       colorScheme: "dark",
     });
+    await ctx.addInitScript(installModelContext);
     const state = await prepare(ctx);
     const page = await ctx.newPage();
     for (const [name, take] of Object.entries(SHOTS)) {

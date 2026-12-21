@@ -2,6 +2,8 @@
 
 # Native mail agent
 
+![The mail agent panel summarizing unread mail on Workers AI](screenshots/mail-agent.jpg)
+
 Postyard has a native in-app mail agent. The runtime is implemented as a
 Cloudflare Durable Object (`MailAgent`) using the Cloudflare `agents` SDK and
 `@cloudflare/ai-chat`; chat transcripts live in that Durable Object's SQLite

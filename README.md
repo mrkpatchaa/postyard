@@ -73,7 +73,7 @@ Everything runs inside a single Cloudflare Worker — no separate mail server to
 
 One person's mail across four inboxes in a single timeline, the table overview, the mailbox view with folders, automations, a newsletter campaign in the block editor, and the Gmail- and Outlook-style layouts.
 
-https://github.com/user-attachments/assets/1ab584cc-5abe-4c8f-a65a-188aef9c4704
+https://github.com/user-attachments/assets/f58c2ce7-9308-40a6-9751-820b56100b05
 
 ## Screenshots
 
