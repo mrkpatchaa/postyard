@@ -350,6 +350,40 @@ describe("Outlook live sync", () => {
     expect(await getDb().select().from(sentEmails)).toHaveLength(1);
   });
 
+  it("mirrors a Sent Items message once when two overlapping ticks read the same cursor", async () => {
+    // Both runs reach the echo SELECTs before either has inserted, so only
+    // the unique index on (outlook_message_id, from_address) and the mirror's
+    // conflict-aware insert keep the reply off the timeline twice.
+    stubGraph({
+      sent: [[{ id: "s-race" }]],
+      mimes: {
+        "s-race": mime({
+          from: MAILBOX,
+          to: "customer@example.com",
+          messageId: "<s-race@contoso.com>",
+        }),
+      },
+    });
+
+    const row = await account();
+    const tick = () =>
+      syncOutlookAccount(
+        getDb(),
+        row,
+        env as unknown as CloudflareBindings,
+        fakeCtx(),
+        CFG,
+      );
+    const [a, b] = await Promise.all([tick(), tick()]);
+
+    const sent = await getDb().select().from(sentEmails);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].outlookMessageId).toBe("s-race");
+    expect(a.mirrored + b.mirrored).toBe(1);
+    expect(a.skipped + b.skipped).toBe(1);
+    expect(a.failed + b.failed).toBe(0);
+  });
+
   it("re-reads from the last sync when Graph has expired the delta link — no gap", async () => {
     const expired =
       "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=old";
