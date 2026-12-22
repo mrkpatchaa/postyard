@@ -11,10 +11,12 @@ import {
   parseMessageRef,
   serializeMessageRef,
   type MessageRef,
+  type UnifiedMessage,
 } from "../lib/messages/types";
 import {
   InvalidMessageStateError,
   MessageStateAccessError,
+  MessageStateConflictError,
   getMailbox,
   setMailboxMembership,
   setMailboxState,
@@ -50,6 +52,20 @@ const errorResponse = (description: string) => ({
   content: { "application/json": { schema: ErrorSchema } },
 });
 
+/**
+ * An inbox with support cases on keeps its owners and snoozes on the cases
+ * (docs/cases.md): a message that is in none cannot take one.
+ */
+const noCaseResponse = {
+  description:
+    "The message's inbox uses support cases and the message is in none: `code` is `MESSAGE_HAS_NO_CASE`. Nothing was changed",
+  content: {
+    "application/json": {
+      schema: ErrorSchema.extend({ code: z.string() }),
+    },
+  },
+};
+
 const BoolQuery = z.enum(["true", "false", "1", "0"]).optional();
 function boolValue(value: z.infer<typeof BoolQuery>): boolean | undefined {
   if (value === undefined) return undefined;
@@ -68,7 +84,7 @@ const MessageStateSchema = z.object({
   assignedUserId: z.string().nullable(),
 });
 
-const MessageSchema = z.object({
+export const MessageSchema = z.object({
   ref: z.string(),
   direction: z.enum(["inbound", "outbound"]),
   inbox: z.string(),
@@ -115,6 +131,16 @@ const MessageSchema = z.object({
   attachmentCount: z.number().optional(),
   state: MessageStateSchema.optional(),
 });
+
+/** A message as the API returns it (`MessageSchema`). */
+export function serializeMessage({ delivery, ...message }: UnifiedMessage) {
+  return {
+    ...message,
+    ref: serializeMessageRef(message.ref),
+    delivery: delivery ? { status: delivery.status } : null,
+    ...(delivery?.problems ? { deliveryProblems: delivery.problems } : {}),
+  };
+}
 
 const AssigneeSchema = z.object({
   id: z.string(),
@@ -269,14 +295,7 @@ messagesRouter.openapi(listMessagesRoute, async (c) => {
 
     return c.json(
       {
-        messages: page.messages.map(({ delivery, ...message }) => ({
-          ...message,
-          ref: serializeMessageRef(message.ref),
-          delivery: delivery ? { status: delivery.status } : null,
-          ...(delivery?.problems
-            ? { deliveryProblems: delivery.problems }
-            : {}),
-        })),
+        messages: page.messages.map(serializeMessage),
         nextCursor: page.nextCursor,
       },
       200,
@@ -420,6 +439,7 @@ const snoozeRoute = createRoute({
     },
     400: errorResponse("Invalid snooze state"),
     404: errorResponse("Message not found"),
+    409: noCaseResponse,
   },
 });
 
@@ -435,6 +455,9 @@ messagesRouter.openapi(snoozeRoute, async (c) => {
     );
     return c.json({ conversations }, 200);
   } catch (error) {
+    if (error instanceof MessageStateConflictError) {
+      return c.json({ error: error.message, code: error.code }, 409);
+    }
     const mapped = stateError(error);
     if (mapped) return c.json({ error: mapped.message }, mapped.status);
     throw error;
@@ -469,6 +492,7 @@ const assignRoute = createRoute({
       },
     },
     404: errorResponse("Message or assignee not found or not allowed"),
+    409: noCaseResponse,
   },
 });
 
@@ -484,6 +508,9 @@ messagesRouter.openapi(assignRoute, async (c) => {
     );
     return c.json({ conversations }, 200);
   } catch (error) {
+    if (error instanceof MessageStateConflictError) {
+      return c.json({ error: error.message, code: error.code }, 409);
+    }
     const mapped = stateError(error);
     if (mapped) return c.json({ error: mapped.message }, mapped.status);
     throw error;

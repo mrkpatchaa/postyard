@@ -80,6 +80,12 @@ export const AUDIT_ACTIONS = {
   campaignCancelled: "campaign.cancelled",
   agentActionExecuted: "agent.action_executed",
   agentActionDenied: "agent.action_denied",
+  caseResolved: "case.resolved",
+  caseReopened: "case.reopened",
+  /** Messages of a case were moved to a new case of their own. */
+  caseSeparated: "case.separated",
+  /** A teammate opened a case for mail that had none. */
+  caseStarted: "case.started",
 } as const;
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[keyof typeof AUDIT_ACTIONS];
@@ -88,6 +94,7 @@ export type AuditAction = (typeof AUDIT_ACTIONS)[keyof typeof AUDIT_ACTIONS];
 export type AuditTargetType =
   | "message"
   | "conversation"
+  | "case"
   | "folder"
   | "inbox"
   | "user"

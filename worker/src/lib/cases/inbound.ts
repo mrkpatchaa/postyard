@@ -2,6 +2,7 @@ import { sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { nanoid } from "nanoid";
 import type { ParsedEmail } from "../email-parser";
+import { jsonList } from "../inbox-permissions";
 import { citedIdsOf } from "../messages/thread-key";
 import { filesAsJunk, loadInboundRules, matchRules } from "../rules/evaluate";
 import { scoreInbound } from "../spam/filter";
@@ -262,6 +263,8 @@ type PendingRow = {
   references_header: string | null;
   raw_headers: string | null;
   received_at: number;
+  /** The order messages were stored in. */
+  stored: number;
   sender: string | null;
   cases_on: number | null;
 };
@@ -279,7 +282,7 @@ const RETRY_DELAY_SECONDS = 60 * 60;
 function pendingRows(db: Db, where: SQL, limit: number): Promise<PendingRow[]> {
   return db.all<PendingRow>(sql`
     SELECT e.id, e.recipient AS inbox, e.in_reply_to, e.references_header,
-           e.raw_headers, e.received_at, p.email AS sender,
+           e.raw_headers, e.received_at, e.rowid AS stored, p.email AS sender,
            (SELECT 1 FROM sender_identities s
             WHERE lower(trim(s.email)) = e.recipient
               AND s.cases_since IS NOT NULL) AS cases_on
@@ -446,6 +449,36 @@ export async function oweStoredMessageCase(
       `[cases] the case of stored message ${emailId} is left to the hourly repair:`,
       error,
     );
+  }
+}
+
+/**
+ * Decides at once the case of messages just put on the pending list (mail a
+ * teammate took out of Junk), oldest mail first so that an answer finds the
+ * case of what it answers. At most one repair batch; what is left, or
+ * fails, is the hourly repair's.
+ */
+export async function decidePendingNow(
+  db: Db,
+  emailIds: string[],
+  now: number,
+): Promise<void> {
+  if (emailIds.length === 0) return;
+  const rows = await pendingRows(
+    db,
+    sql`q.email_id IN ${jsonList(emailIds)}`,
+    REPAIR_BATCH,
+  );
+  rows.sort((a, b) => a.received_at - b.received_at || a.stored - b.stored);
+  for (const row of rows) {
+    try {
+      await decidePending(db, row, now);
+    } catch (error) {
+      console.warn(
+        `[cases] the case of message ${row.id} is left to the hourly repair:`,
+        error,
+      );
+    }
   }
 }
 

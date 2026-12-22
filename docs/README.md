@@ -28,6 +28,7 @@ Everything that used to live in one very long README. Start at
 | [Outlook integration](outlook.md)                 | The same for Microsoft 365 and outlook.com mailboxes, over Microsoft Graph                             |
 | [Customers and linked addresses](customers.md)    | Link multiple email addresses to one customer without widening permissions                             |
 | [Mailbox state](mailbox-state.md)                 | Seen/starred state, archive/junk/trash, custom folders, APIs, and agent tools                          |
+| [Support cases](cases.md)                         | A queue of customer requests per inbox: status, owner, snooze, history, and the cases API              |
 | [JMAP](jmap.md)                                   | RFC 8620/8621 mail access, drafts and sending for standard clients and integrations                    |
 | [Automations](automations.md)                     | Inbound routing rules, assignment, conditions, actions, APIs, and MCP                                  |
 | [Email templates](templates.md)                   | The `{{variable}}` grammar, sections, escaping, and the send contract                                  |

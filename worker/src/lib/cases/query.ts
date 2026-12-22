@@ -1,0 +1,428 @@
+// Reads of support cases (docs/cases.md): the queue and its views, one case
+// with its history, and the case of a message. A reader sees the cases of
+// the inboxes they can open that have cases on, and no other.
+import { sql, type SQL } from "drizzle-orm";
+import type { DrizzleD1Database } from "drizzle-orm/d1";
+import type {
+  CaseEventType,
+  CaseOrigin,
+  CaseStatus,
+} from "../../db/cases.schema";
+import {
+  inboxScopeSql,
+  jsonList,
+  type AllowedInboxes,
+} from "../inbox-permissions";
+import { InvalidCursorError } from "../messages/cursor";
+import type { MessageRef } from "../messages/types";
+import { casesOnSql } from "./enabled";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Db = DrizzleD1Database<any>;
+
+export const CASE_VIEWS = [
+  "open",
+  "mine",
+  "unassigned",
+  "waiting",
+  "snoozed",
+  "done",
+] as const;
+export type CaseView = (typeof CASE_VIEWS)[number];
+
+export const CASES_PER_PAGE = 50;
+/** One case is read with its newest messages and history lines, up to these. */
+export const CASE_MESSAGES_READ = 200;
+export const CASE_EVENTS_READ = 500;
+const OTHER_CASES_READ = 20;
+
+export interface CaseSummary {
+  id: string;
+  inbox: string;
+  status: CaseStatus;
+  /** For an open case: since when the team owes the next step. */
+  statusChangedAt: number;
+  /** Send it back with a status change, so it applies to what was seen. */
+  revision: number;
+  /** Null when nobody has it, or its owner can no longer open the inbox. */
+  assignedUserId: string | null;
+  /** Null unless the case is snoozed now. */
+  snoozedUntil: number | null;
+  lastMessageAt: number;
+  createdAt: number;
+  /** Of its first message. */
+  subject: string | null;
+  /** Who wrote its first customer message. */
+  customer: { personId: string; email: string; name: string | null } | null;
+  messageCount: number;
+}
+
+type SummaryRow = {
+  id: string;
+  inbox: string;
+  status: CaseStatus;
+  status_changed_at: number;
+  revision: number;
+  owner: string | null;
+  snoozed_until: number | null;
+  last_message_at: number;
+  created_at: number;
+  subject: string | null;
+  person_id: string | null;
+  person_email: string | null;
+  person_name: string | null;
+  message_count: number;
+};
+
+/**
+ * The case's owner while that user can open the inbox, else NULL: a case
+ * whose owner lost access counts as unassigned. Worked out at each read, so
+ * every way of losing access is covered.
+ */
+const ownerSql = sql`(
+  SELECT u.id FROM users u
+  WHERE u.id = c.assigned_user_id
+    AND (u.role = 'admin' OR EXISTS (
+      SELECT 1 FROM inbox_permissions ip
+      WHERE ip.user_id = u.id AND lower(ip.email) = c.inbox)))`;
+
+const asleepSql = (now: number) => sql`COALESCE(c.snoozed_until > ${now}, 0)`;
+
+/** The cases a reader may see: inboxes they can open that have cases on. */
+const readableSql = (allowed: AllowedInboxes) =>
+  sql`${casesOnSql(sql`c.inbox`)} ${inboxScopeSql(allowed, sql`c.inbox`)}`;
+
+function summarySelect(now: number): SQL {
+  return sql`
+    SELECT c.id, c.inbox, c.status, c.status_changed_at, c.revision,
+      ${ownerSql} AS owner,
+      CASE WHEN ${asleepSql(now)} THEN c.snoozed_until END AS snoozed_until,
+      c.last_message_at, c.created_at,
+      COALESCE(
+        (SELECT e.subject FROM case_messages cm
+         JOIN emails e ON e.id = cm.message_id
+         WHERE cm.case_id = c.id AND cm.message_kind = 'received'
+         ORDER BY cm.message_at, cm.id LIMIT 1),
+        (SELECT se.subject FROM case_messages cm
+         JOIN sent_emails se ON se.id = cm.message_id
+         WHERE cm.case_id = c.id AND cm.message_kind = 'sent'
+         ORDER BY cm.message_at, cm.id LIMIT 1)) AS subject,
+      p.id AS person_id, p.email AS person_email, p.name AS person_name,
+      (SELECT COUNT(*) FROM case_messages cm WHERE cm.case_id = c.id)
+        AS message_count
+    FROM cases c
+    LEFT JOIN people p ON p.id = (
+      SELECT e.person_id FROM case_messages cm
+      JOIN emails e ON e.id = cm.message_id
+      WHERE cm.case_id = c.id AND cm.message_kind = 'received'
+        AND cm.origin = 'customer'
+      ORDER BY cm.message_at, cm.id LIMIT 1)`;
+}
+
+function toSummary(row: SummaryRow): CaseSummary {
+  return {
+    id: row.id,
+    inbox: row.inbox,
+    status: row.status,
+    statusChangedAt: row.status_changed_at,
+    revision: row.revision,
+    assignedUserId: row.owner,
+    snoozedUntil: row.snoozed_until,
+    lastMessageAt: row.last_message_at,
+    createdAt: row.created_at,
+    subject: row.subject,
+    customer:
+      row.person_id && row.person_email
+        ? {
+            personId: row.person_id,
+            email: row.person_email,
+            name: row.person_name,
+          }
+        : null,
+    messageCount: row.message_count,
+  };
+}
+
+/**
+ * Which cases a view holds. Open is the queue: what the team owes an answer
+ * to and has not put off. Mine and Unassigned are parts of it.
+ */
+function viewSql(view: CaseView, userId: string, now: number): SQL {
+  const asleep = asleepSql(now);
+  switch (view) {
+    case "open":
+      return sql`c.status = 'open' AND NOT ${asleep}`;
+    case "mine":
+      return sql`c.status = 'open' AND NOT ${asleep}
+        AND ${ownerSql} = ${userId}`;
+    case "unassigned":
+      return sql`c.status = 'open' AND NOT ${asleep} AND ${ownerSql} IS NULL`;
+    case "waiting":
+      return sql`c.status = 'waiting' AND NOT ${asleep}`;
+    case "snoozed":
+      return sql`c.status <> 'done' AND ${asleep}`;
+    case "done":
+      return sql`c.status = 'done'`;
+  }
+}
+
+/** The queue is read longest wait first; every other view newest first. */
+const oldestFirst = (view: CaseView) =>
+  view === "open" || view === "mine" || view === "unassigned";
+
+type Cursor = { at: number; id: string };
+
+function encodeCursor(cursor: Cursor): string {
+  return btoa(JSON.stringify([cursor.at, cursor.id]));
+}
+
+function decodeCursor(value: string): Cursor {
+  try {
+    const [at, id] = JSON.parse(atob(value)) as unknown[];
+    if (Number.isInteger(at) && typeof id === "string" && id.length > 0) {
+      return { at: at as number, id };
+    }
+  } catch {
+    // Falls through.
+  }
+  throw new InvalidCursorError("Invalid case cursor");
+}
+
+export interface CasePage {
+  cases: CaseSummary[];
+  nextCursor: string | null;
+}
+
+/** One page of a view, over one inbox or every inbox the reader can open. */
+export async function listCases(
+  db: Db,
+  allowed: AllowedInboxes,
+  query: {
+    view: CaseView;
+    userId: string;
+    inbox?: string;
+    cursor?: string;
+    now: number;
+  },
+): Promise<CasePage> {
+  const { view, now } = query;
+  const ascending = oldestFirst(view);
+  const cursor = query.cursor ? decodeCursor(query.cursor) : null;
+  const after = !cursor
+    ? sql``
+    : ascending
+      ? sql`AND (c.status_changed_at, c.id) > (${cursor.at}, ${cursor.id})`
+      : sql`AND (c.status_changed_at, c.id) < (${cursor.at}, ${cursor.id})`;
+  const inbox = query.inbox
+    ? sql`AND c.inbox = ${query.inbox.trim().toLowerCase()}`
+    : sql``;
+  const order = ascending
+    ? sql`c.status_changed_at, c.id`
+    : sql`c.status_changed_at DESC, c.id DESC`;
+  const rows = await db.all<SummaryRow>(sql`
+    ${summarySelect(now)}
+    WHERE ${viewSql(view, query.userId, now)} ${inbox}
+      AND ${readableSql(allowed)} ${after}
+    ORDER BY ${order}
+    LIMIT ${CASES_PER_PAGE + 1}`);
+  const page = rows.slice(0, CASES_PER_PAGE);
+  const last = page[page.length - 1];
+  return {
+    cases: page.map(toSummary),
+    nextCursor:
+      rows.length > CASES_PER_PAGE && last
+        ? encodeCursor({ at: last.status_changed_at, id: last.id })
+        : null,
+  };
+}
+
+export type CaseCounts = { inbox: string } & Record<CaseView, number>;
+
+/**
+ * How many cases each view holds, for each inbox with cases on that the
+ * reader can open. An inbox with no case yet is listed too: the list is also
+ * how a client learns which inboxes use cases.
+ */
+export async function countCases(
+  db: Db,
+  allowed: AllowedInboxes,
+  userId: string,
+  now: number,
+): Promise<CaseCounts[]> {
+  const count = (view: CaseView) =>
+    sql`COUNT(CASE WHEN ${viewSql(view, userId, now)} THEN 1 END)`;
+  return db.all<CaseCounts>(sql`
+    SELECT s.inbox AS inbox,
+      ${count("open")} AS open, ${count("mine")} AS mine,
+      ${count("unassigned")} AS unassigned, ${count("waiting")} AS waiting,
+      ${count("snoozed")} AS snoozed, ${count("done")} AS done
+    FROM (
+      SELECT DISTINCT lower(trim(email)) AS inbox FROM sender_identities
+      WHERE cases_since IS NOT NULL) s
+    LEFT JOIN cases c ON c.inbox = s.inbox
+    WHERE 1 ${inboxScopeSql(allowed, sql`s.inbox`)}
+    GROUP BY s.inbox
+    ORDER BY s.inbox`);
+}
+
+/** One case, or null when the reader may not see it. */
+export async function getCase(
+  db: Db,
+  allowed: AllowedInboxes,
+  caseId: string,
+  now: number,
+): Promise<CaseSummary | null> {
+  const [row] = await db.all<SummaryRow>(sql`
+    ${summarySelect(now)}
+    WHERE c.id = ${caseId} AND ${readableSql(allowed)}`);
+  return row ? toSummary(row) : null;
+}
+
+/** The case's newest messages, oldest first, as refs. */
+export async function caseMessageRefs(
+  db: Db,
+  caseId: string,
+): Promise<MessageRef[]> {
+  const rows = await db.all<{ kind: MessageRef["kind"]; id: string }>(sql`
+    SELECT message_kind AS kind, message_id AS id FROM case_messages
+    WHERE case_id = ${caseId}
+    ORDER BY message_at DESC, id DESC
+    LIMIT ${CASE_MESSAGES_READ}`);
+  return rows.reverse();
+}
+
+export interface CaseEventLine {
+  id: number;
+  type: CaseEventType;
+  /** A status, a user id or a unix time, by `type`. */
+  from: string | null;
+  to: string | null;
+  /** The customer, a rule, or the channel a teammate acted through. */
+  origin: CaseOrigin;
+  /** The teammate, while their account exists. Never an audit label. */
+  actor: { id: string; name: string } | null;
+  messageRef: string | null;
+  at: number;
+}
+
+/** The case's newest history lines, oldest first. */
+export async function caseEventLines(
+  db: Db,
+  caseId: string,
+): Promise<CaseEventLine[]> {
+  const rows = await db.all<{
+    id: number;
+    type: CaseEventType;
+    from_value: string | null;
+    to_value: string | null;
+    origin: CaseOrigin;
+    actor_id: string | null;
+    actor_name: string | null;
+    message_kind: string | null;
+    message_id: string | null;
+    created_at: number;
+  }>(sql`
+    SELECT ev.id, ev.type, ev.from_value, ev.to_value, ev.origin,
+           u.id AS actor_id, u.name AS actor_name,
+           ev.message_kind, ev.message_id, ev.created_at
+    FROM case_events ev
+    LEFT JOIN users u ON u.id = ev.actor_user_id
+    WHERE ev.case_id = ${caseId}
+    ORDER BY ev.id DESC
+    LIMIT ${CASE_EVENTS_READ}`);
+  return rows.reverse().map((row) => ({
+    id: row.id,
+    type: row.type,
+    from: row.from_value,
+    to: row.to_value,
+    origin: row.origin,
+    actor:
+      row.actor_id !== null
+        ? { id: row.actor_id, name: row.actor_name ?? "" }
+        : null,
+    messageRef:
+      row.message_kind && row.message_id
+        ? `${row.message_kind}:${row.message_id}`
+        : null,
+    at: row.created_at,
+  }));
+}
+
+/**
+ * The other cases of this case's customer that are not resolved, newest
+ * mail first: the cases with customer mail from the same person, or from a
+ * person linked to the same customer. Only cases the reader may see.
+ */
+export async function otherCasesOfCustomer(
+  db: Db,
+  allowed: AllowedInboxes,
+  caseId: string,
+  now: number,
+): Promise<CaseSummary[]> {
+  const rows = await db.all<SummaryRow>(sql`
+    WITH writers AS (
+      SELECT DISTINCT e.person_id AS id
+      FROM case_messages cm JOIN emails e ON e.id = cm.message_id
+      WHERE cm.case_id = ${caseId} AND cm.message_kind = 'received'
+        AND cm.origin = 'customer'),
+    linked AS (
+      SELECT id FROM writers
+      UNION
+      SELECT other.person_id
+      FROM customer_people own
+      JOIN customer_people other ON other.customer_id = own.customer_id
+      WHERE own.person_id IN (SELECT id FROM writers))
+    ${summarySelect(now)}
+    WHERE c.id <> ${caseId} AND c.status <> 'done'
+      AND c.id IN (
+        SELECT cm.case_id
+        FROM emails e
+        JOIN case_messages cm
+          ON cm.message_kind = 'received' AND cm.message_id = e.id
+        WHERE e.person_id IN (SELECT id FROM linked)
+          AND cm.origin = 'customer')
+      AND ${readableSql(allowed)}
+    ORDER BY c.last_message_at DESC, c.id
+    LIMIT ${OTHER_CASES_READ}`);
+  return rows.map(toSummary);
+}
+
+export interface MessageCase {
+  ref: string;
+  caseId: string;
+  status: CaseStatus;
+  assignedUserId: string | null;
+}
+
+/**
+ * The case of each of these messages that has one the reader may see. A
+ * message without one, or of an inbox the reader cannot open, is left out.
+ */
+export async function casesOfMessages(
+  db: Db,
+  allowed: AllowedInboxes,
+  refs: MessageRef[],
+): Promise<MessageCase[]> {
+  if (refs.length === 0) return [];
+  const rows = await db.all<{
+    kind: string;
+    id: string;
+    case_id: string;
+    status: CaseStatus;
+    owner: string | null;
+  }>(sql`
+    SELECT cm.message_kind AS kind, cm.message_id AS id, c.id AS case_id,
+           c.status, ${ownerSql} AS owner
+    FROM json_each(${JSON.stringify(refs.map((ref) => [ref.kind, ref.id]))}) ref
+    JOIN case_messages cm
+      ON cm.message_kind = json_extract(ref.value, '$[0]')
+      AND cm.message_id = json_extract(ref.value, '$[1]')
+    JOIN cases c ON c.id = cm.case_id
+    WHERE ${readableSql(allowed)}`);
+  return rows.map((row) => ({
+    ref: `${row.kind}:${row.id}`,
+    caseId: row.case_id,
+    status: row.status,
+    assignedUserId: row.owner,
+  }));
+}

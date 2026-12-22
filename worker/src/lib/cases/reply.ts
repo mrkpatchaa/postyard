@@ -6,6 +6,7 @@ import { sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import type { CaseOrigin, CaseStatus } from "../../db/cases.schema";
 import type { AuditActor } from "../audit/context";
+import { casesOnSql } from "./enabled";
 import { citedCaseSql } from "./match";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -93,11 +94,6 @@ export interface CaseReply {
   /** When the reply was sent, or is to be. */
   sentAt: number;
 }
-
-/** The inbox still has cases on. */
-const casesOnSql = (inbox: SQL): SQL => sql`EXISTS (
-  SELECT 1 FROM sender_identities s
-  WHERE lower(trim(s.email)) = ${inbox} AND s.cases_since IS NOT NULL)`;
 
 /**
  * The case's revision, or NULL when it changed since `since`: a customer

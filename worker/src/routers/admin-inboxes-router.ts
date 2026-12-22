@@ -4,6 +4,7 @@ import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
 import { and, eq, isNull, sql, type SQL } from "drizzle-orm";
 import { senderIdentities } from "../db/sender-identities.schema";
 import { inboxPermissions } from "../db/inbox-permissions.schema";
+import { inboxConversationState } from "../db/inbox-conversation-state.schema";
 import { emails } from "../db/emails.schema";
 import { json200Response, json201Response } from "../lib/helpers";
 import {
@@ -80,6 +81,9 @@ const PurposeFields = {
   testRetentionDays: z.number().int().nullable(),
 };
 
+/** Support cases are on for the inbox (docs/cases.md). */
+const CasesField = { casesEnabled: z.boolean() };
+
 const InboxRowSchema = z.object({
   email: z.string(),
   displayName: z.string().nullable(),
@@ -105,6 +109,7 @@ const InboxRowSchema = z.object({
   ...PurposeFields,
   /** Mail to `local+detail@` lands here (docs/inboxes.md, "Plus addresses"). */
   plusAddresses: z.boolean(),
+  ...CasesField,
 });
 
 const listInboxesRoute = createRoute({
@@ -137,6 +142,7 @@ adminInboxesRouter.openapi(listInboxesRoute, async (c) => {
     purpose: "mail" | "test" | null;
     testRetentionDays: number | null;
     plusAddresses: number | null;
+    casesSince: number | null;
   };
   const rows = await db.all<Row>(sql`
     WITH universe AS (
@@ -160,6 +166,7 @@ adminInboxesRouter.openapi(listInboxesRoute, async (c) => {
       s.purpose AS purpose,
       s.test_retention_days AS testRetentionDays,
       s.plus_addresses AS plusAddresses,
+      s.cases_since AS casesSince,
       (
         SELECT COALESCE(
           '[' || GROUP_CONCAT('"' || ip.user_id || '"') || ']',
@@ -198,6 +205,7 @@ adminInboxesRouter.openapi(listInboxesRoute, async (c) => {
       purpose: r.purpose ?? "mail",
       testRetentionDays: r.testRetentionDays,
       plusAddresses: r.plusAddresses === 1,
+      casesEnabled: r.casesSince !== null,
     })),
     200,
   );
@@ -244,6 +252,7 @@ const createInboxRoute = createRoute({
         }),
         ...PurposeFields,
         plusAddresses: z.boolean(),
+        ...CasesField,
       }),
       "Created inbox",
     ),
@@ -308,6 +317,7 @@ adminInboxesRouter.openapi(createInboxRoute, async (c) => {
       purpose: "mail" as const,
       testRetentionDays: null,
       plusAddresses: false,
+      casesEnabled: false,
     },
     201,
   );
@@ -366,6 +376,10 @@ const PatchInboxBodySchema = z
     // Mail to `local+detail@` lands in this inbox. A Cloudflare-routed inbox
     // only; mapping the inbox to Gmail or Outlook turns it off.
     plusAddresses: z.boolean().optional(),
+    // Support cases (docs/cases.md). Turning them on clears the inbox's
+    // conversation owners and snoozes: from then on the case holds them.
+    // Never for a test inbox.
+    casesEnabled: z.boolean().optional(),
   })
   .refine(
     (b) =>
@@ -383,7 +397,8 @@ const PatchInboxBodySchema = z
       b.gmailGroupAddress !== undefined ||
       b.purpose !== undefined ||
       b.testRetentionDays !== undefined ||
-      b.plusAddresses !== undefined,
+      b.plusAddresses !== undefined ||
+      b.casesEnabled !== undefined,
     "must update at least one field",
   );
 
@@ -392,7 +407,7 @@ const patchInboxRoute = createRoute({
   path: "/{email}",
   tags: ["Admin Inboxes"],
   description:
-    "Update display name, display mode, conversation (threading) mode, signature HTML, forward destination, spam threshold, agent instructions, automatic suggested replies, Gmail or Outlook source mapping, test-inbox purpose and retention, and/or whether the inbox accepts its plus addresses (local+detail@) for an inbox. A test inbox must be Cloudflare-routed (400) and turns on only while the inbox holds no mail (409). Accepting plus addresses needs a Cloudflare-routed inbox too (400); mapping the inbox to Gmail or Outlook turns it off. Row is deleted only when all fields are at defaults. A new threading mode starts a background backfill (409 while one runs for the inbox), clears the inbox's snoozes and assignments, and resets JMAP clients when the backfill ends. Google Group routing (gmailGroupAddress) is not accepted in this release.",
+    "Update display name, display mode, conversation (threading) mode, signature HTML, forward destination, spam threshold, agent instructions, automatic suggested replies, Gmail or Outlook source mapping, test-inbox purpose and retention, whether the inbox accepts its plus addresses (local+detail@), and/or whether it uses support cases (casesEnabled) for an inbox. A test inbox must be Cloudflare-routed (400) and turns on only while the inbox holds no mail (409). Accepting plus addresses needs a Cloudflare-routed inbox too (400); mapping the inbox to Gmail or Outlook turns it off. Turning support cases on clears the inbox's conversation owners and snoozes (GET /{email}/conversation-state counts them first); turning them off keeps every case, hidden. A test inbox cannot use cases, and an inbox that uses them cannot become a test inbox (409). Row is deleted only when all fields are at defaults. A new threading mode starts a background backfill (409 while one runs for the inbox), clears the inbox's snoozes and assignments, and resets JMAP clients when the backfill ends. Google Group routing (gmailGroupAddress) is not accepted in this release.",
   request: {
     params: z.object({ email: z.string() }),
     body: {
@@ -421,6 +436,7 @@ const patchInboxRoute = createRoute({
         outlookAccountId: z.string().nullable(),
         ...PurposeFields,
         plusAddresses: z.boolean(),
+        ...CasesField,
       }),
       "Updated",
     ),
@@ -452,7 +468,7 @@ const patchInboxRoute = createRoute({
     },
     409: {
       description:
-        "A conversation-mode backfill is running for this inbox, or it was asked to become a test inbox while it holds mail",
+        "A conversation-mode backfill is running for this inbox, it was asked to become a test inbox while it holds mail or uses support cases, or support cases were asked for a test inbox",
       content: {
         "application/json": {
           schema: z.object({ error: z.string() }),
@@ -674,6 +690,17 @@ adminInboxesRouter.openapi(patchInboxRoute, async (c) => {
     if (received) return c.json({ error: INBOX_HAS_MAIL }, 409);
   }
 
+  // Support cases and a test inbox exclude each other, checked on the
+  // resulting state: a test inbox's mail is deleted after its retention.
+  const currentCasesOn =
+    currentRow?.casesSince !== null && currentRow?.casesSince !== undefined;
+  const nextCasesOn = body.casesEnabled ?? currentCasesOn;
+  const TEST_INBOX_HAS_NO_CASES =
+    "A test inbox cannot use support cases: its mail is deleted after the retention period.";
+  if (nextCasesOn && nextPurpose === "test") {
+    return c.json({ error: TEST_INBOX_HAS_NO_CASES }, 409);
+  }
+
   // Reject the tight self-forward loop at config time so the admin gets an
   // error instead of a silently-skipped forward. `buildForwardMessage` guards
   // this again at send time (and also catches forwards aimed at *other* inboxes
@@ -879,6 +906,7 @@ adminInboxesRouter.openapi(patchInboxRoute, async (c) => {
     nextTestRetentionDays,
   );
   track("plusAddresses", currentPlusAddresses === 1, nextPlusAddresses === 1);
+  track("casesEnabled", currentCasesOn, nextCasesOn);
 
   // A new conversation mode claims the inbox for its backfill before anything
   // is saved, so a second switch while one runs changes nothing. Asking for
@@ -944,7 +972,8 @@ adminInboxesRouter.openapi(patchInboxRoute, async (c) => {
 
   const auditInboxUpdate = async () => {
     const fields = Object.keys(changes).filter(
-      (field) => field !== "clearedConversationStates",
+      (field) =>
+        field !== "clearedConversationStates" && field !== "clearedForCases",
     );
     if (fields.length === 0) return;
     await recordAudit(db, {
@@ -972,7 +1001,8 @@ adminInboxesRouter.openapi(patchInboxRoute, async (c) => {
     nextOutlookAccountId === null &&
     nextPurpose === "mail" &&
     nextTestRetentionDays === null &&
-    nextPlusAddresses === 0
+    nextPlusAddresses === 0 &&
+    !nextCasesOn
   ) {
     // Only while every field this request leaves alone is still at its
     // default (another admin may have just changed one, or switched the mode
@@ -1028,6 +1058,10 @@ adminInboxesRouter.openapi(patchInboxRoute, async (c) => {
             body.plusAddresses !== undefined,
             eq(s.plusAddresses, 0),
           ),
+          ...untouchedAtDefault(
+            body.casesEnabled !== undefined,
+            isNull(s.casesSince),
+          ),
         ),
       )
       .returning({ email: s.email });
@@ -1055,6 +1089,7 @@ adminInboxesRouter.openapi(patchInboxRoute, async (c) => {
           purpose: "mail" as const,
           testRetentionDays: null,
           plusAddresses: false,
+          casesEnabled: false,
         },
         200,
       );
@@ -1075,7 +1110,13 @@ adminInboxesRouter.openapi(patchInboxRoute, async (c) => {
   // The row's resulting source: `nextSource` when the upsert writes the
   // mapping, else whatever the row holds when the write lands.
   const resultingSource = mappingGiven ? nextSource : senderIdentities.source;
-  const canBeTest = sql`(${resultingSource} = 'cloudflare' AND (${senderIdentities.purpose} = 'test' OR ${stillEmpty}))`;
+  // Cases and a test inbox exclude each other in the write too: another
+  // admin may have turned the other one on since the check above.
+  const casesOff =
+    body.casesEnabled === false
+      ? sql`1`
+      : sql`${senderIdentities.casesSince} IS NULL`;
+  const canBeTest = sql`(${resultingSource} = 'cloudflare' AND ${casesOff} AND (${senderIdentities.purpose} = 'test' OR ${stillEmpty}))`;
   const notTest = { purpose: "mail" as const, testRetentionDays: null };
   const insertPurpose = !cloudflareRouted
     ? notTest
@@ -1116,8 +1157,23 @@ adminInboxesRouter.openapi(patchInboxRoute, async (c) => {
         : body.plusAddresses === false
           ? { plusAddresses: 0 }
           : {};
+  // Written when asked for. On: the time cases start, kept if they are on
+  // already, and refused for a row that is a test inbox when the write
+  // lands, unless this request makes it a normal one.
+  const becomesMail =
+    (mappingGiven && !cloudflareRouted) || body.purpose === "mail";
+  const updateCases =
+    body.casesEnabled === true
+      ? {
+          casesSince: becomesMail
+            ? sql`COALESCE(${senderIdentities.casesSince}, ${now})`
+            : sql`CASE WHEN ${senderIdentities.purpose} = 'test' THEN NULL ELSE COALESCE(${senderIdentities.casesSince}, ${now}) END`,
+        }
+      : body.casesEnabled === false
+        ? { casesSince: null }
+        : {};
 
-  await db
+  const upsert = db
     .insert(senderIdentities)
     .values({
       email,
@@ -1134,6 +1190,7 @@ adminInboxesRouter.openapi(patchInboxRoute, async (c) => {
       outlookAccountId: nextOutlookAccountId,
       ...insertPurpose,
       plusAddresses: nextPlusAddresses,
+      casesSince: body.casesEnabled === true ? now : null,
       createdAt: now,
       updatedAt: now,
     })
@@ -1176,9 +1233,31 @@ adminInboxesRouter.openapi(patchInboxRoute, async (c) => {
           : {}),
         ...updatePurpose,
         ...updatePlusAddresses,
+        ...updateCases,
         updatedAt: now,
       },
     });
+  if (body.casesEnabled === true) {
+    // From now on the case holds the only owner and snooze, so the inbox's
+    // conversation ones go, as when its grouping changes. In the same
+    // batch, and only if this write is the one that turned cases on.
+    const [, cleared] = await db.batch([
+      upsert,
+      db.delete(inboxConversationState).where(
+        and(
+          eq(inboxConversationState.inbox, email),
+          sql`EXISTS (
+            SELECT 1 FROM ${senderIdentities}
+            WHERE ${senderIdentities.email} = ${email}
+              AND ${senderIdentities.casesSince} = ${now})`,
+        ),
+      ),
+    ]);
+    const removed = Number(cleared.meta?.changes ?? 0);
+    if (removed > 0) changes.clearedForCases = removed;
+  } else {
+    await upsert;
+  }
 
   // What was written: a field this request left alone, or the purpose, may be
   // another admin's, and the purpose may have been refused.
@@ -1200,6 +1279,11 @@ adminInboxesRouter.openapi(patchInboxRoute, async (c) => {
   if (body.plusAddresses === true && !savedPlusAddresses) {
     delete changes.plusAddresses;
   }
+  const savedCasesOn = saved
+    ? saved.casesSince !== null
+    : body.casesEnabled === true;
+  const casesRefused = body.casesEnabled === true && !savedCasesOn;
+  if (casesRefused) delete changes.casesEnabled;
 
   await startBackfill();
   await auditInboxUpdate();
@@ -1220,8 +1304,19 @@ adminInboxesRouter.openapi(patchInboxRoute, async (c) => {
   // Mail landed while this was saved: the rest of the request is saved, the
   // inbox stays a normal one.
   if (testRefused) {
-    return c.json({ error: INBOX_HAS_MAIL }, 409);
+    return c.json(
+      {
+        error:
+          saved && saved.casesSince !== null
+            ? TEST_INBOX_HAS_NO_CASES
+            : INBOX_HAS_MAIL,
+      },
+      409,
+    );
   }
+  // It became a test inbox while this was saved: the rest is saved, cases
+  // stay off.
+  if (casesRefused) return c.json({ error: TEST_INBOX_HAS_NO_CASES }, 409);
 
   return c.json(
     {
@@ -1243,7 +1338,46 @@ adminInboxesRouter.openapi(patchInboxRoute, async (c) => {
       purpose: savedPurpose,
       testRetentionDays: savedRetention,
       plusAddresses: savedPlusAddresses,
+      casesEnabled: savedCasesOn,
     },
+    200,
+  );
+});
+
+const conversationStateRoute = createRoute({
+  method: "get",
+  path: "/{email}/conversation-state",
+  tags: ["Admin Inboxes"],
+  description:
+    "How many of the inbox's conversations have an owner, and how many are snoozed now. Turning support cases on (casesEnabled) clears both: show the counts before asking.",
+  request: { params: z.object({ email: z.string() }) },
+  responses: {
+    500: { description: "Internal server error" },
+    200: {
+      description: "Counts",
+      content: {
+        "application/json": {
+          schema: z.object({
+            assigned: z.number().int().nonnegative(),
+            snoozed: z.number().int().nonnegative(),
+          }),
+        },
+      },
+    },
+  },
+});
+
+adminInboxesRouter.openapi(conversationStateRoute, async (c) => {
+  const email = c.req.valid("param").email.trim().toLowerCase();
+  const now = Math.floor(Date.now() / 1000);
+  const [row] = await c.get("db").all<{ assigned: number; snoozed: number }>(
+    sql`SELECT
+          COUNT(CASE WHEN assigned_user_id IS NOT NULL THEN 1 END) AS assigned,
+          COUNT(CASE WHEN snoozed_until > ${now} THEN 1 END) AS snoozed
+        FROM inbox_conversation_state WHERE inbox = ${email}`,
+  );
+  return c.json(
+    { assigned: row?.assigned ?? 0, snoozed: row?.snoozed ?? 0 },
     200,
   );
 });

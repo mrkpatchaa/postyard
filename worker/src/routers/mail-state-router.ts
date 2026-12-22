@@ -1,4 +1,5 @@
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
+import { inboxesWithCases } from "../lib/cases/enabled";
 import {
   MAX_SNOOZE_SECONDS,
   snoozeConversations,
@@ -78,7 +79,7 @@ const updateRoute = createRoute({
   path: "/",
   tags: ["Mail state"],
   description:
-    "Star, pin, archive, snooze or trash inbox rows. Star and pin are the caller's own; archive, snooze and trash change the rows' messages for everyone in the inbox, as in /mail. New mail brings an archived or trashed row back. `snoozedUntil` is unix seconds (future, at most 366 days); `null` wakes the row. A request over 5,000 messages answers 400 and writes nothing. `undo` lists the exact changes, to replay through /api/messages. A failure after the first write answers 500 with `partial: true`: send the same request again to finish.",
+    "Star, pin, archive, snooze or trash inbox rows. Star and pin are the caller's own; archive, snooze and trash change the rows' messages for everyone in the inbox, as in /mail. New mail brings an archived or trashed row back. `snoozedUntil` is unix seconds (future, at most 366 days); `null` wakes the row. A request over 5,000 messages answers 400 and writes nothing; so does `snoozedUntil` on a row with mail in an inbox that uses support cases, with 409. `undo` lists the exact changes, to replay through /api/messages. A failure after the first write answers 500 with `partial: true`: send the same request again to finish.",
   request: {
     body: {
       content: {
@@ -117,6 +118,15 @@ const updateRoute = createRoute({
     400: {
       content: { "application/json": { schema: ErrorSchema } },
       description: "Invalid request; nothing was written",
+    },
+    409: {
+      content: {
+        "application/json": {
+          schema: ErrorSchema.extend({ code: z.literal("INBOX_USES_CASES") }),
+        },
+      },
+      description:
+        "`snoozedUntil` on a row with mail in an inbox that uses support cases: a row is a customer, and there the snooze belongs to each case (docs/cases.md). Nothing was written",
     },
   },
 });
@@ -179,6 +189,21 @@ mailStateRouter.openapi(updateRoute, async (c) => {
   );
   if (messages.length > MAX_ROW_STATE_MESSAGES) {
     return c.json({ error: tooMany }, 400);
+  }
+  if (until !== undefined) {
+    const withCases = await inboxesWithCases(
+      db,
+      messages.map((m) => m.inbox),
+    );
+    if (withCases.size > 0) {
+      return c.json(
+        {
+          error: `${[...withCases].join(", ")} uses support cases: snooze the case, not the customer's row`,
+          code: "INBOX_USES_CASES" as const,
+        },
+        409,
+      );
+    }
   }
   // Every change below runs over the eligible (non-spam) messages; each step
   // updates them in memory, so the next step sees what the previous wrote.

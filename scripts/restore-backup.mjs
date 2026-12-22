@@ -457,6 +457,25 @@ export class SqlWriter {
   }
 
   finish() {
+    // A support case's message is a received or a sent one, so no foreign
+    // key ties the two and the check above cannot see a case message whose
+    // mail was deleted while the backup was written. After a full restore
+    // those go, and with them a case left without any message
+    // (docs/cases.md).
+    const loaded = new Set(this.loaded.map((table) => table.name));
+    if (
+      !this.partial &&
+      ["cases", "case_messages", "emails", "sent_emails"].every((name) =>
+        loaded.has(name),
+      )
+    ) {
+      this.push(
+        `DELETE FROM "case_messages" WHERE ("message_kind" = 'received' AND "message_id" NOT IN (SELECT "id" FROM "emails")) OR ("message_kind" = 'sent' AND "message_id" NOT IN (SELECT "id" FROM "sent_emails"));`,
+      );
+      this.push(
+        `DELETE FROM "cases" WHERE "id" NOT IN (SELECT "case_id" FROM "case_messages");`,
+      );
+    }
     this.flushFile();
     return { warnings: this.warnings, tables: this.loaded };
   }

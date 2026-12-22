@@ -88,11 +88,19 @@ async function runAction(
         null,
         refs,
         now + action.hours * 60 * 60,
+        true,
       );
       return { snoozed: true };
     }
     case "assign":
-      await assignConversations(db, allowed, null, refs, action.userId);
+      await assignConversations(
+        db,
+        allowed,
+        null,
+        refs,
+        action.userId,
+        input.emailId,
+      );
       return {};
     case "ai_file": {
       // Filed later, from the queue: the handler never waits on a model.

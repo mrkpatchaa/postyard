@@ -33,6 +33,12 @@ import {
   resolveAllowedInboxes,
   type AllowedInboxes,
 } from "../inbox-permissions";
+import { decidePendingNow } from "../cases/inbound";
+import {
+  oweCasesOutOfJunk,
+  reopenCasesOutOfJunk,
+  resolveCasesLeftToJunk,
+} from "../cases/junk";
 import { rowKey, visibleRows, type RowRef } from "./row-state";
 import type { MessageRef } from "./types";
 
@@ -47,6 +53,21 @@ export class InvalidMessageStateError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "InvalidMessageStateError";
+  }
+}
+
+/**
+ * A change that cannot be made as things stand, with a code a client can act
+ * on. The HTTP routes answer 409 with the code; the other callers show the
+ * message, as for any invalid state.
+ */
+export class MessageStateConflictError extends InvalidMessageStateError {
+  constructor(
+    readonly code: "MESSAGE_HAS_NO_CASE" | "INBOX_USES_CASES" | "CASE_CHANGED",
+    message: string,
+  ) {
+    super(message);
+    this.name = "MessageStateConflictError";
   }
 }
 
@@ -340,6 +361,15 @@ export async function setMailboxState(
     updatedAt: now,
   }));
 
+  // What a junk mark means for support cases. An import replays old state
+  // and changes none.
+  const caseMail =
+    changes.spam === undefined || currentAuditActor().channel === "import"
+      ? []
+      : resolved
+          .filter((message) => message.ref.kind === "received")
+          .map((message) => message.ref.id);
+
   const statements: any[] = [];
   for (
     let start = 0;
@@ -372,9 +402,19 @@ export async function setMailboxState(
         }),
     );
   }
+  // Out of Junk, mail that never got a support case is owed one: noted
+  // before the write, decided after it (docs/cases.md).
+  const owedCases =
+    changes.spam === false ? await oweCasesOutOfJunk(db, caseMail, now) : [];
+
   await runWriteBatches(db, statements);
   await auditMailboxState(db, userId, resolved, changes, flagsBefore);
   await trainSpamFilter(userId, resolved, changes.spam, flagsBefore);
+  if (changes.spam === true) await resolveCasesLeftToJunk(db, caseMail, now);
+  if (changes.spam === false) {
+    await reopenCasesOutOfJunk(db, caseMail, now);
+    await decidePendingNow(db, owedCases, now);
+  }
 
   /**
    * A person's junk mark trains the inbox's learning filter; so does taking
