@@ -39,6 +39,7 @@ import {
 import type { ComposePrefill } from "@/pages/ComposeModal";
 import { showToast } from "@/lib/toast";
 import { type SystemFolder, useMailMessages } from "@/hooks/useMailMessages";
+import { useCaseInboxes } from "@/hooks/useCaseCounts";
 import { useAgentContext } from "@/agent/AgentContext";
 
 type MobilePane = "folders" | "list" | "reader";
@@ -309,6 +310,7 @@ export default function MailPage() {
     }
   }
 
+  const caseInboxes = useCaseInboxes();
   const mail = useMailMessages({
     inbox,
     allowedInboxes,
@@ -770,6 +772,9 @@ export default function MailPage() {
                       return mail.bulkSetTrashed(targets, trash);
                     })
                   }
+                  caseOwned={selectedMessages.some((message) =>
+                    caseInboxes.has(message.inbox.toLowerCase()),
+                  )}
                   onSnooze={(until) =>
                     void runBulk(() => mail.bulkSnooze(selectedMessages, until))
                   }

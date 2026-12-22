@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Push-notification icons.** Notifications showed the wide `postyard-logo.png`, squeezed into a square, as both icon and status-bar badge. They now use the square app icon (`public/favicon/android-chrome-192x192.png`) and a new white badge (`public/favicon/badge-96x96.png`). An instance that replaced `postyard-logo.png` to brand its notifications now replaces `android-chrome-192x192.png` instead.
+- **Assign and Snooze in the Mail page, for an inbox with support cases.** A message of such an inbox still offered both, in its toolbar and for a selection: on a message without a case they failed with the server's refusal, and a snoozed message left the list only to come back on the next load. Neither is offered there now; owner and snooze are set on the case, which the message's case label opens.
 - **Switches on the Inboxes page.** The knob of the on/off switches there (Test inbox, Accept plus addresses, Learn from junk marks, Support cases) and in the spam filter controls sat half a track too far right: when a switch was on, the knob left its track and covered the first letter of the label. It now stays inside.
 - **Composer drafts reach mail clients again.** When a composer closed, or sat idle for a minute, the web app asked the server to publish its draft to JMAP clients without saying the request was JSON, so the server answered with an error and the draft stayed invisible to mail clients until it was sent. The request now carries its content type.
 
