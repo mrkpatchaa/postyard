@@ -1245,7 +1245,10 @@ adminInboxesRouter.openapi(patchInboxRoute, async (c) => {
       upsert,
       db.delete(inboxConversationState).where(
         and(
-          eq(inboxConversationState.inbox, email),
+          // Folded: a row of mail stored before addresses were lowercased
+          // keeps that mail's spelling, and its snooze could not be undone
+          // once the inbox uses cases.
+          sql`lower(trim(${inboxConversationState.inbox})) = ${email}`,
           sql`EXISTS (
             SELECT 1 FROM ${senderIdentities}
             WHERE ${senderIdentities.email} = ${email}
@@ -1374,7 +1377,8 @@ adminInboxesRouter.openapi(conversationStateRoute, async (c) => {
     sql`SELECT
           COUNT(CASE WHEN assigned_user_id IS NOT NULL THEN 1 END) AS assigned,
           COUNT(CASE WHEN snoozed_until > ${now} THEN 1 END) AS snoozed
-        FROM inbox_conversation_state WHERE inbox = ${email}`,
+        FROM inbox_conversation_state
+        WHERE lower(trim(inbox)) = ${email}`,
   );
   return c.json(
     { assigned: row?.assigned ?? 0, snoozed: row?.snoozed ?? 0 },

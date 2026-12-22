@@ -210,14 +210,19 @@ export interface CasePage {
  * One page of a view, over one inbox or every inbox the reader can open.
  * Null for an inbox the reader cannot open or that has cases off.
  *
- * Read in index order, so a page costs a page: the cases of one inbox by
- * `cases_inbox_status_idx`, those of several by `cases_status_changed_idx`
- * with the inboxes as a filter. The `+` keeps SQLite off the inbox index
- * there, which would read every case of the view and sort them. Ties in
- * time follow the order the cases were stored in (the rowid both indexes
- * end with). The inboxes are read first and bound: asking "is this inbox's
- * setting on" for each case would be turned into a join that loses the
- * order.
+ * Read in index order: the cases of one inbox by `cases_inbox_status_idx`,
+ * those of several by `cases_status_changed_idx` with the inboxes as a
+ * filter. The `+` keeps SQLite off the inbox index there, which would read
+ * every case of the view and sort them. So a page of a view of one status
+ * costs about a page; over several inboxes it also steps over the cases of
+ * that status in the inboxes the reader cannot open. `snoozed` spans two
+ * statuses: it reads the unresolved cases and sorts the snoozed ones, which
+ * is what the counts read too.
+ *
+ * Ties in time follow the order the cases were stored in (the rowid both
+ * indexes end with). The inboxes are read first and bound: asking "is this
+ * inbox's setting on" for each case would be turned into a join that loses
+ * the order.
  */
 export async function listCases(
   db: Db,

@@ -102,7 +102,9 @@ really changes sides: a mail client that archives a message says "not junk"
 with it, and that changes no case. Taking out of Junk a message that never
 got a case opens one, if the message was received since cases were turned on
 and was not brought in by an import. When many leave Junk at once, the
-oldest 25 get their case at once and the rest within the hour, oldest first.
+oldest 25 get their case at once and the hourly job decides the rest, 25 a
+run, oldest first. A call that marks more than about 400 messages writes
+them in lots; each lot changes its messages and their cases together.
 
 **A failure never loses a request.** A message of an inbox with cases is
 stored with a note that its case is still to be decided, removed with the
@@ -153,8 +155,14 @@ In an inbox with cases, the case holds the only owner and snooze.
   agent tools, a rule's `assign` and `snooze`) act on the case of each
   message they are given. A message that is in no case answers `409` with
   `code: "MESSAGE_HAS_NO_CASE"` and nothing is changed, for any message of
-  the call. The MCP tool `set_message_state` checks its snooze before it
-  writes its other fields, so a refused snooze leaves them unwritten too.
+  the call. If the inbox started using cases while the call was running, it
+  answers `409` with `code: "INBOX_USES_CASES"` and that inbox's
+  conversations are left alone: ask again. The MCP tool `set_message_state`
+  checks its snooze before it writes its other fields: a snooze it would
+  refuse (mail in no case, a resolved case, a junk mark for a case's mail in
+  the same call) is refused first and nothing is written. If someone else
+  resolves the case in between, the snooze is refused after the other fields
+  were written.
 - `PATCH /api/mail-state` with `snoozedUntil` answers `409` with
   `code: "INBOX_USES_CASES"` for a row with mail in such an inbox: a row is a
   customer, not a request.
@@ -171,10 +179,12 @@ In an inbox with cases, the case holds the only owner and snooze.
 
 - **Messages of one case** move to a new Open case without an owner. At least
   one must be received, and a received message must stay in the first case.
-  Mail that cites a moved message later follows it. If the first case was
-  Open only because a moved message had reopened it, and nothing was done to
-  it since, it goes back to the status it had. The history lines stay where
-  they were written; the first case gets a line that names the new one.
+  Mail that cites a moved message follows it, also when it arrives while
+  the message is being moved. If the first case was Open only because a
+  moved message had reopened it, and nothing was done to it since (a reply
+  that stays, a status set by hand or by a junk mark), it goes back to the
+  status it had. The history lines stay where they were written; the first
+  case gets a line that names the new one.
 - **Received messages that are in no case** get one: how a team brings in
   mail from before cases were turned on. Not for a message in Junk: take it
   out first.
@@ -183,8 +193,10 @@ A new case is Open since its newest received message, so it takes its place
 in the queue by how long that customer has waited. One email that raises two
 problems cannot be split: a message is in one case.
 
-Limit: mail that arrives in the very moment a teammate separates the message
-it answers can still join the first case. Separate it too.
+An owner or a snooze set through a message (not through
+`PATCH /api/cases/{id}`) goes to the case the message was in when the call
+read it: if a teammate moves that message in the same moment, the first case
+gets it.
 
 ## API
 
@@ -210,12 +222,15 @@ no count: it only grows, and counting it would read every resolved case.
 **`PATCH`.** The fields asked for are written together or not at all. With
 `revision`, the status changes only if that is still the case's revision;
 otherwise `409` with `code: "CASE_CHANGED"`, so nobody resolves past mail
-they have not seen. Asking for the status a case already has changes nothing.
+they have not seen. Asking for the status a case already has changes nothing
+and is never refused, whatever the `revision`: an owner or a snooze sent
+with it is written.
 
 **`POST`.** Messages of an inbox that has cases off answer `400`, as any
-message that cannot start a case. A case that changed while the request was
-made (new mail, an owner, a snooze, a reply delivered) answers `409` with
-`code: "CASE_CHANGED"`: read the case and ask again.
+message that cannot start a case. A case that changes after the request has
+read its history (new mail, an owner, a snooze, a reply delivered) answers
+`409` with `code: "CASE_CHANGED"`: read the case and ask again. A change
+made just before that read is simply taken into account.
 
 **One case** returns its newest 200 messages and 500 history lines, oldest
 first, with junk and trash included, and up to 20 of the customer's other

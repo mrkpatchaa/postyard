@@ -32,12 +32,16 @@ type Db = DrizzleD1Database<any>;
 /** Messages one separation or start takes. */
 export const MAX_CASE_MESSAGES = 100;
 /**
- * History lines a separation reads, newest first: enough for the lines of
- * the messages it moves (two or three each), whatever the case's age.
+ * History lines a separation reads, newest first: enough for the lines the
+ * messages it moves wrote by coming in or going out (two or three each),
+ * whatever the case's age.
  */
 const HISTORY_READ = 400;
-/** The history lines whose `from_value` is the status before them. */
-const STATUS_LINES = new Set(["customer_replied", "replied", "status_changed"]);
+/**
+ * The lines a message writes by arriving or by being delivered, whose
+ * `from_value` is the status before them.
+ */
+const STATUS_LINES = new Set(["customer_replied", "replied"]);
 
 /** Who is acting: the channel for the history line, and the person. */
 export function caseActor() {
@@ -638,9 +642,11 @@ async function separate(
   // Back to the status it had, when it is open only because of the moved
   // messages: the newest lines of its history are all theirs, and before the
   // first of them it was waiting or done. Read newest first, as far as that
-  // run goes. Anything written to the history after this read stops the
-  // batch (`intact`): an owner, a snooze or a delivered reply does not raise
-  // the revision.
+  // run goes. A status set since ends the run, by hand or by a junk mark: a
+  // junk mark's line names one message and speaks for every message the
+  // mark moved, so it says nothing about the moved ones alone. Anything
+  // written to the history after this read stops the batch (`intact`): an
+  // owner, a snooze or a delivered reply does not raise the revision.
   const recent = await db.all<{
     id: number;
     type: string;
@@ -655,6 +661,7 @@ async function separate(
   let run = 0;
   for (const event of recent) {
     if (
+      event.type === "status_changed" ||
       event.message_id === null ||
       !movedSet.has(`${event.message_kind}:${event.message_id}`)
     ) {

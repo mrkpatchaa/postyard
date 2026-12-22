@@ -12,6 +12,9 @@ import { rules } from "../db/rules.schema";
 import { senderIdentities } from "../db/sender-identities.schema";
 import { userActor } from "../lib/audit/actors";
 import { runWithAudit } from "../lib/audit/context";
+import { recordCaseInbound } from "../lib/cases/inbound";
+import { snoozeConversations } from "../lib/messages/conversation-state";
+import { MessageStateConflictError } from "../lib/messages/state";
 import type { EmailSender } from "../lib/email-sender";
 import { runThreadBackfillSlice } from "../lib/messages/thread-backfill";
 import { replyToEmail } from "../lib/send-email";
@@ -110,6 +113,30 @@ async function reply(messageId: string) {
     }),
   );
   expect(result.ok).toBe(true);
+}
+
+/**
+ * The database, with `between` run once in the middle of the caller's work:
+ * after its first read (`all`) or before its first write (`run`). It plays
+ * the other request of a race.
+ */
+function interleaved(at: "all" | "run", between: () => Promise<unknown>) {
+  let done = false;
+  return new Proxy(getDb(), {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== "function") return value;
+      if (prop !== at) return value.bind(target);
+      return async (...args: unknown[]) => {
+        const first = !done;
+        done = true;
+        if (first && at === "run") await between();
+        const result = await value.apply(target, args);
+        if (first && at === "all") await between();
+        return result;
+      };
+    },
+  });
 }
 
 describe("support cases: the API", () => {
@@ -732,6 +759,79 @@ describe("support cases: the API", () => {
     });
   });
 
+  it("mail that answers a message moved a moment ago follows it to its new case", async () => {
+    await deliver({ messageId: "request@example.com" });
+    await deliver({
+      messageId: "other@example.com",
+      inReplyTo: "request@example.com",
+    });
+    const first = await idOf("request@example.com");
+    const before = await read(first);
+    const now = nowSeconds();
+    await bindings.DB.prepare(
+      `INSERT INTO emails
+         (id, person_id, recipient, received_at, created_at, message_id)
+       VALUES ('answer', 'someone', ?1, ?2, ?2, '<answer@example.com>')`,
+    )
+      .bind(INBOX, now)
+      .run();
+
+    // The separation lands between the match and the write.
+    const moved = await ref("other@example.com");
+    const db = interleaved("all", async () => {
+      const started = await jane("POST", "/api/cases", { messages: [moved] });
+      expect(started.status).toBe(201);
+    });
+    const decided = await recordCaseInbound(db, {
+      inbox: INBOX,
+      emailId: "answer",
+      citedIds: ["other@example.com"],
+      receivedAt: now,
+      now,
+      autoResponse: false,
+    });
+
+    const second = await idOf("other@example.com");
+    expect(second).not.toBe(first);
+    expect(decided).toMatchObject({ caseId: second, joined: true });
+    // The first case got the separation and nothing of the answer: its
+    // history is its two messages coming in, then the separation.
+    expect(await read(first)).toMatchObject({
+      status: before.status,
+      revision: before.revision + 1,
+      messageCount: 1,
+    });
+    expect((await history(first)).map((line) => line.split(" ")[0])).toEqual([
+      "created",
+      "customer_replied",
+      "separated",
+    ]);
+  });
+
+  it("says so when an inbox started using cases while its conversation was being snoozed", async () => {
+    await deliver({ messageId: "plain@example.com", to: PLAIN_INBOX });
+    const message = await emailIdOf("plain@example.com");
+    // The admin's switch lands between reading the targets and the write.
+    const db = interleaved("run", () =>
+      getDb()
+        .update(senderIdentities)
+        .set({ casesSince: nowSeconds() })
+        .where(eq(senderIdentities.email, PLAIN_INBOX)),
+    );
+    const snoozed = runWithAudit(userActor(JANE), () =>
+      snoozeConversations(
+        db,
+        { isAdmin: true },
+        JANE.id,
+        [{ kind: "received", id: message }],
+        nowSeconds() + 3600,
+      ),
+    );
+    await expect(snoozed).rejects.toBeInstanceOf(MessageStateConflictError);
+    expect(await getDb().select().from(inboxConversationState)).toEqual([]);
+    expect(await audited("mail.snoozed")).toEqual([]);
+  });
+
   it("starts a case for mail from before cases were turned on", async () => {
     const at = nowSeconds() - 86_400;
     await deliverHistorical(
@@ -918,6 +1018,104 @@ describe("support cases: the API", () => {
       ]);
     });
 
+    it("leaves the first case open when mail taken out of Junk with its request moves to a case of its own", async () => {
+      await deliver({ messageId: "request@example.com" });
+      await deliver({
+        messageId: "more@example.com",
+        inReplyTo: "request@example.com",
+      });
+      const first = await idOf("request@example.com");
+      await junk("more@example.com", true);
+      await junk("request@example.com", true);
+      expect(await read(first)).toMatchObject({ status: "done" });
+
+      // Both out in one call: the line that reopens the case names one.
+      const out = await jane("POST", "/api/messages/mailbox-state", {
+        refs: [await ref("request@example.com"), await ref("more@example.com")],
+        spam: false,
+      });
+      expect(out.status).toBe(200);
+      expect(await read(first)).toMatchObject({ status: "open" });
+
+      const started = await jane("POST", "/api/cases", {
+        messages: [await ref("more@example.com")],
+      });
+      expect(started.status).toBe(201);
+      // The request is out of Junk and unanswered: its case stays open.
+      expect(await read(first)).toMatchObject({
+        status: "open",
+        messageCount: 1,
+      });
+    });
+
+    it("changes a case only with the batch that writes its message's mark", async () => {
+      await deliver({ messageId: "request@example.com" });
+      const id = await idOf("request@example.com");
+      const request = await emailIdOf("request@example.com");
+      // More mail than one batch marks, and the request last: its mark is
+      // in the second batch, which fails.
+      const fillers = Array.from({ length: 407 }, (_, n) => `filler-${n}`);
+      await bindings.DB.prepare(
+        `INSERT INTO emails
+           (id, person_id, recipient, received_at, created_at)
+         SELECT value, 'someone', ?1, 1, 1 FROM json_each(?2)`,
+      )
+        .bind(INBOX, JSON.stringify(fillers))
+        .run();
+      await bindings.DB.exec(
+        `CREATE TRIGGER mark_fails BEFORE INSERT ON mailbox_message_state WHEN NEW.message_id = '${request}' BEGIN SELECT RAISE(ABORT, 'the mark fails'); END`,
+      );
+      try {
+        const marked = await jane("POST", "/api/messages/mailbox-state", {
+          refs: [...fillers, request].map((item) => `received:${item}`),
+          spam: true,
+        });
+        expect(marked.status).toBe(500);
+      } finally {
+        await bindings.DB.exec("DROP TRIGGER mark_fails");
+      }
+      // The request is not in Junk, so its case is as it was.
+      expect(await read(id)).toMatchObject({ status: "open", revision: 1 });
+    });
+
+    it("decides a request that was already waiting before the answer taken out of Junk with it", async () => {
+      await getDb()
+        .update(senderIdentities)
+        .set({ spamThreshold: 5, casesSince: nowSeconds() - 3600 })
+        .where(eq(senderIdentities.email, INBOX));
+      await deliver({
+        messageId: "request@example.com",
+        headers: ["X-Spam-Score: 9"],
+      });
+      await deliver({
+        messageId: "answer@example.com",
+        inReplyTo: "request@example.com",
+        headers: ["X-Spam-Score: 9"],
+      });
+      const request = await emailIdOf("request@example.com");
+      const answer = await emailIdOf("answer@example.com");
+      // An earlier "not junk" stopped before deciding the request, and the
+      // request went back to Junk: it is still on the waiting list.
+      await bindings.DB.prepare(
+        "INSERT INTO case_pending (email_id, created_at) VALUES (?1, ?2)",
+      )
+        .bind(request, nowSeconds())
+        .run();
+
+      const out = await jane("POST", "/api/messages/mailbox-state", {
+        refs: [`received:${answer}`, `received:${request}`],
+        spam: false,
+      });
+      expect(out.status).toBe(200);
+      const placed = await getDb()
+        .select({ id: caseMessages.messageId, caseId: caseMessages.caseId })
+        .from(caseMessages);
+      const caseOfEmail = (id: string) =>
+        placed.find((row) => row.id === id)?.caseId;
+      expect(caseOfEmail(request)).toBeDefined();
+      expect(caseOfEmail(answer)).toBe(caseOfEmail(request));
+    });
+
     it("keeps a request and its answer in one case when more mail leaves Junk than is decided at once", async () => {
       await getDb()
         .update(senderIdentities)
@@ -999,6 +1197,13 @@ describe("support cases: the API", () => {
             updatedAt: now,
           },
           {
+            // Mail stored before addresses were lowercased keeps its spelling.
+            inbox: PLAIN_INBOX.toUpperCase(),
+            conversationKey: "p:4",
+            snoozedUntil: now + 600,
+            updatedAt: now,
+          },
+          {
             inbox: "other@postyard.test",
             conversationKey: "p:1",
             assignedUserId: JANE.id,
@@ -1009,7 +1214,7 @@ describe("support cases: the API", () => {
         "GET",
         `/api/admin/inboxes/${PLAIN_INBOX}/conversation-state`,
       );
-      expect(await counted.json()).toEqual({ assigned: 1, snoozed: 1 });
+      expect(await counted.json()).toEqual({ assigned: 1, snoozed: 2 });
       expect(
         (
           await bob("PATCH", `/api/admin/inboxes/${PLAIN_INBOX}`, {
@@ -1031,7 +1236,7 @@ describe("support cases: the API", () => {
       const [recorded] = await audited("inbox.updated");
       expect(JSON.parse(recorded!.details!)).toEqual({
         casesEnabled: { from: false, to: true },
-        clearedForCases: 3,
+        clearedForCases: 4,
       });
       const listed = (await (
         await jane("GET", "/api/admin/inboxes")

@@ -7,7 +7,7 @@ import { citedIdsOf } from "../messages/thread-key";
 import { filesAsJunk, loadInboundRules, matchRules } from "../rules/evaluate";
 import { scoreInbound } from "../spam/filter";
 import { batchSql } from "./batch";
-import { citedCaseSql } from "./match";
+import { citedLinkSql } from "./match";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Db = DrizzleD1Database<any>;
@@ -123,10 +123,17 @@ export interface CaseInboundResult {
  * deleted or filed as junk a moment ago gets none. The batch also removes the
  * message's `case_pending` row: the decision is made. The caller decides
  * whether the message counts at all (live mail); see `ingestParsedEmail`.
+ *
+ * A write to a matched case also depends on the cited message still being
+ * in it. If a teammate moved that message to a case of its own between the
+ * match and the write, nothing is written and the match is made again, once
+ * (`again`); after that the message keeps its `case_pending` row and the
+ * hourly repair decides it.
  */
 export async function recordCaseInbound(
   db: Db,
   input: CaseInboundInput,
+  again = false,
 ): Promise<CaseInboundResult | null> {
   const { emailId, receivedAt, now } = input;
   const inbox = input.inbox.trim().toLowerCase();
@@ -140,20 +147,25 @@ export async function recordCaseInbound(
       WHERE message_kind = 'received' AND message_id = ${emailId}
         AND spam_at IS NOT NULL)
     AND NOT EXISTS (${membership}))`;
-  const join = (caseId: string, origin: "customer" | "auto_response"): SQL =>
+  const join = (
+    caseId: string,
+    origin: "customer" | "auto_response",
+    when: SQL,
+  ): SQL =>
     sql`
       INSERT INTO case_messages
         (case_id, message_kind, message_id, origin, message_at, created_at)
       SELECT ${caseId}, 'received', ${emailId}, ${origin}, ${receivedAt}, ${now}
-      WHERE ${owed}
+      WHERE ${when}
       ON CONFLICT (message_kind, message_id) DO NOTHING`;
-  const decided = sql`DELETE FROM case_pending WHERE email_id = ${emailId}`;
-  // Runs a batch that ends with the join and `decided`. The message's case
-  // is `caseId` if the join took; else whatever case it is in, if any.
+  // Runs a batch that ends with the join and the removal of the pending
+  // row (`decided`). The message's case is `caseId` if the join took; else
+  // whatever case it is in, if any.
   const settle = async (
     caseId: string,
     opened: boolean,
     statements: SQL[],
+    decided = sql`DELETE FROM case_pending WHERE email_id = ${emailId}`,
   ): Promise<CaseInboundResult | null> => {
     const results = await batchSql(db, [...statements, decided]);
     const joined = results[statements.length - 1]?.meta?.changes ?? 0;
@@ -163,13 +175,18 @@ export async function recordCaseInbound(
   };
 
   let matched: string | null = null;
+  // The cited message's `case_messages` row: the one that names `matched`.
+  let link: number | null = null;
   if (input.citedIds.length > 0) {
     const [found] = await db.all<{
       joined: string | null;
       matched: string | null;
+      link: number | null;
     }>(
-      sql`SELECT (${membership}) AS joined,
-                 ${citedCaseSql(inbox, input.citedIds)} AS matched`,
+      sql`SELECT (${membership}) AS joined, m.case_id AS matched, m.id AS link
+          FROM (SELECT 1) one
+          LEFT JOIN case_messages m
+            ON m.id = ${citedLinkSql(inbox, input.citedIds)}`,
     );
     if (found?.joined) {
       // In a case already, by an earlier call or by a teammate: decided.
@@ -177,51 +194,68 @@ export async function recordCaseInbound(
       return { caseId: found.joined, joined: false, opened: false };
     }
     matched = found?.matched ?? null;
-  }
-
-  if (matched && input.autoResponse) {
-    return settle(matched, false, [
-      sql`
-        UPDATE cases SET
-          last_message_at = MAX(last_message_at, ${receivedAt}),
-          updated_at = ${now}
-        WHERE id = ${matched} AND ${owed}`,
-      join(matched, "auto_response"),
-    ]);
+    link = found?.link ?? null;
   }
 
   if (matched) {
-    return settle(matched, false, [
-      // The events read the case as it was, so they come before its update.
-      sql`
-        INSERT INTO case_events
-          (case_id, type, from_value, to_value, origin, message_kind,
-           message_id, dedupe_key, created_at)
-        SELECT id, 'customer_replied', status, 'open', 'customer', 'received',
-               ${emailId}, ${`customer_replied:${emailId}`}, ${now}
-        FROM cases WHERE id = ${matched} AND ${owed}
-        ON CONFLICT (dedupe_key) DO NOTHING`,
-      sql`
-        INSERT INTO case_events
-          (case_id, type, from_value, origin, message_kind, message_id,
-           dedupe_key, created_at)
-        SELECT id, 'unsnoozed', CAST(snoozed_until AS TEXT), 'customer',
-               'received', ${emailId}, ${`unsnoozed:${emailId}`}, ${now}
-        FROM cases
-        WHERE id = ${matched} AND snoozed_until > ${now} AND ${owed}
-        ON CONFLICT (dedupe_key) DO NOTHING`,
-      sql`
-        UPDATE cases SET
-          status = 'open',
-          status_changed_at = CASE
-            WHEN status = 'open' THEN status_changed_at ELSE ${receivedAt} END,
-          revision = revision + 1,
-          snoozed_until = NULL,
-          last_message_at = MAX(last_message_at, ${receivedAt}),
-          updated_at = ${now}
-        WHERE id = ${matched} AND ${owed}`,
-      join(matched, "customer"),
-    ]);
+    // The cited message is still in the case that was matched.
+    const still = sql`EXISTS (
+      SELECT 1 FROM case_messages
+      WHERE id = ${link} AND case_id = ${matched})`;
+    const when = sql`${owed} AND ${still}`;
+    const settled = await settle(
+      matched,
+      false,
+      input.autoResponse
+        ? [
+            sql`
+              UPDATE cases SET
+                last_message_at = MAX(last_message_at, ${receivedAt}),
+                updated_at = ${now}
+              WHERE id = ${matched} AND ${when}`,
+            join(matched, "auto_response", when),
+          ]
+        : [
+            // The events read the case as it was, so they come before its
+            // update.
+            sql`
+              INSERT INTO case_events
+                (case_id, type, from_value, to_value, origin, message_kind,
+                 message_id, dedupe_key, created_at)
+              SELECT id, 'customer_replied', status, 'open', 'customer',
+                     'received', ${emailId},
+                     ${`customer_replied:${emailId}`}, ${now}
+              FROM cases WHERE id = ${matched} AND ${when}
+              ON CONFLICT (dedupe_key) DO NOTHING`,
+            sql`
+              INSERT INTO case_events
+                (case_id, type, from_value, origin, message_kind, message_id,
+                 dedupe_key, created_at)
+              SELECT id, 'unsnoozed', CAST(snoozed_until AS TEXT), 'customer',
+                     'received', ${emailId}, ${`unsnoozed:${emailId}`}, ${now}
+              FROM cases
+              WHERE id = ${matched} AND snoozed_until > ${now} AND ${when}
+              ON CONFLICT (dedupe_key) DO NOTHING`,
+            sql`
+              UPDATE cases SET
+                status = 'open',
+                status_changed_at = CASE
+                  WHEN status = 'open' THEN status_changed_at
+                  ELSE ${receivedAt} END,
+                revision = revision + 1,
+                snoozed_until = NULL,
+                last_message_at = MAX(last_message_at, ${receivedAt}),
+                updated_at = ${now}
+              WHERE id = ${matched} AND ${when}`,
+            join(matched, "customer", when),
+          ],
+      // A match that no longer holds decides nothing: the row stays.
+      sql`DELETE FROM case_pending WHERE email_id = ${emailId} AND ${still}`,
+    );
+    // No case: the message is gone or junk by now, or the cited message was
+    // moved. Matching again tells which, and finds the case it moved to.
+    if (settled || again) return settled;
+    return recordCaseInbound(db, input, true);
   }
 
   if (input.autoResponse) {
@@ -247,7 +281,7 @@ export async function recordCaseInbound(
              ${`created:${emailId}`}, ${now}
       WHERE ${owed}
       ON CONFLICT (dedupe_key) DO NOTHING`,
-    join(caseId, "customer"),
+    join(caseId, "customer", owed),
   ]);
 }
 

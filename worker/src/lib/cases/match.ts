@@ -25,12 +25,34 @@ export function citedCaseSql(
   inbox: string,
   citedIds: string[],
 ): SQL<string | null> {
+  return citedSql(inbox, citedIds, "case_id");
+}
+
+/**
+ * The same match as `citedCaseSql`, as the `case_messages.id` of the cited
+ * message: the row that says which case that message is in. A separation
+ * moves the message by changing that row, so a writer that matched a moment
+ * ago can check that the row still names the case it found.
+ */
+export function citedLinkSql(
+  inbox: string,
+  citedIds: string[],
+): SQL<number | null> {
+  return citedSql(inbox, citedIds, "link");
+}
+
+function citedSql<T>(
+  inbox: string,
+  citedIds: string[],
+  column: "case_id" | "link",
+): SQL<T | null> {
   const cited = citedIds.slice(0, MAX_CITED).map(bareMessageId);
   if (cited.length === 0) return sql<null>`NULL`;
   const json = JSON.stringify(cited);
   const box = inbox.trim().toLowerCase();
-  return sql<string | null>`(SELECT case_id FROM (
-      SELECT c.key AS pos, 0 AS arm, cm.case_id AS case_id
+  const found = sql.raw(column);
+  return sql<T | null>`(SELECT ${found} FROM (
+      SELECT c.key AS pos, 0 AS arm, cm.case_id AS case_id, cm.id AS link
       FROM json_each(${json}) c
       CROSS JOIN emails e
         ON e.message_id IN (c.value, '<' || c.value || '>')
@@ -39,7 +61,7 @@ export function citedCaseSql(
         ON cm.message_kind = 'received' AND cm.message_id = e.id
       CROSS JOIN cases k ON k.id = cm.case_id AND k.inbox = ${box}
       UNION ALL
-      SELECT c.key AS pos, 1 AS arm, cm.case_id AS case_id
+      SELECT c.key AS pos, 1 AS arm, cm.case_id AS case_id, cm.id AS link
       FROM json_each(${json}) c
       CROSS JOIN sent_emails se
         ON se.message_id IN (c.value, '<' || c.value || '>')
@@ -48,7 +70,7 @@ export function citedCaseSql(
         ON cm.message_kind = 'sent' AND cm.message_id = se.id
       CROSS JOIN cases k ON k.id = cm.case_id AND k.inbox = ${box}
       UNION ALL
-      SELECT c.key AS pos, 2 AS arm, cm.case_id AS case_id
+      SELECT c.key AS pos, 2 AS arm, cm.case_id AS case_id, cm.id AS link
       FROM json_each(${json}) c
       CROSS JOIN jmap_message_content jc ON jc.message_id = c.value
       CROSS JOIN sent_emails se

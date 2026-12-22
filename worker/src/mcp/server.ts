@@ -509,9 +509,16 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     guard(ctx, SCOPE_MANAGE, async (input) => {
       const refs = parseRefs(input.refs);
       // A snooze that will be refused (a past time, mail that is in no
-      // support case) is refused before the other fields are written.
+      // support case, mail of a case filed as junk in this same call) is
+      // refused before the other fields are written.
       if (input.snoozeUntil !== undefined) {
-        await assertCanSnooze(db, allowed, refs, input.snoozeUntil);
+        await assertCanSnooze(
+          db,
+          allowed,
+          refs,
+          input.snoozeUntil,
+          input.spam === true,
+        );
       }
       if (
         input.archived !== undefined ||

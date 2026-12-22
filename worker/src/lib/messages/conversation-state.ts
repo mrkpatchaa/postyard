@@ -221,19 +221,50 @@ const keepsConversationState = (inbox: string) =>
   sql`NOT ${casesOnSql(sql`${inbox.trim().toLowerCase()}`)}`;
 
 /**
+ * The conversations of `asked` that `written` lacks were left alone by
+ * their write: their inbox started using support cases after the targets
+ * were read. Says so, once everything else is done.
+ */
+function assertAllWritten(
+  asked: ResolvedConversation[],
+  written: ResolvedConversation[],
+): void {
+  if (written.length === asked.length) return;
+  const skipped = new Set(
+    asked.filter((c) => !written.includes(c)).map((c) => c.inbox),
+  );
+  throw new MessageStateConflictError(
+    "INBOX_USES_CASES",
+    `${[...skipped].join(", ")} has just started using support cases. Nothing was changed there: try again`,
+  );
+}
+
+/**
  * Refuses what `snoozeConversations` would refuse for these messages,
  * without writing: for a caller that changes other state in the same call
- * and must not be left half done.
+ * and must not be left half done. `junked` says that call also files the
+ * messages as junk, which can resolve their case: with a snooze that is
+ * refused for mail of a case, since a resolved case is not snoozed.
+ *
+ * It reads the state as it is now. A change made by someone else before
+ * the caller's own writes can still refuse the snooze after them.
  */
 export async function assertCanSnooze(
   db: DrizzleD1Database<any>,
   allowed: AllowedInboxes,
   refs: MessageRef[],
   until: number | null,
+  junked = false,
 ): Promise<void> {
   assertSnoozeTime(until, Math.floor(Date.now() / 1000));
   const { caseIds } = await resolveTargets(db, allowed, refs, false);
-  if (until !== null) await assertSnoozable(db, caseIds);
+  if (until === null) return;
+  if (junked && caseIds.length > 0) {
+    throw new InvalidMessageStateError(
+      "Mail of a support case cannot be filed as junk and snoozed in one call: junk can resolve its case, and a resolved case is not snoozed",
+    );
+  }
+  await assertSnoozable(db, caseIds);
 }
 
 /** Refuses a snooze time that is past or more than 366 days away. */
@@ -303,8 +334,9 @@ export async function snoozeConversations(
   if (until !== null && !arrived) await assertSnoozable(db, caseIds);
 
   const before = await conversationStateBefore(db, userId, conversations);
+  const written: ResolvedConversation[] = [];
   for (const conversation of conversations) {
-    await db.run(sql`
+    const result = await db.run(sql`
       INSERT INTO inbox_conversation_state
         (inbox, conversation_key, snoozed_until, snoozed_by, updated_at)
       SELECT ${conversation.inbox}, ${conversation.conversationKey}, ${until},
@@ -314,10 +346,13 @@ export async function snoozeConversations(
         snoozed_until = excluded.snoozed_until,
         snoozed_by = excluded.snoozed_by,
         updated_at = excluded.updated_at`);
+    if ((result.meta?.changes ?? 0) > 0) written.push(conversation);
   }
 
-  await auditSnooze(db, userId, conversations, until, before);
+  // The audit and the answer speak of what was written, not of what was asked.
+  await auditSnooze(db, userId, written, until, before);
   await setCaseSnooze(db, { caseIds, until, now });
+  assertAllWritten(conversations, written);
   return conversations.length + caseIds.length;
 }
 
@@ -353,8 +388,9 @@ export async function assignConversations(
 
   const before = await conversationStateBefore(db, _actorUserId, conversations);
   const now = Math.floor(Date.now() / 1000);
+  const written: ResolvedConversation[] = [];
   for (const conversation of conversations) {
-    await db.run(sql`
+    const result = await db.run(sql`
       INSERT INTO inbox_conversation_state
         (inbox, conversation_key, assigned_user_id, assigned_at, updated_at)
       SELECT ${conversation.inbox}, ${conversation.conversationKey}, ${userId},
@@ -364,15 +400,17 @@ export async function assignConversations(
         assigned_user_id = excluded.assigned_user_id,
         assigned_at = excluded.assigned_at,
         updated_at = excluded.updated_at`);
+    if ((result.meta?.changes ?? 0) > 0) written.push(conversation);
   }
 
-  await auditAssign(db, _actorUserId, conversations, assignee, before);
+  await auditAssign(db, _actorUserId, written, assignee, before);
   await setCaseOwner(db, {
     caseIds,
     assignee,
     openedBy: arrivedEmailId,
     now,
   });
+  assertAllWritten(conversations, written);
   return conversations.length + caseIds.length;
 }
 

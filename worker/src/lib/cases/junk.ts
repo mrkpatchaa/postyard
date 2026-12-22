@@ -145,6 +145,10 @@ function reopenCasesOutOfJunk(emailIds: string[], now: number): SQL[] {
  * are put on the pending list and returned, for `decidePendingNow` once the
  * batch is done. If deciding fails, the hourly repair finds them there.
  *
+ * One that waits there already is returned too (the update changes
+ * nothing): a request left waiting by an earlier call is decided with its
+ * answer, before it.
+ *
  * Older mail and imported mail get no case this way: a teammate starts one.
  */
 function oweCasesOutOfJunk(emailIds: string[], now: number): SQL {
@@ -161,9 +165,12 @@ function oweCasesOutOfJunk(emailIds: string[], now: number): SQL {
       AND NOT EXISTS (
         SELECT 1 FROM case_messages cm
         WHERE cm.message_kind = 'received' AND cm.message_id = e.id)
-    ON CONFLICT (email_id) DO NOTHING
+    ON CONFLICT (email_id) DO UPDATE SET created_at = case_pending.created_at
     RETURNING email_id AS id`;
 }
+
+/** The most statements `junkCaseStatements` returns. */
+export const JUNK_CASE_STATEMENTS = 3;
 
 /**
  * What a junk mark on these received messages (`emails.id`) means for their
@@ -185,7 +192,7 @@ export function junkCaseStatements(
       ];
 }
 
-/** The messages `junkCaseStatements(ids, false, now)` put on the pending list. */
+/** The messages `junkCaseStatements(ids, false, now)` left on the pending list. */
 export function owedCases(results: D1Result[]): string[] {
   return ((results[0]?.results ?? []) as { id: string }[]).map((row) => row.id);
 }
