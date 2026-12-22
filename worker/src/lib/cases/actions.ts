@@ -621,16 +621,27 @@ async function separate(
   const { caseId, from, refs, now } = input;
   const moved = refs.map(refKey);
   const movedSet = new Set(moved);
+  // A customer message of case `c` that stays and is not in Junk.
+  const stayingOutsideJunk = sql`
+    SELECT 1 FROM case_messages cm
+    WHERE cm.case_id = c.id AND cm.origin = 'customer'
+      AND cm.message_kind || ':' || cm.message_id NOT IN ${jsonList(moved)}
+      AND NOT EXISTS (
+        SELECT 1 FROM mailbox_message_state m
+        WHERE m.message_kind = 'received' AND m.message_id = cm.message_id
+          AND m.spam_at IS NOT NULL)`;
   const [old] = await db.all<{
     status: CaseStatus;
     revision: number;
     staying: number;
+    outside: number;
   }>(sql`
     SELECT c.status, c.revision,
       (SELECT COUNT(*) FROM case_messages cm
        WHERE cm.case_id = c.id AND cm.message_kind = 'received'
          AND cm.message_kind || ':' || cm.message_id
-             NOT IN ${jsonList(moved)}) AS staying
+             NOT IN ${jsonList(moved)}) AS staying,
+      EXISTS (${stayingOutsideJunk}) AS outside
     FROM cases c WHERE c.id = ${from}`);
   if (!old) return false;
   if (old.staying === 0) {
@@ -647,19 +658,39 @@ async function separate(
   // mark moved, so it says nothing about the moved ones alone. Anything
   // written to the history after this read stops the batch (`intact`): an
   // owner, a snooze or a delivered reply does not raise the revision.
+  //
+  // One junk mark's line does belong to the run: the one that put the case
+  // back when mail left Junk, if no customer message outside Junk stays.
+  // The mail it spoke for is then all leaving, and what stays is the case
+  // the junk mark had resolved. The restore then depends on that still
+  // being so when it is written (`restorable`).
   const recent = await db.all<{
     id: number;
     type: string;
     from_value: string | null;
+    to_value: string | null;
     message_kind: string | null;
     message_id: string | null;
   }>(sql`
-    SELECT id, type, from_value, message_kind, message_id FROM case_events
+    SELECT id, type, from_value, to_value, message_kind, message_id
+    FROM case_events
     WHERE case_id = ${from} ORDER BY id DESC LIMIT ${HISTORY_READ}`);
   const newestEvent = recent[0]?.id ?? null;
   let before: string | null = null;
   let run = 0;
+  let onlyJunkStays = false;
   for (const event of recent) {
+    if (
+      !old.outside &&
+      event.type === "status_changed" &&
+      event.message_id !== null &&
+      event.to_value !== "done"
+    ) {
+      run++;
+      before = event.from_value;
+      onlyJunkStays = true;
+      continue;
+    }
     if (
       event.type === "status_changed" ||
       event.message_id === null ||
@@ -698,6 +729,10 @@ async function separate(
             NOT IN ${jsonList(moved)})
     AND ${casesOnSql(sql`c.inbox`)}`;
   const made = sql`EXISTS (SELECT 1 FROM cases WHERE id = ${caseId})`;
+  // When the earlier status is restored. True before and after the move.
+  const restorable = onlyJunkStays
+    ? sql`c.status = 'open' AND NOT EXISTS (${stayingOutsideJunk})`
+    : sql`c.status = 'open'`;
   const movedMessages = sql`
     FROM case_messages cm
     WHERE cm.case_id = ${from}
@@ -738,7 +773,7 @@ async function separate(
       SELECT c.id, 'status_changed', c.status, ${restoreTo}, ${who.origin},
              ${who.userSql}, ${now}
       FROM cases c
-      WHERE c.id = ${from} AND c.status = 'open' AND ${made}`);
+      WHERE c.id = ${from} AND ${restorable} AND ${made}`);
   }
   statements.push(
     sql`
@@ -748,13 +783,13 @@ async function separate(
         AND ${made}`,
     sql`
       UPDATE cases AS c SET
-        status = CASE WHEN ${restoreTo} IS NOT NULL AND c.status = 'open'
+        status = CASE WHEN ${restoreTo} IS NOT NULL AND ${restorable}
                       THEN ${restoreTo} ELSE c.status END,
         status_changed_at = CASE
-          WHEN ${restoreTo} IS NOT NULL AND c.status = 'open'
+          WHEN ${restoreTo} IS NOT NULL AND ${restorable}
           THEN ${now} ELSE c.status_changed_at END,
         snoozed_until = CASE
-          WHEN ${restoreTo} = 'done' AND c.status = 'open'
+          WHEN ${restoreTo} = 'done' AND ${restorable}
           THEN NULL ELSE c.snoozed_until END,
         revision = c.revision + 1,
         last_message_at = (SELECT MAX(cm.message_at) FROM case_messages cm

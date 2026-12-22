@@ -16,6 +16,7 @@ import {
 } from "../lib/messages/row-state";
 import {
   InvalidMessageStateError,
+  MessageStateConflictError,
   setMailboxState,
   setRowPins,
   setUserState,
@@ -126,7 +127,7 @@ const updateRoute = createRoute({
         },
       },
       description:
-        "`snoozedUntil` on a row with mail in an inbox that uses support cases: a row is a customer, and there the snooze belongs to each case (docs/cases.md). Nothing was written",
+        "`snoozedUntil` on a row with mail in an inbox that uses support cases, or that started using them while the call was running: a row is a customer, and there the snooze belongs to each case (docs/cases.md). Nothing was written",
     },
   },
 });
@@ -211,10 +212,13 @@ mailStateRouter.openapi(updateRoute, async (c) => {
 
   const undo: UndoStep[] = [];
   let wrote = false;
+  // A write that finished: from then on a failure is a partial result.
+  let saved = false;
   let state: Map<string, RowMailState> = new Map();
   const write = async (fn: () => Promise<unknown>) => {
     wrote = true;
     await fn();
+    saved = true;
   };
   const mailbox = async (
     targets: RowMessage[],
@@ -285,9 +289,10 @@ mailStateRouter.openapi(updateRoute, async (c) => {
       const changed = [...byConversation.values()];
       if (changed.length > 0) {
         await write(() =>
-          inChunks(changed.map(refOf), (chunk) =>
-            snoozeConversations(db, allowed, user.id, chunk, until),
-          ),
+          inChunks(changed.map(refOf), async (chunk) => {
+            await snoozeConversations(db, allowed, user.id, chunk, until);
+            saved = true;
+          }),
         );
         const byPrevious = new Map<number | null, string[]>();
         for (const m of changed) {
@@ -340,6 +345,22 @@ mailStateRouter.openapi(updateRoute, async (c) => {
   } catch (error) {
     if (!wrote && error instanceof InvalidMessageStateError) {
       return c.json({ error: error.message }, 400);
+    }
+    if (
+      !saved &&
+      error instanceof MessageStateConflictError &&
+      error.written === 0
+    ) {
+      // An inbox was switched to support cases after the check above, and
+      // the snooze was refused whole: the same answer as that check.
+      return c.json(
+        {
+          error:
+            "An inbox of these rows has just started using support cases: snooze the case, not the customer's row",
+          code: "INBOX_USES_CASES" as const,
+        },
+        409,
+      );
     }
     if (!wrote) throw error;
     console.error("mail-state: failed after a partial write", error);

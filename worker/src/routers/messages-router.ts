@@ -54,11 +54,12 @@ const errorResponse = (description: string) => ({
 
 /**
  * An inbox with support cases on keeps its owners and snoozes on the cases
- * (docs/cases.md): a message that is in none cannot take one.
+ * (docs/cases.md): a message that is in none cannot take one, and a
+ * conversation of an inbox that has just switched is left alone.
  */
 const noCaseResponse = {
   description:
-    "The message's inbox uses support cases and the message is in none: `code` is `MESSAGE_HAS_NO_CASE`. Nothing was changed",
+    "`code` is `MESSAGE_HAS_NO_CASE`: the message's inbox uses support cases and the message is in none; nothing was changed. Or `INBOX_USES_CASES`: an inbox started using support cases while the call was running; its conversations were left alone and the rest of the call was done",
   content: {
     "application/json": {
       schema: ErrorSchema.extend({ code: z.string() }),

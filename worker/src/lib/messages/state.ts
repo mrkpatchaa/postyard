@@ -66,6 +66,11 @@ export class MessageStateConflictError extends InvalidMessageStateError {
   constructor(
     readonly code: "MESSAGE_HAS_NO_CASE" | "INBOX_USES_CASES" | "CASE_CHANGED",
     message: string,
+    /**
+     * How many of its targets the call had changed when it was refused.
+     * Zero: nothing was written.
+     */
+    readonly written = 0,
   ) {
     super(message);
     this.name = "MessageStateConflictError";

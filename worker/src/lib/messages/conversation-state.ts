@@ -228,6 +228,7 @@ const keepsConversationState = (inbox: string) =>
 function assertAllWritten(
   asked: ResolvedConversation[],
   written: ResolvedConversation[],
+  cases: number,
 ): void {
   if (written.length === asked.length) return;
   const skipped = new Set(
@@ -236,6 +237,7 @@ function assertAllWritten(
   throw new MessageStateConflictError(
     "INBOX_USES_CASES",
     `${[...skipped].join(", ")} has just started using support cases. Nothing was changed there: try again`,
+    written.length + cases,
   );
 }
 
@@ -352,7 +354,7 @@ export async function snoozeConversations(
   // The audit and the answer speak of what was written, not of what was asked.
   await auditSnooze(db, userId, written, until, before);
   await setCaseSnooze(db, { caseIds, until, now });
-  assertAllWritten(conversations, written);
+  assertAllWritten(conversations, written, caseIds.length);
   return conversations.length + caseIds.length;
 }
 
@@ -410,7 +412,7 @@ export async function assignConversations(
     openedBy: arrivedEmailId,
     now,
   });
-  assertAllWritten(conversations, written);
+  assertAllWritten(conversations, written, caseIds.length);
   return conversations.length + caseIds.length;
 }
 

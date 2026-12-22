@@ -15,6 +15,7 @@ import {
 } from "../inbox-permissions";
 import { InvalidCursorError } from "../messages/cursor";
 import type { MessageRef } from "../messages/types";
+import { batchSql } from "./batch";
 import { canOpenSql, casesOnSql } from "./enabled";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -207,17 +208,28 @@ export interface CasePage {
 }
 
 /**
+ * The most inboxes a list over several is read from one at a time. Beyond
+ * that it is read in one pass by `cases_status_changed_idx`.
+ */
+const INBOXES_READ_APART = 20;
+
+/**
  * One page of a view, over one inbox or every inbox the reader can open.
  * Null for an inbox the reader cannot open or that has cases off.
  *
- * Read in index order: the cases of one inbox by `cases_inbox_status_idx`,
- * those of several by `cases_status_changed_idx` with the inboxes as a
- * filter. The `+` keeps SQLite off the inbox index there, which would read
- * every case of the view and sort them. So a page of a view of one status
- * costs about a page; over several inboxes it also steps over the cases of
- * that status in the inboxes the reader cannot open. `snoozed` spans two
- * statuses: it reads the unresolved cases and sorts the snoozed ones, which
- * is what the counts read too.
+ * Read in index order (`cases_inbox_status_idx`), one inbox at a time: a
+ * list over several inboxes takes the head of each, in one batch, and keeps
+ * the first page of them all. So a page of a view of one status costs about
+ * a page per inbox, however many cases the other inboxes hold. Reading them
+ * together by time would step over every case of that status in the
+ * inboxes the reader cannot open, and resolved cases only grow. `snoozed`
+ * spans two statuses: it reads the inbox's unresolved cases and sorts the
+ * snoozed ones, which is what the counts read too.
+ *
+ * A reader with more inboxes than `INBOXES_READ_APART` gets the one pass by
+ * time after all, with the inboxes as a filter. The `+` keeps SQLite off
+ * the inbox index there, which would read every case of the view and sort
+ * them.
  *
  * Ties in time follow the order the cases were stored in (the rowid both
  * indexes end with). The inboxes are read first and bound: asking "is this
@@ -248,10 +260,7 @@ export async function listCases(
     return asked === undefined ? { cases: [], nextCursor: null } : null;
   }
 
-  const scope =
-    inboxes.length === 1
-      ? sql`c.inbox = ${inboxes[0]}`
-      : sql`+c.inbox IN ${jsonList(inboxes)}`;
+  const inView = viewSql(view, query.userId, now);
   const after = !cursor
     ? sql``
     : ascending
@@ -260,19 +269,60 @@ export async function listCases(
   const order = ascending
     ? sql`c.status_changed_at, c.rowid`
     : sql`c.status_changed_at DESC, c.rowid DESC`;
-  const rows = await db.all<SummaryRow>(sql`
-    ${summarySelect(now)}
-    WHERE ${viewSql(view, query.userId, now)} AND ${scope} ${after}
-    ORDER BY ${order}
-    LIMIT ${CASES_PER_PAGE + 1}`);
-  const page = rows.slice(0, CASES_PER_PAGE);
-  const last = page[page.length - 1];
+  const limit = CASES_PER_PAGE + 1;
+
+  let rows: SummaryRow[];
+  let more: boolean;
+  let end: Cursor | null;
+  if (inboxes.length === 1 || inboxes.length > INBOXES_READ_APART) {
+    const scope =
+      inboxes.length === 1
+        ? sql`c.inbox = ${inboxes[0]}`
+        : sql`+c.inbox IN ${jsonList(inboxes)}`;
+    const read = await db.all<SummaryRow>(sql`
+      ${summarySelect(now)}
+      WHERE ${inView} AND ${scope} ${after}
+      ORDER BY ${order}
+      LIMIT ${limit}`);
+    rows = read.slice(0, CASES_PER_PAGE);
+    more = read.length > CASES_PER_PAGE;
+    const last = rows[rows.length - 1];
+    end = last ? { at: last.status_changed_at, seq: last.seq } : null;
+  } else {
+    const heads = await batchSql(
+      db,
+      inboxes.map(
+        (inbox) => sql`
+          SELECT c.id, c.status_changed_at AS at, c.rowid AS seq
+          FROM cases c
+          WHERE ${inView} AND c.inbox = ${inbox} ${after}
+          ORDER BY ${order}
+          LIMIT ${limit}`,
+      ),
+    );
+    const merged = heads
+      .flatMap((head) => head.results as (Cursor & { id: string })[])
+      .sort((a, b) =>
+        ascending ? a.at - b.at || a.seq - b.seq : b.at - a.at || b.seq - a.seq,
+      );
+    const kept = merged.slice(0, CASES_PER_PAGE);
+    more = merged.length > CASES_PER_PAGE;
+    const last = kept[kept.length - 1];
+    end = last ? { at: last.at, seq: last.seq } : null;
+    // A case that left the view since the heads were read is left out.
+    const found =
+      kept.length === 0
+        ? []
+        : await db.all<SummaryRow>(sql`
+            ${summarySelect(now)}
+            WHERE c.id IN ${jsonList(kept.map((item) => item.id))}
+              AND ${inView}`);
+    const byId = new Map(found.map((row) => [row.id, row]));
+    rows = kept.flatMap((item) => byId.get(item.id) ?? []);
+  }
   return {
-    cases: page.map(toSummary),
-    nextCursor:
-      rows.length > CASES_PER_PAGE && last
-        ? encodeCursor({ at: last.status_changed_at, seq: last.seq })
-        : null,
+    cases: rows.map(toSummary),
+    nextCursor: more && end ? encodeCursor(end) : null,
   };
 }
 

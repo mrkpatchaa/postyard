@@ -7,7 +7,7 @@ import { citedIdsOf } from "../messages/thread-key";
 import { filesAsJunk, loadInboundRules, matchRules } from "../rules/evaluate";
 import { scoreInbound } from "../spam/filter";
 import { batchSql } from "./batch";
-import { citedLinkSql } from "./match";
+import { citedLinkSql, citedPendingSql } from "./match";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Db = DrizzleD1Database<any>;
@@ -129,12 +129,25 @@ export interface CaseInboundResult {
  * match and the write, nothing is written and the match is made again, once
  * (`again`); after that the message keeps its `case_pending` row and the
  * hourly repair decides it.
+ *
+ * A message that matches no case but cites one that is itself waiting for
+ * its case (a request whose decision failed, or one taken out of Junk by an
+ * earlier call) has that one decided first, then is matched again. In any
+ * other order each would open a case, and nothing joins two cases.
+ *
+ * `attempt` is for the calls this function makes to itself.
  */
 export async function recordCaseInbound(
   db: Db,
   input: CaseInboundInput,
-  again = false,
+  attempt: {
+    /** The match was made again after the cited message moved. */
+    again?: boolean;
+    /** How many messages are waiting on this decision, each citing the next. */
+    depth?: number;
+  } = {},
 ): Promise<CaseInboundResult | null> {
+  const { again = false, depth = 0 } = attempt;
   const { emailId, receivedAt, now } = input;
   const inbox = input.inbox.trim().toLowerCase();
   const membership = sql`
@@ -177,13 +190,21 @@ export async function recordCaseInbound(
   let matched: string | null = null;
   // The cited message's `case_messages` row: the one that names `matched`.
   let link: number | null = null;
+  // A cited message whose own case is still to be decided.
+  let waits: string | null = null;
   if (input.citedIds.length > 0) {
+    const pending =
+      depth < MAX_WAITING_CHAIN
+        ? citedPendingSql(inbox, input.citedIds, emailId)
+        : sql`NULL`;
     const [found] = await db.all<{
       joined: string | null;
       matched: string | null;
       link: number | null;
+      waits: string | null;
     }>(
-      sql`SELECT (${membership}) AS joined, m.case_id AS matched, m.id AS link
+      sql`SELECT (${membership}) AS joined, m.case_id AS matched, m.id AS link,
+                 ${pending} AS waits
           FROM (SELECT 1) one
           LEFT JOIN case_messages m
             ON m.id = ${citedLinkSql(inbox, input.citedIds)}`,
@@ -195,6 +216,7 @@ export async function recordCaseInbound(
     }
     matched = found?.matched ?? null;
     link = found?.link ?? null;
+    waits = found?.waits ?? null;
   }
 
   if (matched) {
@@ -255,7 +277,15 @@ export async function recordCaseInbound(
     // No case: the message is gone or junk by now, or the cited message was
     // moved. Matching again tells which, and finds the case it moved to.
     if (settled || again) return settled;
-    return recordCaseInbound(db, input, true);
+    return recordCaseInbound(db, input, { again: true, depth });
+  }
+
+  if (waits) {
+    // What it answers comes first. Then this message is matched again,
+    // without waiting a second time: whatever that decision was, it stands.
+    const [first] = await pendingRows(db, sql`q.email_id = ${waits}`, 1);
+    if (first) await decidePending(db, first, now, depth + 1);
+    return recordCaseInbound(db, input, { again, depth: MAX_WAITING_CHAIN });
   }
 
   if (input.autoResponse) {
@@ -284,6 +314,13 @@ export async function recordCaseInbound(
     join(caseId, "customer", owed),
   ]);
 }
+
+/**
+ * How many waiting messages, each citing the next, are decided ahead of the
+ * one that cites them. It bounds the queries of one decision, and ends a
+ * loop of messages that cite each other.
+ */
+const MAX_WAITING_CHAIN = 3;
 
 /** Ends a message's wait for a case when none is owed. */
 async function dropCasePending(db: Db, emailId: string): Promise<void> {
@@ -347,6 +384,7 @@ async function decidePending(
   db: Db,
   row: PendingRow,
   now: number,
+  depth = 0,
 ): Promise<CaseInboundResult | null> {
   if (!row.cases_on) {
     // Cases were turned off for the inbox since.
@@ -359,14 +397,18 @@ async function decidePending(
   } catch {
     // Unreadable headers: treated as a person's mail.
   }
-  return recordCaseInbound(db, {
-    inbox: row.inbox,
-    emailId: row.id,
-    citedIds: citedIdsOf(row.in_reply_to, row.references_header),
-    receivedAt: row.received_at,
-    now,
-    autoResponse: isAutoResponse(headers, row.sender ?? undefined),
-  });
+  return recordCaseInbound(
+    db,
+    {
+      inbox: row.inbox,
+      emailId: row.id,
+      citedIds: citedIdsOf(row.in_reply_to, row.references_header),
+      receivedAt: row.received_at,
+      now,
+      autoResponse: isAutoResponse(headers, row.sender ?? undefined),
+    },
+    { depth },
+  );
 }
 
 /**
