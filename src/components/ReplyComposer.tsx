@@ -152,7 +152,18 @@ export default function ReplyComposer({
       if (draft.bodyHtml) setBodyHtml(draft.bodyHtml);
       if (draft.bodyText) setBodyText(draft.bodyText);
       if (draft.cc) setCc(draft.cc);
-      if (draft.fromAddress) setFromAddress(draft.fromAddress);
+      // A reply to a case goes out from the case's inbox only: a draft of
+      // the same message written elsewhere may name another one.
+      const from = draft.fromAddress;
+      if (
+        from &&
+        (!caseReply ||
+          recipients.some(
+            (address) => address.toLowerCase() === from.toLowerCase(),
+          ))
+      ) {
+        setFromAddress(from);
+      }
     },
   });
 

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { LifeBuoy } from "lucide-react";
-import { startCase } from "@/lib/api";
+import { fetchCasesByMessage, startCase } from "@/lib/api";
 import { refreshCaseCounts } from "@/hooks/useCaseCounts";
 import { refreshCaseLabels, useCaseOfMessage } from "@/hooks/useCaseOfMessage";
 import { showToast } from "@/lib/toast";
@@ -62,6 +62,17 @@ function StartCase({
   async function start() {
     setStarting(true);
     try {
+      // Someone else may have put it in a case since the label was read,
+      // and starting one then would take it out of theirs.
+      const now = await fetchCasesByMessage([messageRef]);
+      if (now.cases.length > 0) {
+        refreshCaseLabels();
+        showToast({
+          kind: "info",
+          message: "This message is in a case already",
+        });
+        return;
+      }
       const started = await startCase([messageRef]);
       refreshCaseLabels();
       refreshCaseCounts();

@@ -5,6 +5,7 @@ import {
   type AdminInbox,
 } from "@/lib/api";
 import { refreshCaseCounts } from "@/hooks/useCaseCounts";
+import { refreshCaseLabels } from "@/hooks/useCaseOfMessage";
 import { cn } from "@/lib/utils";
 
 function plural(count: number, one: string, many: string): string {
@@ -71,6 +72,7 @@ export default function CasesControl({ inbox, onChange }: Props) {
       });
       onChange({ casesEnabled: saved.casesEnabled });
       refreshCaseCounts();
+      refreshCaseLabels();
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Could not change the setting",

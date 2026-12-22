@@ -70,6 +70,10 @@ test.describe.serial("support cases", () => {
     await expect(caseRow(page, "Login")).toBeVisible();
 
     // The invoice case: take it, answer and resolve in one go.
+    const invoiceCase = await caseRow(page, "Invoice").getAttribute(
+      "data-case-id",
+    );
+    expect(invoiceCase).toBeTruthy();
     await caseRow(page, "Invoice").click();
     const detail = page.getByTestId(TEST_IDS.caseDetail);
     await expect(detail.getByTestId(TEST_IDS.caseStatus)).toHaveText("Open");
@@ -109,8 +113,13 @@ test.describe.serial("support cases", () => {
       subject: "Re: Invoice",
       inReplyTo: "invoice@customers.test",
     });
+    // The same case, not a new one that the answer opened.
     await page.getByTestId(TEST_IDS.casesView("open")).click();
-    await expect(caseRow(page, "Invoice")).toBeVisible();
-    await expect(caseRow(page, "Login")).toBeVisible();
+    await expect(
+      page.locator(
+        `[data-testid="${TEST_IDS.caseRow}"][data-case-id="${invoiceCase}"]`,
+      ),
+    ).toBeVisible();
+    await expect(page.getByTestId(TEST_IDS.caseRow)).toHaveCount(2);
   });
 });

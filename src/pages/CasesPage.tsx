@@ -111,13 +111,18 @@ export default function CasesPage() {
 
   // The list asked for last: an older answer that comes late is dropped.
   const asked = useRef(0);
+  // A first read of this list is on its way: the read that replaces it
+  // takes over its spinner and its error.
+  const firstPending = useRef(false);
   const loadList = useCallback(
-    async (quiet: boolean) => {
+    async (refreshOnly: boolean) => {
       const mine = ++asked.current;
-      if (!quiet) {
+      if (!refreshOnly) {
+        firstPending.current = true;
         setLoading(true);
         setError(null);
       }
+      const quiet = !firstPending.current;
       try {
         const page = await fetchCases({ inbox: inbox ?? undefined, view });
         if (asked.current !== mine) return;
@@ -133,11 +138,18 @@ export default function CasesPage() {
           failure instanceof Error ? failure.message : "Couldn’t load cases",
         );
       } finally {
-        if (asked.current === mine && !quiet) setLoading(false);
+        if (asked.current === mine) {
+          firstPending.current = false;
+          setLoading(false);
+        }
       }
     },
     [inbox, view],
   );
+  // For what ends later than the render it started in (an action on a case):
+  // the list read again is the one on screen then.
+  const loadListNow = useRef(loadList);
+  loadListNow.current = loadList;
 
   useEffect(() => {
     if (!loaded || counts.length === 0) return;
@@ -145,8 +157,10 @@ export default function CasesPage() {
   }, [counts.length, loadList, loaded]);
 
   async function loadMore() {
-    if (!nextCursor || loadingMore) return;
-    const mine = asked.current;
+    if (!nextCursor || loadingMore || loading) return;
+    // A refresh of the first page on its way is dropped: its cursor would
+    // not follow the page asked for here.
+    const mine = ++asked.current;
     setLoadingMore(true);
     try {
       const page = await fetchCases({
@@ -180,7 +194,11 @@ export default function CasesPage() {
     setRefreshKey((key) => key + 1);
     if (pagesRef.current === 1) void loadList(true);
   }, [loadList]);
-  useRealtimeUpdates(refresh);
+  const onMail = useCallback(() => {
+    refreshCaseCounts();
+    refresh();
+  }, [refresh]);
+  useRealtimeUpdates(onMail);
   useEffect(() => onInboxRefresh(refresh), [refresh]);
   useEffect(() => {
     window.addEventListener("focus", refresh);
@@ -190,6 +208,16 @@ export default function CasesPage() {
   useEffect(() => {
     if (caseId) setMobilePane("case");
   }, [caseId]);
+
+  // The inboxes this user reads changed: the open case may be one they
+  // cannot read any more, so it is asked for again.
+  const inboxesBefore = useRef(inboxKey);
+  useEffect(() => {
+    if (inboxesBefore.current === inboxKey) return;
+    // Not for the first answer: the case is being read for the first time.
+    if (inboxesBefore.current) setRefreshKey((key) => key + 1);
+    inboxesBefore.current = inboxKey;
+  }, [inboxKey]);
 
   const search = searchParams.toString();
   const openCase = (id: string) =>
@@ -282,7 +310,7 @@ export default function CasesPage() {
           onChanged={() => {
             refreshCaseCounts();
             // Their own change: the list follows it, from the top.
-            void loadList(true);
+            void loadListNow.current(true);
           }}
         />
       </div>

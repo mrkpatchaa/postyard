@@ -87,37 +87,49 @@ export default function CaseDetail({
   } | null>(null);
   const [customSnooze, setCustomSnooze] = useState<string | null>(null);
   const [toggled, setToggled] = useState<ReadonlySet<string>>(new Set());
-  // The case asked for last: an older answer that comes late is dropped.
-  const wanted = useRef<string | null>(null);
+  // The case on screen now. An action that ends after another case was
+  // opened must not read its own case back over it.
+  const shown = useRef(caseId);
+  shown.current = caseId;
+  // The read asked for last: an older answer that comes late is dropped.
+  const asked = useRef(0);
+  // A first read of the case is on its way: the read that replaces it
+  // takes over its spinner and its error.
+  const firstPending = useRef(false);
   const seenAsked = useRef(new Set<string>());
 
   const load = useCallback(
     async (fresh: boolean) => {
-      if (!caseId) return;
-      wanted.current = caseId;
+      if (!caseId || shown.current !== caseId) return;
+      const mine = ++asked.current;
       if (fresh) {
+        firstPending.current = true;
         setLoading(true);
         setDetail(null);
         setProblem(null);
       }
+      const first = firstPending.current;
       try {
         const read = await fetchCase(caseId);
-        if (wanted.current !== caseId) return;
+        if (asked.current !== mine) return;
         setDetail(read);
         setProblem(null);
       } catch (error) {
-        if (wanted.current !== caseId) return;
+        if (asked.current !== mine) return;
         if (error instanceof ApiError && error.status === 404) {
           setDetail(null);
           setProblem("This case is not here any more.");
-        } else if (fresh) {
+        } else if (first) {
           setProblem(
             error instanceof Error ? error.message : "Couldn’t load the case",
           );
         }
         // A refresh that fails keeps what is shown.
       } finally {
-        if (wanted.current === caseId && fresh) setLoading(false);
+        if (asked.current === mine) {
+          firstPending.current = false;
+          setLoading(false);
+        }
       }
     },
     [caseId],
@@ -129,7 +141,9 @@ export default function CaseDetail({
     setToggled(new Set());
     if (caseId) void load(true);
     else {
-      wanted.current = null;
+      asked.current += 1;
+      firstPending.current = false;
+      setLoading(false);
       setDetail(null);
       setProblem(null);
     }
@@ -175,6 +189,10 @@ export default function CaseDetail({
     () => (detail ? buildTimeline(detail, people) : []),
     [detail, people],
   );
+  // The same array for as long as the inbox is the same: the composer
+  // prepares its recipients again whenever this one changes.
+  const caseInbox = detail?.case.inbox ?? null;
+  const replyFrom = useMemo(() => (caseInbox ? [caseInbox] : []), [caseInbox]);
 
   if (!caseId) {
     return (
@@ -242,10 +260,12 @@ export default function CaseDetail({
     }
     setBusy(true);
     try {
+      const from = shown.current;
       const started = await startCase([message.ref]);
       refreshCaseLabels();
       onChanged();
-      onOpenCase(started.case.id);
+      // Not if another case was opened meanwhile: that one stays.
+      if (shown.current === from) onOpenCase(started.case.id);
     } catch (error) {
       showToast({
         kind: "error",
@@ -347,6 +367,7 @@ export default function CaseDetail({
                     type="button"
                     disabled={busy}
                     data-testid="case-owner-menu"
+                    aria-label={`Owner: ${ownerLabel(item.assignedUserId, people) ?? "nobody"}. Change the owner`}
                     className={ACTION}
                   >
                     <UserRoundCheck className="h-3.5 w-3.5" />
@@ -357,6 +378,7 @@ export default function CaseDetail({
                   <DropdownMenuItem
                     data-testid="case-owner-option"
                     data-user-id=""
+                    aria-current={item.assignedUserId === null || undefined}
                     disabled={item.assignedUserId === null}
                     onSelect={() =>
                       void change(
@@ -373,6 +395,9 @@ export default function CaseDetail({
                       key={user.id}
                       data-testid="case-owner-option"
                       data-user-id={user.id}
+                      aria-current={
+                        user.id === item.assignedUserId || undefined
+                      }
                       onSelect={() =>
                         void change(
                           { assignedUserId: user.id },
@@ -583,7 +608,7 @@ export default function CaseDetail({
           personName={replying.message.from.name ?? null}
           personEmail={replying.message.from.email}
           // A reply joins the case only from the case's own inbox.
-          recipients={[item.inbox]}
+          recipients={replyFrom}
           senderIdentities={senderIdentities}
           internalDomains={internalDomains}
           caseReply={{ revision: replying.revision }}
@@ -591,6 +616,7 @@ export default function CaseDetail({
           onSent={() => {
             setReplying(null);
             void load(false);
+            refreshCaseLabels();
             onChanged();
           }}
         />
