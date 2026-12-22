@@ -192,6 +192,7 @@ async function processOutlookMessage(
         emailId,
         inbox,
         provider: { kind: "outlook", id: messageId },
+        parsed,
         now: nowSeconds(),
       });
     };

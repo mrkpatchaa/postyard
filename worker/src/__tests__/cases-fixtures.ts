@@ -112,6 +112,7 @@ export async function deliverHistorical(
     ...(gmailMessageId ? { gmailMessageId } : {}),
   });
   await settle();
+  return parsed;
 }
 
 /** The case a received message is in, with how it joined. */

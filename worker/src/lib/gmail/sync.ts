@@ -822,6 +822,7 @@ async function processMessage(
         emailId,
         inbox,
         provider: { kind: "gmail", id: messageId },
+        parsed,
         now: nowSeconds(),
       });
     };

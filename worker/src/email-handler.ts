@@ -28,11 +28,7 @@ import {
 import { forwardInbound } from "./lib/inbound-forward";
 import { wakeConversation } from "./lib/messages/conversation-state";
 import { citedIdsOf } from "./lib/messages/thread-key";
-import {
-  dropCasePending,
-  isAutoResponse,
-  recordCaseInbound,
-} from "./lib/cases/inbound";
+import { isAutoResponse, recordCaseInbound } from "./lib/cases/inbound";
 import { setSystemSpamState } from "./lib/messages/state";
 import { selectModel } from "./lib/agent/provider";
 import { isAutomatedInbound } from "./lib/automated-inbound";
@@ -351,10 +347,19 @@ export async function ingestParsedEmail(
   const casesOn =
     inboxIdentity?.casesSince !== null &&
     inboxIdentity?.casesSince !== undefined;
+  // The inbox's junk policy, read here from the whole message and nowhere
+  // again: its spam threshold, and a rule that files the message as junk.
+  const overThreshold =
+    inboxIdentity?.spamThreshold !== null &&
+    inboxIdentity?.spamThreshold !== undefined &&
+    parsed.spamScore !== null &&
+    parsed.spamScore >= inboxIdentity.spamThreshold;
+  const ruleFilesJunk = filesAsJunk(matchedRules);
 
   // Stored exactly as the importer stores history, but as live mail: unread,
   // counted as unread for its person, with the filter's score. In an inbox
-  // with cases on, its pending case is stored with it.
+  // with cases on, a message the junk policy lets through is stored with
+  // its pending case, which the hourly repair then trusts.
   const {
     emailId,
     personId: actualPersonId,
@@ -372,7 +377,7 @@ export async function ingestParsedEmail(
     spamProbability,
     threadingMode: inboxIdentity?.threadingMode ?? "relationship",
     recipientDetail,
-    caseOwed: casesOn,
+    caseOwed: casesOn && !overThreshold && !ruleFilesJunk,
     ...providerIds,
   });
   // The webhook and the forward describe the first 50 attachments, as they
@@ -380,12 +385,7 @@ export async function ingestParsedEmail(
   const cappedAttachments = parsed.attachments.slice(0, MAX_ATTACHMENTS);
 
   let autoFiledSpam = false;
-  if (
-    inboxIdentity?.spamThreshold !== null &&
-    inboxIdentity?.spamThreshold !== undefined &&
-    parsed.spamScore !== null &&
-    parsed.spamScore >= inboxIdentity.spamThreshold
-  ) {
+  if (overThreshold) {
     try {
       await setSystemSpamState(db, recipientCanonical, emailId);
       autoFiledSpam = true;
@@ -397,7 +397,7 @@ export async function ingestParsedEmail(
   // In an inbox with cases on, the message joins the case it answers or
   // opens one, unless it is junk (docs/cases.md). Before the rules, so that
   // what they do next finds the case. A message a rule is about to file as
-  // junk waits for the second call, after the rules.
+  // junk is left to the second call, after the rules.
   let caseDecided = false;
   const recordCase = async () => {
     try {
@@ -414,11 +414,10 @@ export async function ingestParsedEmail(
       });
       caseDecided = true;
     } catch (error) {
-      // The message stays in `case_pending`: the hourly repair decides it.
+      // A message with a pending case keeps it: the hourly repair decides.
       console.warn("Failed to record the message's case:", error);
     }
   };
-  const ruleFilesJunk = filesAsJunk(matchedRules);
   if (casesOn && !autoFiledSpam && !ruleFilesJunk) await recordCase();
 
   let ruleSnoozed = false;
@@ -443,19 +442,10 @@ export async function ingestParsedEmail(
     }
   }
 
-  // Once the rules ran, what is still undecided: a message a rule was to
-  // file as junk and did not, or a first call that failed, gets its case;
-  // junk gets none.
-  if (casesOn && !caseDecided) {
-    if (!autoFiledSpam) await recordCase();
-    else {
-      try {
-        await dropCasePending(db, emailId);
-      } catch (error) {
-        console.warn("Failed to clear a junk message's pending case:", error);
-      }
-    }
-  }
+  // Once the rules ran, what is still undecided and not junk gets its
+  // case: a message a rule was to file as junk and did not, or a first call
+  // that failed. Junk has no case and no pending one.
+  if (casesOn && !caseDecided && !autoFiledSpam) await recordCase();
 
   if (
     shouldEnqueueSuggestedReply({
