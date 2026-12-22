@@ -701,6 +701,13 @@
       "when": 1797909771528,
       "tag": "0099_case-reply-triggers",
       "breakpoints": true
+    },
+    {
+      "idx": 100,
+      "version": "6",
+      "when": 1797946119780,
+      "tag": "0100_case-list-index",
+      "breakpoints": true
     }
   ]
 }

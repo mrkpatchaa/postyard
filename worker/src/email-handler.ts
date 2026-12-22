@@ -28,7 +28,11 @@ import {
 import { forwardInbound } from "./lib/inbound-forward";
 import { wakeConversation } from "./lib/messages/conversation-state";
 import { citedIdsOf } from "./lib/messages/thread-key";
-import { isAutoResponse, recordCaseInbound } from "./lib/cases/inbound";
+import {
+  isAutoResponse,
+  oweCase,
+  recordCaseInbound,
+} from "./lib/cases/inbound";
 import { setSystemSpamState } from "./lib/messages/state";
 import { selectModel } from "./lib/agent/provider";
 import { isAutomatedInbound } from "./lib/automated-inbound";
@@ -407,8 +411,17 @@ export async function ingestParsedEmail(
   // what they do next finds the case. A message a rule is about to file as
   // junk is left to the second call, after the rules.
   let caseDecided = false;
+  // The message was stored with its pending case if the junk policy let it
+  // through. One the policy was to file as junk, and could not, is owed a
+  // case after all: it gets the pending row first, so that a decision that
+  // fails or has to wait leaves it to the hourly repair like any other.
+  let casePending = casesOn && !overThreshold && !ruleFilesJunk;
   const recordCase = async () => {
     try {
+      if (!casePending) {
+        await oweCase(db, emailId, now);
+        casePending = true;
+      }
       await recordCaseInbound(db, {
         inbox: recipientCanonical,
         emailId,

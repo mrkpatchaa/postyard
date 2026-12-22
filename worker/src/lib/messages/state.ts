@@ -33,6 +33,13 @@ import {
   resolveAllowedInboxes,
   type AllowedInboxes,
 } from "../inbox-permissions";
+import { decidePendingNow } from "../cases/inbound";
+import { batchSql } from "../cases/batch";
+import {
+  JUNK_CASE_STATEMENTS,
+  junkCaseStatements,
+  owedCases,
+} from "../cases/junk";
 import { rowKey, visibleRows, type RowRef } from "./row-state";
 import type { MessageRef } from "./types";
 
@@ -47,6 +54,26 @@ export class InvalidMessageStateError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "InvalidMessageStateError";
+  }
+}
+
+/**
+ * A change that cannot be made as things stand, with a code a client can act
+ * on. The HTTP routes answer 409 with the code; the other callers show the
+ * message, as for any invalid state.
+ */
+export class MessageStateConflictError extends InvalidMessageStateError {
+  constructor(
+    readonly code: "MESSAGE_HAS_NO_CASE" | "INBOX_USES_CASES" | "CASE_CHANGED",
+    message: string,
+    /**
+     * How many of its targets the call had changed when it was refused.
+     * Zero: nothing was written.
+     */
+    readonly written = 0,
+  ) {
+    super(message);
+    this.name = "MessageStateConflictError";
   }
 }
 
@@ -340,41 +367,71 @@ export async function setMailboxState(
     updatedAt: now,
   }));
 
-  const statements: any[] = [];
-  for (
-    let start = 0;
-    start < rows.length;
-    start += MAILBOX_STATE_ROWS_PER_STATEMENT
-  ) {
-    statements.push(
-      db
-        .insert(mailboxMessageState)
-        .values(rows.slice(start, start + MAILBOX_STATE_ROWS_PER_STATEMENT))
-        .onConflictDoUpdate({
-          target: [
-            mailboxMessageState.messageKind,
-            mailboxMessageState.messageId,
-          ],
-          set: {
-            inbox: sql`excluded.inbox`,
-            updatedBy: sql`excluded.updated_by`,
-            updatedAt: sql`excluded.updated_at`,
-            ...(changes.archived !== undefined
-              ? { archivedAt: sql`excluded.archived_at` }
-              : {}),
-            ...(changes.spam !== undefined
-              ? { spamAt: sql`excluded.spam_at` }
-              : {}),
-            ...(changes.trashed !== undefined
-              ? { trashedAt: sql`excluded.trashed_at` }
-              : {}),
-          },
-        }),
-    );
+  // What a junk mark means for support cases (docs/cases.md) goes first in
+  // the batch that writes the mark: it reads the junk state as it was, and
+  // applies with the mark or not at all. A call for more messages than one
+  // batch holds is cut into several, each with the case statements of its
+  // own messages, so the cases always follow the marks really written: if a
+  // later batch fails, the earlier ones stand whole and a retry finishes
+  // the rest. An import replays old state and changes no case.
+  const withCases =
+    changes.spam !== undefined && currentAuditActor().channel !== "import";
+  const perBatch =
+    (WRITE_BATCH_STATEMENTS - (withCases ? JUNK_CASE_STATEMENTS : 0)) *
+    MAILBOX_STATE_ROWS_PER_STATEMENT;
+  const owed: string[] = [];
+  for (let start = 0; start < rows.length; start += perBatch) {
+    const slice = rows.slice(start, start + perBatch);
+    const caseStatements = withCases
+      ? junkCaseStatements(
+          slice
+            .filter((row) => row.messageKind === "received")
+            .map((row) => row.messageId),
+          changes.spam!,
+          now,
+        )
+      : [];
+    const statements: any[] = [...caseStatements];
+    for (
+      let first = 0;
+      first < slice.length;
+      first += MAILBOX_STATE_ROWS_PER_STATEMENT
+    ) {
+      statements.push(
+        db
+          .insert(mailboxMessageState)
+          .values(slice.slice(first, first + MAILBOX_STATE_ROWS_PER_STATEMENT))
+          .onConflictDoUpdate({
+            target: [
+              mailboxMessageState.messageKind,
+              mailboxMessageState.messageId,
+            ],
+            set: {
+              inbox: sql`excluded.inbox`,
+              updatedBy: sql`excluded.updated_by`,
+              updatedAt: sql`excluded.updated_at`,
+              ...(changes.archived !== undefined
+                ? { archivedAt: sql`excluded.archived_at` }
+                : {}),
+              ...(changes.spam !== undefined
+                ? { spamAt: sql`excluded.spam_at` }
+                : {}),
+              ...(changes.trashed !== undefined
+                ? { trashedAt: sql`excluded.trashed_at` }
+                : {}),
+            },
+          }),
+      );
+    }
+    const results = await batchSql(db, statements);
+    if (changes.spam === false && caseStatements.length > 0) {
+      owed.push(...owedCases(results));
+    }
   }
-  await runWriteBatches(db, statements);
   await auditMailboxState(db, userId, resolved, changes, flagsBefore);
   await trainSpamFilter(userId, resolved, changes.spam, flagsBefore);
+  // Out of Junk, mail that never got a case is decided now that it is out.
+  if (owed.length > 0) await decidePendingNow(db, owed, now);
 
   /**
    * A person's junk mark trains the inbox's learning filter; so does taking

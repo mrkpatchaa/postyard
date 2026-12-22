@@ -355,6 +355,50 @@ describe("restore-backup", () => {
     );
   });
 
+  it("ends a full restore by dropping case messages without their mail", async () => {
+    const table = (name, columns) => ({
+      name,
+      columns,
+      primaryKey: ["id"],
+      foreignKeys: [],
+    });
+    const manifest = {
+      tables: [
+        table("emails", ["id"]),
+        table("sent_emails", ["id"]),
+        table("cases", ["id"]),
+        table("case_messages", ["id", "case_id", "message_kind", "message_id"]),
+      ],
+    };
+    const data = new Map([
+      ["emails", [{ id: "e1" }]],
+      ["sent_emails", []],
+      ["cases", [{ id: "c1" }]],
+      [
+        "case_messages",
+        [{ id: 1, case_id: "c1", message_kind: "received", message_id: "e1" }],
+      ],
+    ]);
+    const target = targetOf(
+      Object.fromEntries(manifest.tables.map((t) => [t.name, t.columns])),
+    );
+    const statements = (plan) =>
+      plan.files
+        .join("")
+        .split("\n")
+        .filter((line) => line.startsWith("DELETE") && line.includes("NOT IN"));
+
+    expect(statements(await planSql(manifest, data, target))).toEqual([
+      `DELETE FROM "case_messages" WHERE ("message_kind" = 'received' AND "message_id" NOT IN (SELECT "id" FROM "emails")) OR ("message_kind" = 'sent' AND "message_id" NOT IN (SELECT "id" FROM "sent_emails"));`,
+      `DELETE FROM "cases" WHERE "id" NOT IN (SELECT "case_id" FROM "case_messages");`,
+    ]);
+    // A partial restore leaves the target's cases alone, and so does one
+    // that does not load the mail they point at.
+    expect(statements(await planSql(manifest, data, target, true))).toEqual([]);
+    data.delete("sent_emails");
+    expect(statements(await planSql(manifest, data, target))).toEqual([]);
+  });
+
   it("quotes literals, NULs included, and never splits a character", () => {
     expect(literal("it's")).toBe("'it''s'");
     expect(literal(null)).toBe("NULL");

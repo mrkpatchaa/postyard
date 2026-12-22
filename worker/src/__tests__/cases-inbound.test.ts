@@ -794,6 +794,150 @@ describe("support cases: hourly repair", () => {
     expect(await counts()).toMatchObject({ cases: 2, messages: 3, pending: 0 });
   });
 
+  it("decides waiting mail in the order it answers itself, and counts every message", async () => {
+    const now = nowSeconds();
+    await inbox(INBOX);
+    const waiting = async (
+      id: string,
+      receivedAt: number,
+      cites?: string,
+      tries = 0,
+    ) => {
+      await getDb()
+        .insert(emails)
+        .values({
+          id,
+          personId: "p1",
+          recipient: INBOX,
+          subject: id,
+          rawHeaders: "{}",
+          messageId: `<${id}@example.com>`,
+          inReplyTo: cites ? `<${cites}@example.com>` : null,
+          receivedAt,
+          createdAt: receivedAt,
+        });
+      await getDb()
+        .insert(casePending)
+        .values({ emailId: id, createdAt: now - 60, tries });
+    };
+    // A request and three follow-ups, each answering the one before, taken
+    // out of Junk a minute ago with more mail than is decided at once.
+    await waiting("request", now - 500);
+    await waiting("more-1", now - 400, "request");
+    await waiting("more-2", now - 300, "more-1");
+    await waiting("more-3", now - 200, "more-2");
+    // Then the customer writes again.
+    await deliver({
+      messageId: "latest@example.com",
+      inReplyTo: "more-3@example.com",
+    });
+    // Too long a chain to decide at once: nothing is decided out of order.
+    expect(await counts()).toMatchObject({ cases: 0, pending: 5 });
+
+    // Two messages that cite each other, and an answer the queue puts
+    // ahead of its request, which failed once.
+    await waiting("loop-a", now - 150, "loop-b");
+    await waiting("loop-b", now - 140, "loop-a");
+    await waiting("late-request", now - 120, undefined, 1);
+    await waiting("early-answer", now - 110, "late-request");
+
+    expect(await repairMissingCases(getDb(), now + 3600)).toBe(9);
+    expect(await counts()).toMatchObject({ cases: 3, messages: 9, pending: 0 });
+    const thread = (await caseOf("request@example.com"))!.case.id;
+    for (const id of ["more-1", "more-2", "more-3", "latest"]) {
+      expect((await caseOf(`${id}@example.com`))!.case.id).toBe(thread);
+    }
+    expect((await caseOf("loop-a@example.com"))!.case.id).toBe(
+      (await caseOf("loop-b@example.com"))!.case.id,
+    );
+    expect((await caseOf("early-answer@example.com"))!.case.id).toBe(
+      (await caseOf("late-request@example.com"))!.case.id,
+    );
+  });
+
+  it("does not decide a reply before a nearer message it cites that still waits", async () => {
+    const now = nowSeconds();
+    await inbox(INBOX);
+    const waiting = async (
+      id: string,
+      receivedAt: number,
+      extra: Partial<typeof emails.$inferInsert> = {},
+    ) => {
+      await getDb()
+        .insert(emails)
+        .values({
+          id,
+          personId: "p1",
+          recipient: INBOX,
+          subject: id,
+          rawHeaders: "{}",
+          messageId: `<${id}@example.com>`,
+          receivedAt,
+          createdAt: receivedAt,
+          ...extra,
+        });
+      await getDb()
+        .insert(casePending)
+        .values({ emailId: id, createdAt: now - 60 });
+    };
+    // Two requests, each with its case, and a follow-up to the second that
+    // still waits for its own.
+    await deliver({ messageId: "first@example.com" });
+    await deliver({ messageId: "second@example.com", from: "bob@example.com" });
+    await waiting("follow-up", now - 100, {
+      inReplyTo: "<second@example.com>",
+    });
+    // The answer to the follow-up cites the first request too.
+    await deliver({
+      messageId: "latest@example.com",
+      inReplyTo: "follow-up@example.com",
+      references: ["first@example.com", "follow-up@example.com"],
+    });
+    const second = (await caseOf("second@example.com"))!.case.id;
+    expect((await caseOf("follow-up@example.com"))!.case.id).toBe(second);
+    expect((await caseOf("latest@example.com"))!.case.id).toBe(second);
+
+    // A reply that cites two waiting messages: the nearer is an automatic
+    // answer to nothing known, which gets no case, and the other a request.
+    await waiting("request", now - 90);
+    await waiting("vacation", now - 80, {
+      rawHeaders: JSON.stringify({ "auto-submitted": "auto-replied" }),
+    });
+    await deliver({
+      messageId: "reply@example.com",
+      inReplyTo: "vacation@example.com",
+      references: ["request@example.com", "vacation@example.com"],
+    });
+    await repairMissingCases(getDb(), now + 3600);
+    expect((await caseOf("reply@example.com"))!.case.id).toBe(
+      (await caseOf("request@example.com"))!.case.id,
+    );
+    expect(await counts()).toMatchObject({ cases: 3, pending: 0 });
+  });
+
+  it("leaves mail it could neither file as junk nor give a case to the hourly job", async () => {
+    await inbox(INBOX, { spamThreshold: 5 });
+    await bindings.DB.exec(
+      "CREATE TRIGGER junk_down BEFORE INSERT ON mailbox_message_state WHEN NEW.spam_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'junk is down'); END",
+    );
+    await bindings.DB.exec(
+      "CREATE TRIGGER cases_down BEFORE INSERT ON cases BEGIN SELECT RAISE(ABORT, 'cases are down'); END",
+    );
+    try {
+      await deliver({
+        messageId: "request@example.com",
+        headers: ["X-Spam-Score: 9"],
+      });
+    } finally {
+      await bindings.DB.exec("DROP TRIGGER junk_down");
+      await bindings.DB.exec("DROP TRIGGER cases_down");
+    }
+    // Not in Junk, so owed a case, and noted as such.
+    expect(await counts()).toEqual({ ...NOTHING, pending: 1 });
+    expect(await repairMissingCases(getDb(), nowSeconds() + 3600)).toBe(1);
+    expect((await caseOf("request@example.com"))!.case.status).toBe("open");
+  });
+
   it("does not leave a message that failed once behind newer mail", async () => {
     const now = nowSeconds();
     await inbox(INBOX);

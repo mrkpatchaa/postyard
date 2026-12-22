@@ -43,7 +43,10 @@ Supported actions are `archive`, `mark_spam`, `move_to_folder`,
 `reject` ([below](#rejecting-mail)).
 Snooze accepts 1–720 hours. Snooze and assignment act on the message's
 conversation: the customer, or the thread in an inbox that
-[groups by thread](inboxes.md#conversations-by-customer-or-by-thread). Folder
+[groups by thread](inboxes.md#conversations-by-customer-or-by-thread). In an
+inbox with [support cases](cases.md#one-owner-one-snooze) they act on the
+message's case instead, and `assign` sets the owner only when the mail opened
+the case or the case has none. Folder
 moves require an inbox-scoped rule and a folder in that same inbox. Assignment
 also requires an inbox-scoped rule, and the assignee must have access to that
 inbox; admins have access to every inbox. Auto-reply also requires a specific
@@ -162,6 +165,10 @@ the conversation.
 The caller must be allowed to access every referenced inbox. Message reads can
 filter by `assignedTo=me` or a user id, and state-aware responses expose
 `state.assignedUserId`.
+
+In an inbox with [support cases](cases.md#one-owner-one-snooze) the owner
+belongs to the case: the route assigns the case of each message, and answers
+`409` (`MESSAGE_HAS_NO_CASE`) for a message that is in none.
 
 ## Auto-replies
 

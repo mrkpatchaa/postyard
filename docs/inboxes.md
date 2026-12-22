@@ -30,6 +30,8 @@ Thread or chat is how an inbox's mail looks. **Conversations** (on the Inboxes p
 
 In an inbox grouped by thread, a message joins the thread of the first message it cites (its `In-Reply-To`, then its `References` from the nearest back to the root, at most 20) that is in the same inbox: received mail, mail sent from the inbox, or a JMAP send by the Message-ID the client gave it. A message that cites nothing known starts a thread of its own. There is no subject matching: mail clients set these headers reliably, and subjects merge unrelated mail. Sequence, campaign and template sends start their own threads; replies from the composer join the thread they answer. The customer view and the person timeline are the same in both modes.
 
+An inbox can also keep a queue of customer requests, each with its own status, owner and snooze, whichever way its mail is grouped: see [Support cases](cases.md). There the case holds the owner and the snooze, not the conversation.
+
 Changing the mode asks for confirmation, then:
 
 1. **Regroups the inbox's mail in the background**, on the queue, oldest first. Going to threads walks the mail twice, so a reply that arrived before the message it answers ends up in its thread. The control shows how far it got; if it stops part-way, **Retry** runs it again. Mail that arrives meanwhile is grouped the new way at once.

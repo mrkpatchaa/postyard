@@ -36,6 +36,12 @@ have no conversation and cannot be snoozed.
 needed. A new received message clears the snooze for that conversation; outbound
 replies do not.
 
+An inbox with [support cases](cases.md) keeps its snoozes and owners on the
+cases, not on conversations: `POST /api/messages/snooze` and
+`POST /api/messages/assign` act on the case of each message, and a junk mark
+can resolve or reopen a case
+([Which case a message joins](cases.md#which-case-a-message-joins)).
+
 Archive and spam apply only to received mail. Trash applies to both received and
 sent mail. Custom folders are rows in `mailboxes` plus
 `message_mailboxes` memberships; system folders are derived and are never
