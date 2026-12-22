@@ -35,7 +35,8 @@ Cases are worked on the **Cases** page of the web app, or through the API
 - In the Mail page a message in a case carries a **Case** label with its
   status, which opens the case. Received mail of a cases inbox that is in no
   case offers **Start a case** instead. For such an inbox the Assigned and
-  Snoozed folders are not listed: owner and snooze belong to the case.
+  Snoozed folders are not listed, and a message offers neither Assign nor
+  Snooze: owner and snooze belong to the case.
 
 ## Turning cases on and off
 
