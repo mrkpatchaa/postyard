@@ -177,8 +177,9 @@ export interface StoreReceivedInput {
   /** The `+detail` of a test inbox's subaddress the mail was sent to. */
   recipientDetail?: string | null;
   /**
-   * Live mail of an inbox with cases on: its `case_pending` row is written
-   * with the message, so its case is owed from the moment it is stored.
+   * Live mail of an inbox with cases on that the inbox's junk policy lets
+   * through: its `case_pending` row is written with the message, so its
+   * case is owed from the moment it is stored.
    */
   caseOwed?: boolean;
 }
