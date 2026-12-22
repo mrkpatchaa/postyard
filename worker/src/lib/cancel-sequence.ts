@@ -1,7 +1,8 @@
-import { eq, and, inArray } from "drizzle-orm";
+import { eq, and, inArray, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
 import { sequenceEmails } from "../db/sequence-emails.schema";
+import { batchSql } from "./cases/batch";
 import { inboxFilter, type AllowedInboxes } from "./inbox-permissions";
 
 /**
@@ -51,4 +52,58 @@ export async function cancelSequencesForPerson(
       );
   }
   return enrollmentIds.length;
+}
+
+/**
+ * A stored received message stops its sender's sequences: the enrollments
+ * that were running when it was received, and their mail not yet sent.
+ * An enrollment that began after the message is left alone, so mail
+ * brought in later (an import, a mailbox's history) only counts as the
+ * reply it was. Mail to a test inbox stops nothing. One batch, and safe to
+ * run again for the same message.
+ */
+export async function cancelSequencesForReceivedEmail(
+  db: DrizzleD1Database<any>,
+  emailId: string,
+): Promise<void> {
+  const now = Math.floor(Date.now() / 1000);
+  // The enrollments the message answers. Read by both statements, so the
+  // mail goes first: the second one changes what this selects.
+  const answered = sql`(
+    SELECT se.id FROM sequence_enrollments se
+    JOIN emails e ON e.person_id = se.person_id
+    WHERE e.id = ${emailId}
+      AND se.status = 'active'
+      AND se.enrolled_at <= e.received_at
+      AND NOT EXISTS (
+        SELECT 1 FROM sender_identities si
+        WHERE si.email = e.recipient AND si.purpose = 'test'))`;
+  await batchSql(db, [
+    sql`UPDATE sequence_emails SET status = 'cancelled'
+        WHERE status IN ('pending', 'queued')
+          AND enrollment_id IN ${answered}`,
+    sql`UPDATE sequence_enrollments
+        SET status = 'cancelled', cancelled_at = ${now}
+        WHERE id IN ${answered}`,
+  ]);
+}
+
+/**
+ * The same, for a caller whose message is already stored: a failure is
+ * logged and not thrown, since the next sight of the message would be a
+ * duplicate and the mail must not be lost over it. A sequence that keeps
+ * running is worth an operator's attention.
+ */
+export async function stopSequencesAnsweredBy(
+  db: DrizzleD1Database<any>,
+  emailId: string,
+): Promise<void> {
+  try {
+    await cancelSequencesForReceivedEmail(db, emailId);
+  } catch (err) {
+    console.error(
+      `Stored received message ${emailId}, but cancelling its sender's sequences failed; they may keep receiving automated follow-ups:`,
+      err instanceof Error ? err.message : "unknown error",
+    );
+  }
 }

@@ -22,8 +22,8 @@ export const BACKFILL_PAGE_SIZE = 100;
  * starts at the head), which leaves every existing conversation without its
  * past. This walks `messages.list` over a fixed window and feeds each message
  * through the same handler as live mail, in its historical mode: stored read,
- * at its own time, with no notifications, webhooks, forwards or sequence
- * cancellations.
+ * at its own time, with no notifications, webhooks or forwards. A reply in
+ * it stops only the sequences that were running when it was received.
  *
  * THE WINDOW IS PINNED on the first run (`backfillUntil`, `backfillSince`), so
  * pages stay stable across ticks: new mail falls outside `before:` and cannot
