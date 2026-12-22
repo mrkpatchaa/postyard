@@ -14,7 +14,7 @@ import { selectMatchingRules, runMatchedRules } from "../lib/rules/evaluate";
 import { recordReceivedWebhook } from "../lib/webhook-delivery";
 import { forwardInbound } from "../lib/inbound-forward";
 import { wakeConversation } from "../lib/messages/conversation-state";
-import { cancelSequencesForPerson } from "../lib/cancel-sequence";
+import { stopSequencesAnsweredBy } from "../lib/cancel-sequence";
 import { scoreInbound } from "../lib/spam/filter";
 import { applyMigrations, cleanDb, createTestUser, getDb } from "./helpers";
 
@@ -50,7 +50,7 @@ vi.mock("../lib/cancel-sequence", async (importOriginal) => {
     await importOriginal<typeof import("../lib/cancel-sequence")>();
   return {
     ...original,
-    cancelSequencesForPerson: vi.fn(original.cancelSequencesForPerson),
+    stopSequencesAnsweredBy: vi.fn(original.stopSequencesAnsweredBy),
   };
 });
 vi.mock("../lib/spam/filter", async (importOriginal) => {
@@ -174,7 +174,7 @@ describe("ingest — test inboxes", () => {
     expect(recordReceivedWebhook).not.toHaveBeenCalled();
     expect(forwardInbound).not.toHaveBeenCalled();
     expect(wakeConversation).not.toHaveBeenCalled();
-    expect(cancelSequencesForPerson).not.toHaveBeenCalled();
+    expect(stopSequencesAnsweredBy).not.toHaveBeenCalled();
     // The notification fan-out and the suggested reply run in waitUntil.
     expect(waitUntil).not.toHaveBeenCalled();
   });
@@ -185,7 +185,7 @@ describe("ingest — test inboxes", () => {
     expect(selectMatchingRules).toHaveBeenCalled();
     expect(recordReceivedWebhook).toHaveBeenCalled();
     expect(forwardInbound).toHaveBeenCalled();
-    expect(cancelSequencesForPerson).toHaveBeenCalled();
+    expect(stopSequencesAnsweredBy).toHaveBeenCalled();
   });
 
   it("lets an exact plus-address inbox win", async () => {

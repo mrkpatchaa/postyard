@@ -14,6 +14,7 @@ import { senderIdentities } from "../db/sender-identities.schema";
 import { emails } from "../db/emails.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import { people } from "../db/people.schema";
+import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
 import { caseMessages, casePending, cases } from "../db/cases.schema";
 import { encryptSecret } from "../lib/crypto";
 import {
@@ -2517,6 +2518,49 @@ describe("Gmail sync and the fork's ingestion steps", () => {
       // Push and forward start in the background: neither did.
       expect(seen.backgroundTasks).toBe(0);
       expect(seen.sequenceStatus).toBe("active");
+    } finally {
+      armed.restore();
+    }
+  });
+
+  it("a historical reply stops the sequence that was running when it came", async () => {
+    await getDb()
+      .update(gmailAccounts)
+      .set({ backfillJobId: "job-1" })
+      .where(eq(gmailAccounts.id, "acct-1"));
+    stubGmail({
+      listIds: ["old1"],
+      messages: {
+        old1: {
+          internalDate: "1700000000000",
+          raw: addressed({
+            from: SENDER,
+            to: INBOX,
+            messageId: "<old1@example.com>",
+          }),
+        },
+      },
+    });
+    const armed = await armLiveSteps({ inbox: INBOX, sender: SENDER });
+    // Enrolled a day before the reply, which only the import ever sees.
+    await getDb()
+      .update(sequenceEnrollments)
+      .set({ enrolledAt: 1_700_000_000 - 86_400 });
+    try {
+      await runBackfillChunk(
+        getDb(),
+        env as unknown as CloudflareBindings,
+        armed.ctx,
+        CFG,
+        "acct-1",
+        "job-1",
+        MAX_MESSAGES_PER_RUN,
+      );
+      const seen = await armed.observe();
+      expect(seen.stored).toHaveLength(1);
+      expect(seen.sequenceStatus).toBe("cancelled");
+      expect(seen.pushes).toBe(0);
+      expect(seen.webhooksQueued).toBe(0);
     } finally {
       armed.restore();
     }

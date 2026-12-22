@@ -12,6 +12,7 @@ import { recordAudit } from "../audit/record";
 import { parseRawEmail, type ParsedEmail } from "../email-parser";
 import { domainsOf, storeReceivedMessage } from "../inbound/store-received";
 import { storeSentMessage } from "../inbound/store-sent";
+import { stopSequencesAnsweredBy } from "../cancel-sequence";
 import { isDemoMode } from "../is-dev";
 import {
   IDLE_SECONDS,
@@ -82,7 +83,7 @@ export const MAX_IMPORT_BYTES = 5 * 1000 * 1000 * 1000;
  * How a slice reads and when it stops. A slice holds one window, or one
  * message read on its own, at a time; `maxMessage` keeps a message and its
  * parse inside the Worker's 128 MB. `sliceOps` is a budget of D1 and R2 calls
- * (about six per message plus two per attachment), well inside one
+ * (about seven per message plus two per attachment), well inside one
  * invocation's limits. Mutable for tests.
  */
 export const IMPORT_LIMITS = {
@@ -837,6 +838,10 @@ async function importSlice(
       });
       ref = { kind: "received", id: stored.emailId };
       dropped = stored.droppedAttachments;
+      // A reply in the file stops the sequences that were running when
+      // it was received, as it would have done had it arrived here.
+      await stopSequencesAnsweredBy(db, stored.emailId);
+      ops += 1;
     }
     imported++;
     if (dropped > 0) {

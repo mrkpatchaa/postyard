@@ -7,7 +7,10 @@ import { emails } from "../../db/emails.schema";
 import { sentEmails } from "../../db/sent-emails.schema";
 import { addressParser } from "postal-mime";
 import { parseRaw, type ParsedEmail } from "../email-parser";
-import { cancelSequencesForPerson } from "../cancel-sequence";
+import {
+  cancelSequencesForPerson,
+  stopSequencesAnsweredBy,
+} from "../cancel-sequence";
 import { storeSentMessage } from "../inbound/store-sent";
 import { fetchInternalDomains } from "../internal-domains";
 import { ingestParsedEmail } from "../../email-handler";
@@ -891,6 +894,9 @@ async function processMessage(
     };
     if (already.length > 0) {
       await oweCase(already[0].id);
+      // And it stops the sequences it answers, which the import that
+      // stored it could not be asked to do.
+      await stopSequencesAnsweredBy(db, already[0].id);
       continue;
     }
 

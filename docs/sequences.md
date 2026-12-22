@@ -17,6 +17,12 @@ poll and cancels that person's active enrollments exactly as an inbound reply
 does. Since the poll is hourly, a step due in that window can still
 go out before the cancellation lands.
 
+A customer's reply stops their sequences however it reaches Postyard: as
+live mail, from a connected mailbox's history, or in an
+[imported file](data.md#import-mail). It stops the enrollments that were running when
+it was received, so old mail brought in later never stops a sequence the
+contact was enrolled in afterwards.
+
 Every sequence step renders through the same engine as a one-off template send,
 so the [template syntax](templates.md#template-syntax) and its parse rules apply
 unchanged — a step whose template does not parse is marked `failed` rather than
