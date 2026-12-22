@@ -7,6 +7,7 @@ import { citedIdsOf } from "../messages/thread-key";
 import { filesAsJunk, loadInboundRules, matchRules } from "../rules/evaluate";
 import { scoreInbound } from "../spam/filter";
 import { batchSql } from "./batch";
+import { canOpenSql } from "./enabled";
 import { citedLinkSql, citedPendingSql } from "./match";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -310,13 +311,24 @@ export async function recordCaseInbound(
   }
 
   const caseId = nanoid();
+  // What a rule asked for this case while the message had none, read from
+  // its pending row: an owner who can still open the inbox, and a snooze
+  // that has not run out.
+  const ruleOwner = sql`(
+    SELECT q.rule_owner_id FROM case_pending q
+    WHERE q.email_id = ${emailId}
+      AND ${canOpenSql(sql`q.rule_owner_id`, sql`${inbox}`)})`;
+  const ruleSnooze = sql`(
+    SELECT q.rule_snoozed_until FROM case_pending q
+    WHERE q.email_id = ${emailId} AND q.rule_snoozed_until > ${now})`;
   return settle(caseId, true, [
     sql`
       INSERT INTO cases
         (id, inbox, status, status_changed_at, revision, last_message_at,
-         created_at, updated_at)
+         assigned_user_id, assigned_at, snoozed_until, created_at, updated_at)
       SELECT ${caseId}, ${inbox}, 'open', ${receivedAt}, 1, ${receivedAt},
-             ${now}, ${now}
+             ${ruleOwner}, CASE WHEN ${ruleOwner} IS NOT NULL THEN ${now} END,
+             ${ruleSnooze}, ${now}, ${now}
       WHERE ${owed}`,
     sql`
       INSERT INTO case_events
@@ -325,6 +337,24 @@ export async function recordCaseInbound(
       SELECT ${caseId}, 'created', 'open', 'customer', 'received', ${emailId},
              ${`created:${emailId}`}, ${now}
       WHERE ${owed}
+      ON CONFLICT (dedupe_key) DO NOTHING`,
+    // The case exists only if this call opened it, so these two write
+    // nothing on a second call.
+    sql`
+      INSERT INTO case_events
+        (case_id, type, to_value, origin, message_kind, message_id,
+         dedupe_key, created_at)
+      SELECT id, 'assigned', assigned_user_id, 'rule', 'received', ${emailId},
+             ${`assigned:${emailId}`}, ${now}
+      FROM cases WHERE id = ${caseId} AND assigned_user_id IS NOT NULL
+      ON CONFLICT (dedupe_key) DO NOTHING`,
+    sql`
+      INSERT INTO case_events
+        (case_id, type, to_value, origin, message_kind, message_id,
+         dedupe_key, created_at)
+      SELECT id, 'snoozed', CAST(snoozed_until AS TEXT), 'rule', 'received',
+             ${emailId}, ${`snoozed:${emailId}`}, ${now}
+      FROM cases WHERE id = ${caseId} AND snoozed_until IS NOT NULL
       ON CONFLICT (dedupe_key) DO NOTHING`,
     join(caseId, "customer", owed),
   ]);
@@ -375,6 +405,31 @@ export async function oweCase(
   await db.run(sql`
     INSERT INTO case_pending (email_id, created_at) VALUES (${emailId}, ${now})
     ON CONFLICT (email_id) DO NOTHING`);
+}
+
+/**
+ * The same, with what a rule asked for the case while the message had
+ * none: the owner and the snooze go to the case the message opens
+ * (`recordCaseInbound`). A message that is in a case by now gets no row:
+ * this returns false, and the caller gives the case what was asked.
+ */
+export async function oweCaseWithWish(
+  db: Db,
+  emailId: string,
+  now: number,
+  wish: { ownerId: string | null; snoozedUntil: number | null },
+): Promise<boolean> {
+  const result = await db.run(sql`
+    INSERT INTO case_pending
+      (email_id, rule_owner_id, rule_snoozed_until, created_at)
+    SELECT ${emailId}, ${wish.ownerId}, ${wish.snoozedUntil}, ${now}
+    WHERE NOT EXISTS (
+      SELECT 1 FROM case_messages
+      WHERE message_kind = 'received' AND message_id = ${emailId})
+    ON CONFLICT (email_id) DO UPDATE SET
+      rule_owner_id = excluded.rule_owner_id,
+      rule_snoozed_until = excluded.rule_snoozed_until`);
+  return (result.meta?.changes ?? 0) > 0;
 }
 
 /** Ends a message's wait for a case when none is owed. */
