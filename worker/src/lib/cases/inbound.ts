@@ -1,9 +1,9 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { nanoid } from "nanoid";
-import type { ParsedEmail } from "../email-parser";
 import { citedIdsOf } from "../messages/thread-key";
-import { selectMatchingRules } from "../rules/evaluate";
+import { filesAsJunk, loadInboundRules, matchRules } from "../rules/evaluate";
+import { scoreInbound } from "../spam/filter";
 import { batchSql } from "./batch";
 import { citedCaseSql } from "./match";
 
@@ -263,6 +263,7 @@ type PendingRow = {
   received_at: number;
   sender: string | null;
   cases_on: number | null;
+  over_threshold: number | null;
 };
 
 /**
@@ -281,7 +282,10 @@ function pendingRows(db: Db, where: SQL, limit: number): Promise<PendingRow[]> {
            e.raw_headers, e.received_at, p.email AS sender,
            (SELECT 1 FROM sender_identities s
             WHERE lower(trim(s.email)) = e.recipient
-              AND s.cases_since IS NOT NULL) AS cases_on
+              AND s.cases_since IS NOT NULL) AS cases_on,
+           (SELECT 1 FROM sender_identities s
+            WHERE lower(trim(s.email)) = e.recipient
+              AND e.spam_score >= s.spam_threshold) AS over_threshold
     FROM case_pending q
     JOIN emails e ON e.id = q.email_id
     LEFT JOIN people p ON p.id = e.person_id
@@ -290,7 +294,72 @@ function pendingRows(db: Db, where: SQL, limit: number): Promise<PendingRow[]> {
     LIMIT ${limit}`);
 }
 
-/** Decides a waiting message from its stored row. */
+/**
+ * Whether the inbox's junk policy files a waiting message as junk: its spam
+ * threshold, or a rule that marks the message as junk, read with the
+ * learning filter's score as live mail is.
+ *
+ * The inbound handler files junk before it decides the case. A message
+ * decided here was never filed: the import stored it (history skips the
+ * policy), or the handler did not get that far. So the policy is applied
+ * for the case alone, from the stored message: nothing is filed and no rule
+ * runs.
+ */
+async function junkByPolicy(
+  db: Db,
+  row: PendingRow,
+  headers: Record<string, string>,
+): Promise<boolean> {
+  if (row.over_threshold) return true;
+  const candidates = await loadInboundRules(db, row.inbox);
+  if (candidates.length === 0) return false;
+
+  const [stored] = await db.all<{
+    subject: string | null;
+    body_text: string | null;
+    body_html: string | null;
+    spam_score: number | null;
+    spam_probability: number | null;
+    has_attachments: number;
+  }>(sql`
+    SELECT e.subject, e.body_text, e.body_html, e.spam_score,
+           e.spam_probability,
+           EXISTS (SELECT 1 FROM attachments a
+                   WHERE a.email_id = e.id AND a.kind = 'inbound')
+             AS has_attachments
+    FROM emails e WHERE e.id = ${row.id}`);
+  if (!stored) return false;
+  const message = {
+    fromAddress: row.sender ?? "",
+    subject: stored.subject,
+    bodyText: stored.body_text,
+    bodyHtml: stored.body_html,
+    hasAttachments: stored.has_attachments === 1,
+  };
+  // The import stores no score, so the filter scores the message now. As
+  // for live mail, a filter that cannot be read gives no score.
+  let spamProbability = stored.spam_probability;
+  if (spamProbability === null) {
+    try {
+      spamProbability = await scoreInbound(db, row.inbox, message);
+    } catch (error) {
+      console.warn("Failed to score a stored message:", error);
+    }
+  }
+  return filesAsJunk(
+    matchRules(candidates, {
+      ...message,
+      spamScore: stored.spam_score,
+      spamProbability,
+      headers,
+    }),
+  );
+}
+
+/**
+ * Decides a waiting message from its stored row. Rules that cannot be read
+ * fail the attempt, which the repair makes again.
+ */
 async function decidePending(
   db: Db,
   row: PendingRow,
@@ -306,6 +375,10 @@ async function decidePending(
     headers = JSON.parse(row.raw_headers ?? "{}") ?? {};
   } catch {
     // Unreadable headers: treated as a person's mail.
+  }
+  if (await junkByPolicy(db, row, headers)) {
+    await dropCasePending(db, row.id);
+    return null;
   }
   return recordCaseInbound(db, {
     inbox: row.inbox,
@@ -325,8 +398,6 @@ export interface StoredLiveMail {
   inbox: string;
   /** The mailbox's own id of the message, which the stored row must carry. */
   provider: { kind: "gmail" | "outlook"; id: string };
-  /** The message as the sync parsed it, for the inbox's rules. */
-  parsed: ParsedEmail;
   now: number;
 }
 
@@ -339,9 +410,8 @@ export interface StoredLiveMail {
  *
  * A case is owed when cases are on, the message was received since, is the
  * mailbox's own message (an unrelated import can share a Message-ID), is in
- * no case and is not junk. History skips the inbox's junk policy, so it is
- * applied here for the case alone: the spam threshold, and a rule that would
- * file the message as junk. Nothing is filed and no rule runs.
+ * no case and is not junk, by its state or by the inbox's junk policy
+ * (`junkByPolicy`).
  *
  * "Received since" is what keeps a mailbox that lists its old mail again
  * from opening a case for each. Live mail stored by the handler has no such
@@ -350,20 +420,23 @@ export interface StoredLiveMail {
  *
  * The message is put on the pending list and decided at once; if deciding
  * fails, the hourly repair does it. A message listed again that was decided
- * "none" (a machine's answer to nothing we know) is decided again, which is
- * a few queries for the few messages a sync ever lists twice.
+ * "none" (junk by the policy, or a machine's answer to nothing we know) is
+ * decided again, which is a few queries for the few messages a sync ever
+ * lists twice.
  */
 export async function oweStoredMessageCase(
   db: Db,
   mail: StoredLiveMail,
 ): Promise<void> {
-  const { emailId, parsed, now } = mail;
+  const { emailId, now } = mail;
   const inbox = mail.inbox.trim().toLowerCase();
   const providerId =
     mail.provider.kind === "gmail"
       ? sql`e.gmail_message_id`
       : sql`e.outlook_message_id`;
-  const owed = sql`
+  const added = await db.run(sql`
+    INSERT INTO case_pending (email_id, created_at)
+    SELECT e.id, ${now}
     FROM emails e
     JOIN sender_identities s ON lower(trim(s.email)) = e.recipient
     WHERE e.id = ${emailId}
@@ -371,46 +444,13 @@ export async function oweStoredMessageCase(
       AND ${providerId} = ${mail.provider.id}
       AND s.cases_since IS NOT NULL
       AND e.received_at >= s.cases_since
-      AND NOT (s.spam_threshold IS NOT NULL AND e.spam_score IS NOT NULL
-               AND e.spam_score >= s.spam_threshold)
       AND NOT EXISTS (
         SELECT 1 FROM case_messages cm
         WHERE cm.message_kind = 'received' AND cm.message_id = e.id)
       AND NOT EXISTS (
         SELECT 1 FROM mailbox_message_state m
         WHERE m.message_kind = 'received' AND m.message_id = e.id
-          AND m.spam_at IS NOT NULL)`;
-  const [candidate] = await db.all<{ found: number }>(
-    sql`SELECT 1 AS found ${owed}`,
-  );
-  if (!candidate) return;
-
-  let junkByRule = false;
-  try {
-    const matched = await selectMatchingRules(db, {
-      inbox,
-      message: {
-        fromAddress: parsed.from.address.trim().toLowerCase(),
-        subject: parsed.subject,
-        bodyText: parsed.bodyText,
-        bodyHtml: parsed.bodyHtml,
-        hasAttachments: parsed.attachments.length > 0,
-        spamScore: parsed.spamScore,
-        headers: parsed.headers,
-      },
-    });
-    junkByRule = matched.some(({ actions }) =>
-      actions.some((action) => action.type === "mark_spam"),
-    );
-  } catch (error) {
-    // As for live mail: rules that cannot be read file nothing.
-    console.warn("Failed to select the rules of a stored message:", error);
-  }
-  if (junkByRule) return;
-
-  const added = await db.run(sql`
-    INSERT INTO case_pending (email_id, created_at)
-    SELECT e.id, ${now} ${owed}
+          AND m.spam_at IS NOT NULL)
     ON CONFLICT (email_id) DO NOTHING`);
   if ((added.meta?.changes ?? 0) === 0) return;
   try {
@@ -427,25 +467,27 @@ export async function oweStoredMessageCase(
 /** Mail this recent may still be in the inbound handler. */
 const REPAIR_GRACE_SECONDS = 10 * 60;
 /**
- * Messages decided per run, at most three statements each: a Worker
- * invocation may run 1,000 D1 queries, shared by the whole cron chain.
+ * Messages decided per run, at most seven statements each (the inbox's
+ * rules, the message, the filter's two, the case's two, a failure's one): a
+ * Worker invocation may run 1,000 D1 queries, shared by the whole cron chain.
  */
-const REPAIR_BATCH = 25;
+const REPAIR_BATCH = 10;
 
 /**
  * Decides the case of every message the inbound handler stored and did not
  * finish: the `case_pending` rows older than ten minutes. The handler writes
  * that row with the message and removes it with the decision, so a crash in
  * between (the redelivery is then dropped as a duplicate) leaves one behind.
+ * The handler may not have filed the message as junk either, so the inbox's
+ * junk policy decides with the message's state (`junkByPolicy`).
  *
- * At most 25 a run, oldest first, where each failed attempt counts as an hour
+ * At most 10 a run, oldest first, where each failed attempt counts as an hour
  * of age less: a message that keeps failing moves back and never holds up
  * the others, and one that failed once is not left behind newer mail for
  * ever. Nothing ages out: a row stays until it is decided or its message is
- * deleted. One query when there
- * is nothing to do, which is every run that follows a healthy hour. Returns
- * how many messages it put in a case; each is logged, because none should be
- * found.
+ * deleted. One query when there is nothing to do, which is every run that
+ * follows a healthy hour. Returns how many messages it put in a case; each
+ * is logged, because none should be found.
  */
 export async function repairMissingCases(db: Db, now: number): Promise<number> {
   const rows = await pendingRows(

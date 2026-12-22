@@ -25,6 +25,7 @@ import { citedCaseSql } from "../lib/cases/match";
 import { deleteEmailWithAttachments } from "../lib/delete-email";
 import { parseRawEmail } from "../lib/email-parser";
 import { purgeBlockedMail } from "../lib/purge-blocked";
+import { setSpamFilterEnabled, trainMessage } from "../lib/spam/filter";
 import {
   applyMigrations,
   authFetch,
@@ -57,6 +58,8 @@ type Mail = {
   messageId: string;
   from?: string;
   to?: string;
+  subject?: string;
+  body?: string;
   inReplyTo?: string;
   references?: string[];
   headers?: string[];
@@ -68,7 +71,7 @@ function rawMail(mail: Mail) {
   const lines = [
     `From: ${from}`,
     `To: ${to}`,
-    `Subject: ${mail.messageId}`,
+    `Subject: ${mail.subject ?? mail.messageId}`,
     `Message-ID: <${mail.messageId}>`,
     ...(mail.inReplyTo ? [`In-Reply-To: <${mail.inReplyTo}>`] : []),
     ...(mail.references
@@ -78,7 +81,7 @@ function rawMail(mail: Mail) {
     "MIME-Version: 1.0",
     "Content-Type: text/plain; charset=utf-8",
     "",
-    "hello",
+    mail.body ?? "hello",
   ];
   return { bytes: new TextEncoder().encode(lines.join("\r\n")), from, to };
 }
@@ -115,7 +118,7 @@ async function deliver(mail: Mail) {
   await settle();
 }
 
-/** Stores old mail the way a mailbox backfill does. Returns it parsed. */
+/** Stores old mail the way a mailbox backfill does. */
 async function deliverHistorical(
   mail: Mail,
   receivedAt: number,
@@ -129,7 +132,6 @@ async function deliverHistorical(
     ...(gmailMessageId ? { gmailMessageId } : {}),
   });
   await settle();
-  return parsed;
 }
 
 /** The case a received message is in, with how it joined. */
@@ -587,7 +589,7 @@ describe("support cases: live mail a mailbox import stored first", () => {
     options: { receivedAt?: number; seenAs?: string } = {},
   ) {
     const gmailId = `g-${mail.messageId}`;
-    const parsed = await deliverHistorical(
+    await deliverHistorical(
       mail,
       options.receivedAt ?? nowSeconds() - 60,
       gmailId,
@@ -598,7 +600,6 @@ describe("support cases: live mail a mailbox import stored first", () => {
           emailId,
           inbox: INBOX,
           provider: { kind: "gmail", id: options.seenAs ?? gmailId },
-          parsed,
           now: nowSeconds(),
         }),
       );
@@ -636,29 +637,95 @@ describe("support cases: live mail a mailbox import stored first", () => {
       { messageId: "elsewhere@example.com" },
       { seenAs: "g-another-message" },
     );
-    // A rule would file it as junk.
+    // A rule would file it as junk: one that reads the learning filter's
+    // score, which the import does not store.
     const now = nowSeconds();
-    await getDb()
-      .insert(rules)
-      .values({
-        id: "junk-rule",
-        name: "junk-rule",
-        inbox: INBOX,
-        trigger: "message.received",
-        conditions: [],
-        actions: [{ type: "mark_spam" }],
-        position: 0,
-        stopProcessing: 0,
-        enabled: 1,
-        matchCount: 0,
-        createdAt: now,
-        updatedAt: now,
-      });
+    const rule = (
+      id: string,
+      position: number,
+      values: Pick<typeof rules.$inferInsert, "conditions" | "actions"> & {
+        stopProcessing?: number;
+      },
+    ) =>
+      getDb()
+        .insert(rules)
+        .values({
+          id,
+          name: id,
+          inbox: INBOX,
+          trigger: "message.received",
+          position,
+          stopProcessing: 0,
+          enabled: 1,
+          matchCount: 0,
+          createdAt: now,
+          updatedAt: now,
+          ...values,
+        });
+    const pills = {
+      fromAddress: "bob@spam.example",
+      subject: "Cheap pills",
+      bodyText: "buy cheap pills discount pharmacy offer now",
+    };
+    const invoice = {
+      fromAddress: "carol@customer.example",
+      subject: "Invoice question",
+      bodyText: "could you resend the invoice for our account please",
+    };
+    await setSpamFilterEnabled(getDb(), INBOX, true);
+    for (let i = 0; i < 20; i++) {
+      for (const [label, message] of [
+        ["spam", pills],
+        ["ham", invoice],
+      ] as const) {
+        await trainMessage(getDb(), {
+          inbox: INBOX,
+          emailId: `${label}-${i}`,
+          label,
+          userId: "u1",
+          message: { ...message, bodyHtml: null, hasAttachments: false },
+        });
+      }
+    }
+    await rule("filter-rule", 1, {
+      conditions: [{ field: "spam_probability", operator: "gte", value: 0.9 }],
+      actions: [{ type: "mark_spam" }],
+    });
+    await importedThenSeenLive({
+      messageId: "pills@spam.example",
+      from: pills.fromAddress,
+      subject: pills.subject,
+      body: pills.bodyText,
+    });
+    // Or any other rule.
+    await rule("junk-rule", 2, {
+      conditions: [],
+      actions: [{ type: "mark_spam" }],
+    });
     await importedThenSeenLive({ messageId: "ruled@example.com" });
-
-    expect(await storedMail()).toBe(5);
+    expect(await storedMail()).toBe(6);
     expect(await counts()).toEqual(one);
-    // The case is decided without the rule running: nothing is filed.
+
+    // And the score keeps mail from a rule, as it does for live mail.
+    await rule("ham-rule", 0, {
+      conditions: [{ field: "spam_probability", operator: "lte", value: 0.5 }],
+      actions: [{ type: "archive" }],
+      stopProcessing: 1,
+    });
+    await importedThenSeenLive({
+      messageId: "invoice@customer.example",
+      from: invoice.fromAddress,
+      subject: invoice.subject,
+      body: invoice.bodyText,
+    });
+    expect(await caseOf("invoice@customer.example")).not.toBeNull();
+    expect(await counts()).toEqual({
+      cases: 2,
+      messages: 2,
+      events: 2,
+      pending: 0,
+    });
+    // The case is decided without a rule running: nothing is filed.
     expect(await getDb().select().from(mailboxMessageState)).toHaveLength(0);
   });
 });
@@ -670,7 +737,7 @@ describe("support cases: hourly repair", () => {
   it("decides the messages the handler stored and did not finish, once", async () => {
     const now = nowSeconds();
     const minutes = (n: number) => now - n * 60;
-    await inbox(INBOX);
+    await inbox(INBOX, { spamThreshold: 5 });
     await inbox(PLAIN_INBOX, { casesSince: null });
 
     // The handler stores a message and cannot record its case.
@@ -723,6 +790,26 @@ describe("support cases: hourly repair", () => {
       rawHeaders: JSON.stringify({ "auto-submitted": "auto-replied" }),
     });
     await stored("cases-off", minutes(20), { recipient: PLAIN_INBOX });
+    // Junk the handler did not get to file: over the inbox's threshold, or
+    // matched by a rule that files as junk.
+    await stored("over-threshold", minutes(20), { spamScore: 9 });
+    await getDb()
+      .insert(rules)
+      .values({
+        id: "junk-rule",
+        name: "junk-rule",
+        inbox: INBOX,
+        trigger: "message.received",
+        conditions: [{ field: "subject", operator: "equals", value: "ruled" }],
+        actions: [{ type: "mark_spam" }],
+        position: 0,
+        stopProcessing: 0,
+        enabled: 1,
+        matchCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+    await stored("ruled", minutes(20));
     await stored("junk", minutes(20));
     await getDb().insert(mailboxMessageState).values({
       inbox: INBOX,
@@ -782,14 +869,52 @@ describe("support cases: hourly repair", () => {
     };
     await waiting("failed-once", now - 3 * 3600, 1);
     // A full run's worth of newer mail that has not been tried yet.
-    for (let i = 0; i < 25; i++) await waiting(`newer-${i}`, now - 1200 - i);
+    for (let i = 0; i < 10; i++) await waiting(`newer-${i}`, now - 1200 - i);
 
-    expect(await repairMissingCases(getDb(), now)).toBe(25);
+    expect(await repairMissingCases(getDb(), now)).toBe(10);
 
     const members = await getDb()
       .select({ messageId: caseMessages.messageId })
       .from(caseMessages);
     expect(members.map((row) => row.messageId)).toContain("failed-once");
-    expect(await counts()).toMatchObject({ cases: 25, pending: 1 });
+    expect(await counts()).toMatchObject({ cases: 10, pending: 1 });
+  });
+
+  it("does not let messages that keep failing hold up the others", async () => {
+    const now = nowSeconds();
+    await inbox(INBOX);
+    const waiting = async (id: string, createdAt: number) => {
+      await getDb()
+        .insert(emails)
+        .values({
+          id,
+          personId: "p1",
+          recipient: INBOX,
+          subject: id,
+          rawHeaders: "{}",
+          messageId: `<${id}@example.com>`,
+          receivedAt: createdAt,
+          createdAt,
+        });
+      await getDb().insert(casePending).values({ emailId: id, createdAt });
+    };
+    // A full run's worth of messages whose case cannot be recorded, ahead
+    // of one that is fine.
+    for (let i = 0; i < 10; i++) await waiting(`failing-${i}`, now - 2700 - i);
+    await waiting("fine", now - 1200);
+    await bindings.DB.exec(
+      "CREATE TRIGGER failing BEFORE INSERT ON case_messages WHEN NEW.message_id LIKE 'failing-%' BEGIN SELECT RAISE(ABORT, 'cannot be recorded'); END",
+    );
+    try {
+      expect(await repairMissingCases(getDb(), now)).toBe(0);
+      expect(await repairMissingCases(getDb(), now)).toBe(1);
+    } finally {
+      await bindings.DB.exec("DROP TRIGGER failing");
+    }
+    const members = await getDb()
+      .select({ messageId: caseMessages.messageId })
+      .from(caseMessages);
+    expect(members.map((row) => row.messageId)).toEqual(["fine"]);
+    expect(await counts()).toMatchObject({ cases: 1, pending: 10 });
   });
 });

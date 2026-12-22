@@ -40,6 +40,7 @@ import {
   recordRuleMatch,
   rejectionOf,
   runMatchedRules,
+  filesAsJunk,
   selectMatchingRules,
   type MatchedRule,
 } from "./lib/rules/evaluate";
@@ -417,9 +418,7 @@ export async function ingestParsedEmail(
       console.warn("Failed to record the message's case:", error);
     }
   };
-  const ruleFilesJunk = matchedRules.some(({ actions }) =>
-    actions.some((action) => action.type === "mark_spam"),
-  );
+  const ruleFilesJunk = filesAsJunk(matchedRules);
   if (casesOn && !autoFiledSpam && !ruleFilesJunk) await recordCase();
 
   let ruleSnoozed = false;

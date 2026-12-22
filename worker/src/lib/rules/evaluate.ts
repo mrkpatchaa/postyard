@@ -154,29 +154,36 @@ async function runAction(
   }
 }
 
-/**
- * Which enabled rules match a message, in order, stopping after the first
- * matching rule with "stop processing". Reads the parsed message only and
- * writes nothing, so it can run before the message is stored. Malformed
- * rules are skipped with a warning.
- */
-export async function selectMatchingRules(
+/** The enabled rules for new mail of an inbox, in the order they run. */
+export function loadInboundRules(
   db: DrizzleD1Database<any>,
-  input: { inbox: string; message: RuleMessage },
-): Promise<MatchedRule[]> {
-  const inbox = input.inbox.trim().toLowerCase();
-  const candidates = await db
+  inbox: string,
+): Promise<RuleRow[]> {
+  return db
     .select()
     .from(rules)
     .where(
       and(
         eq(rules.enabled, 1),
         eq(rules.trigger, "message.received"),
-        or(isNull(rules.inbox), sql`lower(${rules.inbox}) = ${inbox}`),
+        or(
+          isNull(rules.inbox),
+          sql`lower(${rules.inbox}) = ${inbox.trim().toLowerCase()}`,
+        ),
       ),
     )
     .orderBy(asc(rules.position), asc(rules.id));
+}
 
+/**
+ * Which of an inbox's rules match a message, in order, stopping after the
+ * first matching rule with "stop processing". Malformed rules are skipped
+ * with a warning.
+ */
+export function matchRules(
+  candidates: RuleRow[],
+  message: RuleMessage,
+): MatchedRule[] {
   const matched: MatchedRule[] = [];
   for (const rule of candidates) {
     const parsedConditions = RuleConditionsSchema.safeParse(rule.conditions);
@@ -190,13 +197,31 @@ export async function selectMatchingRules(
       });
       continue;
     }
-    if (!matchConditions(parsedConditions.data, input.message).matched) {
+    if (!matchConditions(parsedConditions.data, message).matched) {
       continue;
     }
     matched.push({ rule, actions: parsedActions.data });
     if (rule.stopProcessing === 1) break;
   }
   return matched;
+}
+
+/**
+ * Which enabled rules match a message. Reads the parsed message only and
+ * writes nothing, so it can run before the message is stored.
+ */
+export async function selectMatchingRules(
+  db: DrizzleD1Database<any>,
+  input: { inbox: string; message: RuleMessage },
+): Promise<MatchedRule[]> {
+  return matchRules(await loadInboundRules(db, input.inbox), input.message);
+}
+
+/** Whether one of the matched rules files the message as junk. */
+export function filesAsJunk(matched: MatchedRule[]): boolean {
+  return matched.some(({ actions }) =>
+    actions.some((action) => action.type === "mark_spam"),
+  );
 }
 
 /** The first matched rule that rejects the message, with its reason. */
