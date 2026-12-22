@@ -1502,6 +1502,36 @@ describe("support cases: the API", () => {
       expect(caseOfEmail(answer)).toBe(caseOfEmail(request));
     });
 
+    it("drops what a rule asked for a message's case once the message has been junk", async () => {
+      await getDb()
+        .update(senderIdentities)
+        .set({ spamThreshold: 5, casesSince: nowSeconds() - 3600 })
+        .where(eq(senderIdentities.email, INBOX));
+      await deliver({
+        messageId: "request@example.com",
+        headers: ["X-Spam-Score: 9"],
+      });
+      const request = await emailIdOf("request@example.com");
+      // It waited for its case, with a rule's owner and snooze, when it was
+      // filed as junk.
+      await bindings.DB.prepare(
+        "INSERT INTO case_pending (email_id, rule_owner_id, rule_snoozed_until, created_at) VALUES (?1, ?2, ?3, ?4)",
+      )
+        .bind(request, JANE.id, nowSeconds() + 86_400, nowSeconds())
+        .run();
+
+      const out = await jane("POST", "/api/messages/mailbox-state", {
+        refs: [`received:${request}`],
+        spam: false,
+      });
+      expect(out.status).toBe(200);
+      const [opened] = await getDb().select().from(cases);
+      expect(opened).toMatchObject({
+        assignedUserId: null,
+        snoozedUntil: null,
+      });
+    });
+
     it("keeps a request and its answer in one case when the call that took the request out of Junk is made again", async () => {
       await getDb()
         .update(senderIdentities)

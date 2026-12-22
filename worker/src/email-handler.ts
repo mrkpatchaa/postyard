@@ -31,6 +31,7 @@ import { citedIdsOf } from "./lib/messages/thread-key";
 import {
   isAutoResponse,
   oweCase,
+  oweCaseWithWish,
   recordCaseInbound,
 } from "./lib/cases/inbound";
 import { setSystemSpamState } from "./lib/messages/state";
@@ -42,6 +43,8 @@ import {
   runMatchedRules,
   filesAsJunk,
   selectMatchingRules,
+  applyCaseWish,
+  type CaseWish,
   type MatchedRule,
 } from "./lib/rules/evaluate";
 import type { RuleMessage } from "./lib/rules/match";
@@ -459,6 +462,7 @@ export async function ingestParsedEmail(
   if (casesOn && !autoFiledSpam && !ruleFilesJunk) await recordCase();
 
   let ruleSnoozed = false;
+  let caseWish: CaseWish | null = null;
   if (!autoFiledSpam) {
     try {
       const ruleResult = await runMatchedRules(
@@ -475,6 +479,7 @@ export async function ingestParsedEmail(
       );
       autoFiledSpam ||= ruleResult.markedSpam;
       ruleSnoozed = ruleResult.snoozed;
+      caseWish = ruleResult.caseWish;
     } catch (error) {
       console.warn("Failed to run inbound rules:", error);
     }
@@ -483,7 +488,35 @@ export async function ingestParsedEmail(
   // Once the rules ran, what is still undecided and not junk gets its
   // case: a message a rule was to file as junk and did not, or a first call
   // that failed. Junk has no case and no pending one.
-  if (casesOn && !caseDecided && !autoFiledSpam) await recordCase();
+  // The rules found no case to give an owner or a snooze to. Decided now,
+  // the case gets them at once; still undecided, they are kept with the
+  // pending row for the case the hourly repair opens. If someone else
+  // decided it in between, there is no row to keep them on: at once too.
+  if (casesOn && !caseDecided && !autoFiledSpam) {
+    await recordCase();
+    if (caseWish && (caseWish.owner || caseWish.snooze)) {
+      try {
+        const kept =
+          !caseDecided &&
+          (await oweCaseWithWish(db, emailId, now, {
+            ownerId: caseWish.owner?.userId ?? null,
+            snoozedUntil: caseWish.snooze?.until ?? null,
+          }));
+        if (!kept) {
+          await applyCaseWish(
+            db,
+            { emailId, inbox: recipientCanonical },
+            caseWish,
+          );
+        }
+      } catch (error) {
+        console.warn(
+          "Failed to keep a rule's owner or snooze for the case:",
+          error,
+        );
+      }
+    }
+  }
 
   if (
     shouldEnqueueSuggestedReply({
