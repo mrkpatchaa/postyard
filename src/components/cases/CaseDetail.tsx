@@ -52,6 +52,8 @@ interface CaseDetailProps {
   caseId: string | null;
   /** Goes up when mail came in or the window got focus: the case is read again. */
   refreshKey: number;
+  /** The inboxes with cases this user reads, joined by commas. */
+  readableInboxes: string;
   /** Who a case of each inbox can be given to. */
   assignees: ReadonlyMap<string, InboxAssignee[]>;
   senderIdentities: Stats["senderIdentities"];
@@ -67,6 +69,7 @@ export default function CaseDetail({
   visible,
   caseId,
   refreshKey,
+  readableInboxes,
   assignees,
   senderIdentities,
   internalDomains,
@@ -91,6 +94,20 @@ export default function CaseDetail({
   // opened must not read its own case back over it.
   const shown = useRef(caseId);
   shown.current = caseId;
+  // Gone with the page: nothing that ends later may navigate.
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  // As the page has it now: an action that ends after the view changed
+  // opens the new case in the view on screen then.
+  const openCaseNow = useRef(onOpenCase);
+  openCaseNow.current = onOpenCase;
+  const changedNow = useRef(onChanged);
+  changedNow.current = onChanged;
   // The read asked for last: an older answer that comes late is dropped.
   const asked = useRef(0);
   // A first read of the case is on its way: the read that replaces it
@@ -207,7 +224,13 @@ export default function CaseDetail({
     );
   }
 
-  const item = detail?.case ?? null;
+  // A case of an inbox this user does not read any more is not shown, even
+  // while the read that would say so is on its way or has failed.
+  const unreadable =
+    detail !== null &&
+    readableInboxes !== "" &&
+    !readableInboxes.split(",").includes(detail.case.inbox);
+  const item = unreadable ? null : (detail?.case ?? null);
   const received = detail
     ? detail.messages.filter((message) => message.direction === "inbound")
     : [];
@@ -246,7 +269,7 @@ export default function CaseDetail({
       await load(false);
       setBusy(false);
       refreshCaseLabels();
-      onChanged();
+      changedNow.current();
     }
   }
 
@@ -261,11 +284,13 @@ export default function CaseDetail({
     setBusy(true);
     try {
       const from = shown.current;
-      const started = await startCase([message.ref]);
+      const started = await startCase([message.ref], true);
       refreshCaseLabels();
-      onChanged();
+      changedNow.current();
       // Not if another case was opened meanwhile: that one stays.
-      if (shown.current === from) onOpenCase(started.case.id);
+      if (mounted.current && shown.current === from) {
+        openCaseNow.current(started.case.id);
+      }
     } catch (error) {
       showToast({
         kind: "error",
@@ -456,7 +481,10 @@ export default function CaseDetail({
         ) : problem || !detail || !item ? (
           <div className="flex flex-1 items-center justify-center px-8 text-center">
             <p role="alert" className="max-w-xs text-sm text-text-tertiary">
-              {problem ?? "Couldn’t load the case"}
+              {problem ??
+                (unreadable
+                  ? "This case is not here any more."
+                  : "Couldn’t load the case")}
             </p>
           </div>
         ) : (

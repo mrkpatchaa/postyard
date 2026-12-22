@@ -3246,11 +3246,13 @@ export async function updateCase(
  */
 export async function startCase(
   messages: string[],
+  /** True: take them out of their case. False: they are in none. */
+  separate: boolean,
 ): Promise<{ case: SupportCase; separatedFrom: string | null }> {
   return apiFetch("/api/cases", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ messages }),
+    body: JSON.stringify({ messages, separate }),
   });
 }
 

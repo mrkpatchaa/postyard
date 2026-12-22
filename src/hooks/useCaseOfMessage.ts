@@ -30,7 +30,12 @@ async function flush(): Promise<void> {
   const asked = generation;
   try {
     const { cases } = await fetchCasesByMessage(refs);
-    if (asked !== generation) return;
+    if (asked !== generation) {
+      // Forgotten while on its way: asked again, or the labels that wait
+      // for it would never come.
+      for (const ref of refs) want(ref);
+      return;
+    }
     const found = new Map(cases.map((entry) => [entry.ref, entry]));
     for (const ref of refs) known.set(ref, found.get(ref) ?? null);
     emit();
@@ -47,6 +52,7 @@ function want(ref: string): void {
 
 /** Forget every answer: after a case was started, separated or changed. */
 export function refreshCaseLabels(): void {
+  if (known.size === 0 && listeners.size === 0) return;
   generation += 1;
   known.clear();
   emit();

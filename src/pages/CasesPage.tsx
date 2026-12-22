@@ -48,6 +48,9 @@ export default function CasesPage() {
   const [pages, setPages] = useState(1);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+  // The first page is being read: "Load more" waits, since the cursor it
+  // holds belongs to the page that is about to be replaced.
+  const [reading, setReading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Goes up when the open case should be read again.
   const [refreshKey, setRefreshKey] = useState(0);
@@ -123,6 +126,7 @@ export default function CasesPage() {
         setError(null);
       }
       const quiet = !firstPending.current;
+      setReading(true);
       try {
         const page = await fetchCases({ inbox: inbox ?? undefined, view });
         if (asked.current !== mine) return;
@@ -141,6 +145,7 @@ export default function CasesPage() {
         if (asked.current === mine) {
           firstPending.current = false;
           setLoading(false);
+          setReading(false);
         }
       }
     },
@@ -151,16 +156,16 @@ export default function CasesPage() {
   const loadListNow = useRef(loadList);
   loadListNow.current = loadList;
 
+  // Also when the inboxes this user reads change: "all inboxes" is then
+  // another list, and may hold cases they cannot read any more.
   useEffect(() => {
-    if (!loaded || counts.length === 0) return;
+    if (!loaded || !inboxKey) return;
     void loadList(false);
-  }, [counts.length, loadList, loaded]);
+  }, [inboxKey, loadList, loaded]);
 
   async function loadMore() {
-    if (!nextCursor || loadingMore || loading) return;
-    // A refresh of the first page on its way is dropped: its cursor would
-    // not follow the page asked for here.
-    const mine = ++asked.current;
+    if (!nextCursor || loadingMore || reading) return;
+    const mine = asked.current;
     setLoadingMore(true);
     try {
       const page = await fetchCases({
@@ -285,7 +290,7 @@ export default function CasesPage() {
           view={view}
           cases={cases}
           loading={loading}
-          loadingMore={loadingMore}
+          loadingMore={loadingMore || reading}
           error={error}
           nextCursor={nextCursor}
           selectedId={caseId}
@@ -299,6 +304,7 @@ export default function CasesPage() {
           visible={mobilePane === "case"}
           caseId={caseId}
           refreshKey={refreshKey}
+          readableInboxes={inboxKey}
           assignees={assignees}
           senderIdentities={stats?.senderIdentities ?? []}
           internalDomains={internalDomains}

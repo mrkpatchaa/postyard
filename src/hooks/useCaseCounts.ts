@@ -43,6 +43,8 @@ async function load(): Promise<void> {
 
 /** Read the counts again: after a change to a case or to an inbox's setting. */
 export function refreshCaseCounts(): void {
+  // Nobody shows them: the next one to look reads them.
+  if (listeners.size === 0) return;
   // A request already on its way may have been answered before the change.
   if (loading) stale = true;
   else void load();

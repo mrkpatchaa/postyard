@@ -490,6 +490,11 @@ export async function startCase(
   allowed: AllowedInboxes,
   messages: MessageRef[],
   now: number,
+  /**
+   * What the caller means: `true` to take messages out of a case, `false`
+   * to open one for messages that are in none. Without it, whichever fits.
+   */
+  separating?: boolean,
 ): Promise<StartedCase> {
   const refs = [...new Map(messages.map((ref) => [refKey(ref), ref])).values()];
   if (refs.length === 0 || refs.length > MAX_CASE_MESSAGES) {
@@ -518,6 +523,14 @@ export async function startCase(
     );
   }
   const [separatedFrom] = from;
+  // The caller saw the messages in a case, or in none, and they are not
+  // any more: what they asked for is not what would be done.
+  if (separating !== undefined && separating !== (separatedFrom !== null)) {
+    throw new MessageStateConflictError(
+      "CASE_CHANGED",
+      "The messages or their case changed meanwhile. Load them again.",
+    );
+  }
   const caseId = nanoid();
   const started =
     separatedFrom === null

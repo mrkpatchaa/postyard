@@ -1,3 +1,5 @@
+import { refreshCaseCounts } from "@/hooks/useCaseCounts";
+import { refreshCaseLabels } from "@/hooks/useCaseOfMessage";
 import {
   beginSend,
   finishSend,
@@ -407,6 +409,10 @@ export default function ReplyComposer({
           to: personEmail,
           origin: "reply",
         });
+        // The reply may have changed its case: the labels and the counts
+        // follow, also when this composer is gone (Undo Send).
+        refreshCaseLabels();
+        refreshCaseCounts();
         if (!mountedRef.current) return;
         setFiles([]);
         setSending(false);

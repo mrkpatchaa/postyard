@@ -992,6 +992,33 @@ describe("support cases: the API", () => {
     expect(await getDb().select().from(inboxConversationState)).toEqual([]);
   });
 
+  it("refuses to take a message out of a case for a caller who saw it in none", async () => {
+    await deliver({ messageId: "request@example.com", subject: "Invoice" });
+    await deliver({
+      messageId: "more@example.com",
+      subject: "Re: Invoice",
+      inReplyTo: "request@example.com",
+    });
+    const first = await idOf("request@example.com");
+    const more = await ref("more@example.com");
+
+    // "Start a case", pressed on a label read before the message had one.
+    const refused = await jane("POST", "/api/cases", {
+      messages: [more],
+      separate: false,
+    });
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ code: "CASE_CHANGED" });
+    expect(await read(first)).toMatchObject({ messageCount: 2 });
+
+    const separated = await jane("POST", "/api/cases", {
+      messages: [more],
+      separate: true,
+    });
+    expect(separated.status).toBe(201);
+    expect(await read(first)).toMatchObject({ messageCount: 1 });
+  });
+
   it("starts a case for mail from before cases were turned on", async () => {
     const at = nowSeconds() - 86_400;
     await deliverHistorical(

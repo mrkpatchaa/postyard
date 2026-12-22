@@ -232,6 +232,11 @@ In an inbox with cases, the case holds the only owner and snooze.
   mail from before cases were turned on. Not for a message in Junk: take it
   out first.
 
+With `separate`, the request says which of the two it means and is refused
+(`409 CASE_CHANGED`) when the messages are not as the caller saw them:
+`false` only opens a case for messages that are in none, `true` only takes
+messages out of a case. The web app always says which.
+
 A new case is Open since its newest received message, so it takes its place
 in the queue by how long that customer has waited. One email that raises two
 problems cannot be split: a message is in one case.

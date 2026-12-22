@@ -81,6 +81,7 @@ function page(caseId: string, refreshKey = 0) {
         visible
         caseId={caseId}
         refreshKey={refreshKey}
+        readableInboxes="support@example.com"
         assignees={new Map()}
         senderIdentities={[]}
         internalDomains={[]}
