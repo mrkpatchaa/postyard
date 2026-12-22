@@ -25,3 +25,14 @@ export async function inboxesWithCases(
       AND lower(trim(s.email)) IN ${jsonList(asked)}`);
   return new Set(rows.map((row) => row.inbox));
 }
+
+/**
+ * True when user `userId` exists and can open `inbox` (each a column or a
+ * value): an admin, or a member with the inbox.
+ */
+export const canOpenSql = (userId: SQL, inbox: SQL): SQL => sql`EXISTS (
+  SELECT 1 FROM users u
+  WHERE u.id = ${userId}
+    AND (u.role = 'admin' OR EXISTS (
+      SELECT 1 FROM inbox_permissions ip
+      WHERE ip.user_id = u.id AND lower(ip.email) = ${inbox})))`;

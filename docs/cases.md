@@ -74,8 +74,8 @@ had seen (see [Replies](#replies) and the `revision` field of the API).
 ## Which case a message joins
 
 A received message joins the case of the nearest message it cites
-(`In-Reply-To`, then `References` from the last back) that is in a case of
-the same inbox. Only Message-IDs are compared: never the customer, the
+(`In-Reply-To`, then `References` from the last back, the nearest 20) that is
+in a case of the same inbox. Only Message-IDs are compared: never the customer, the
 subject or the conversation. So linking addresses to a customer, changing the
 inbox's conversation mode or importing older mail cannot move a case.
 
@@ -97,8 +97,12 @@ mail as spam, or the blocklist, for noise.
 
 **Junk** gets no case: mail over the inbox's spam threshold, and mail a rule
 files as junk. A junk mark made later changes the case as the table above
-says. Taking out of Junk a message that never got a case opens one, if the
-message was received since cases were turned on.
+says, in the same write as the mark, and only for a customer message that
+really changes sides: a mail client that archives a message says "not junk"
+with it, and that changes no case. Taking out of Junk a message that never
+got a case opens one, if the message was received since cases were turned on
+and was not brought in by an import. When many leave Junk at once, the
+oldest 25 get their case at once and the rest within the hour, oldest first.
 
 **A failure never loses a request.** A message of an inbox with cases is
 stored with a note that its case is still to be decided, removed with the
@@ -149,13 +153,15 @@ In an inbox with cases, the case holds the only owner and snooze.
   agent tools, a rule's `assign` and `snooze`) act on the case of each
   message they are given. A message that is in no case answers `409` with
   `code: "MESSAGE_HAS_NO_CASE"` and nothing is changed, for any message of
-  the call.
+  the call. The MCP tool `set_message_state` checks its snooze before it
+  writes its other fields, so a refused snooze leaves them unwritten too.
 - `PATCH /api/mail-state` with `snoozedUntil` answers `409` with
   `code: "INBOX_USES_CASES"` for a row with mail in such an inbox: a row is a
   customer, not a request.
 - A rule's `assign` sets the owner only when the mail it runs on opened the
-  case, or when the case has no owner. Otherwise "assign to Ana" would take
-  the case back from Bob at every answer of the customer. A rule's `snooze`
+  case, or when the case has no owner (an owner who can no longer open the
+  inbox counts as none). Otherwise "assign to Ana" would take the case back
+  from Bob at every answer of the customer. A rule's `snooze`
   applies to each mail it runs on, and passes over a resolved case.
 - A resolved case cannot be snoozed.
 
@@ -177,6 +183,9 @@ A new case is Open since its newest received message, so it takes its place
 in the queue by how long that customer has waited. One email that raises two
 problems cannot be split: a message is in one case.
 
+Limit: mail that arrives in the very moment a teammate separates the message
+it answers can still join the first case. Separate it too.
+
 ## API
 
 Session or API-key auth, as for the rest of `/api`. A case of an inbox the
@@ -186,7 +195,7 @@ The OpenAPI document has every field.
 | Route                             | What it does                                                                                                            |
 | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | `GET /api/cases`                  | One page (50) of a view: `inbox`, `view`, `cursor`. Without `inbox`, every inbox with cases that the caller can open    |
-| `GET /api/cases/counts`           | The count of each view per inbox with cases on. Also how a client learns which inboxes use cases                        |
+| `GET /api/cases/counts`           | The count of each view but `done`, per inbox with cases on. Also how a client learns which inboxes use cases            |
 | `GET /api/cases/{id}`             | The case, its messages (as `GET /api/messages` returns them), its history and the customer's other unresolved cases     |
 | `PATCH /api/cases/{id}`           | `status` (`open` or `done`), `assignedUserId`, `snoozedUntil`, and optionally `revision`                                |
 | `POST /api/cases`                 | [Starts a case](#starting-a-case-by-hand)                                                                               |
@@ -194,16 +203,23 @@ The OpenAPI document has every field.
 
 **Views.** `open` is the queue: Open cases that are not snoozed, longest wait
 first. `mine` and `unassigned` are parts of it. `waiting`, `snoozed` and
-`done` are newest change first. A snoozed case shows only under `snoozed`.
+`done` are ordered by when the status last changed, newest first; snoozing a
+case does not move it. A snoozed case shows only under `snoozed`. `done` has
+no count: it only grows, and counting it would read every resolved case.
 
-**`PATCH`.** Everything is checked before anything is written, and the status
-is written first. With `revision`, the status changes only if that is still
-the case's revision; otherwise `409` with `code: "CASE_CHANGED"`, so nobody
-resolves past mail they have not seen. Asking for the status a case already
-has changes nothing.
+**`PATCH`.** The fields asked for are written together or not at all. With
+`revision`, the status changes only if that is still the case's revision;
+otherwise `409` with `code: "CASE_CHANGED"`, so nobody resolves past mail
+they have not seen. Asking for the status a case already has changes nothing.
+
+**`POST`.** Messages of an inbox that has cases off answer `400`, as any
+message that cannot start a case. A case that changed while the request was
+made (new mail, an owner, a snooze, a reply delivered) answers `409` with
+`code: "CASE_CHANGED"`: read the case and ask again.
 
 **One case** returns its newest 200 messages and 500 history lines, oldest
-first, with junk and trash included. A history line has a type (`created`,
+first, with junk and trash included, and up to 20 of the customer's other
+unresolved cases. A history line has a type (`created`,
 `customer_replied`, `replied`, `status_changed`, `assigned`, `snoozed`,
 `unsnoozed`, `separated`), what changed, the origin (the customer, a rule,
 the system, or the channel a teammate used: `web`, `api`, `mcp`, `jmap`,

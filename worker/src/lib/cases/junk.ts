@@ -5,21 +5,25 @@
 //
 // - filing as junk the last customer message of a case that is outside Junk
 //   resolves the case;
-// - taking a message of such a case out of Junk puts the case back;
+// - taking a customer message of such a case out of Junk puts the case back;
 // - taking out of Junk a message that never got a case opens one, if it was
-//   received since cases were turned on.
+//   received since cases were turned on and is not imported mail.
+//
+// Only a message that really changes sides counts: a call that names mail
+// already where it puts it (a mail client that archives sends "not junk"
+// with every message) changes no case.
 //
 // A status change made by a junk mark carries the message; one made by hand
 // carries none. That is how the second point tells them apart.
-import { sql } from "drizzle-orm";
-import type { DrizzleD1Database } from "drizzle-orm/d1";
+//
+// The statements go in the batch that writes the junk state, before that
+// write: they read the state as it was, and they apply with it or not at
+// all. They cost an inbox without cases a few index lookups and no query of
+// its own.
+import { sql, type SQL } from "drizzle-orm";
 import { jsonList } from "../inbox-permissions";
 import { caseActor } from "./actions";
-import { batchSql } from "./batch";
 import { casesOnSql } from "./enabled";
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type Db = DrizzleD1Database<any>;
 
 /** The cases these received messages (`emails.id`) are in. */
 const casesOf = (emailIds: string[]) => sql`(
@@ -27,42 +31,47 @@ const casesOf = (emailIds: string[]) => sql`(
   WHERE cm.message_kind = 'received'
     AND cm.message_id IN ${jsonList(emailIds)})`;
 
-/** The newest of these messages in case `c`. */
-const messageOf = (emailIds: string[]) => sql`(
+const inJunk = (messageId: SQL) => sql`EXISTS (
+  SELECT 1 FROM mailbox_message_state m
+  WHERE m.message_kind = 'received' AND m.message_id = ${messageId}
+    AND m.spam_at IS NOT NULL)`;
+
+/**
+ * The newest customer message of case `c` among these that the write moves:
+ * one that is in Junk now (`from: "junk"`), or one that is not.
+ */
+const changingSides = (emailIds: string[], from: "junk" | "inbox") => sql`(
   SELECT cm.message_id FROM case_messages cm
   WHERE cm.case_id = c.id AND cm.message_kind = 'received'
+    AND cm.origin = 'customer'
     AND cm.message_id IN ${jsonList(emailIds)}
+    AND ${from === "junk" ? sql`` : sql`NOT`} ${inJunk(sql`cm.message_id`)}
   ORDER BY cm.id DESC LIMIT 1)`;
 
 /**
- * After these messages were filed as junk: a case with no customer message
- * left outside Junk is resolved. Its owner stays and its snooze goes, as
- * when it is resolved by hand.
+ * For the batch that files these messages as junk, before its write: a case
+ * whose last customer messages outside Junk are among them is resolved. Its
+ * owner stays and its snooze goes, as when it is resolved by hand.
  */
-export async function resolveCasesLeftToJunk(
-  db: Db,
-  emailIds: string[],
-  now: number,
-): Promise<void> {
-  if (emailIds.length === 0) return;
+function resolveCasesLeftToJunk(emailIds: string[], now: number): SQL[] {
   const who = caseActor();
+  const filed = changingSides(emailIds, "inbox");
   const left = sql`c.id IN ${casesOf(emailIds)}
     AND c.status <> 'done'
     AND ${casesOnSql(sql`c.inbox`)}
+    AND ${filed} IS NOT NULL
     AND NOT EXISTS (
       SELECT 1 FROM case_messages cm
       WHERE cm.case_id = c.id AND cm.origin = 'customer'
-        AND NOT EXISTS (
-          SELECT 1 FROM mailbox_message_state m
-          WHERE m.message_kind = 'received' AND m.message_id = cm.message_id
-            AND m.spam_at IS NOT NULL))`;
-  await batchSql(db, [
+        AND cm.message_id NOT IN ${jsonList(emailIds)}
+        AND NOT ${inJunk(sql`cm.message_id`)})`;
+  return [
     sql`
       INSERT INTO case_events
         (case_id, type, from_value, to_value, origin, actor_user_id,
          message_kind, message_id, created_at)
       SELECT c.id, 'status_changed', c.status, 'done', ${who.origin},
-             ${who.userSql}, 'received', ${messageOf(emailIds)}, ${now}
+             ${who.userSql}, 'received', ${filed}, ${now}
       FROM cases c WHERE ${left}`,
     sql`
       INSERT INTO case_events
@@ -78,22 +87,18 @@ export async function resolveCasesLeftToJunk(
         snoozed_until = NULL,
         updated_at = ${now}
       WHERE ${left}`,
-  ]);
+  ];
 }
 
 /**
- * After these messages were taken out of Junk: a case that a junk mark had
- * resolved, with nothing done to its status since, goes back to the status
- * it had. An open one takes its place in the queue by when the message was
- * received.
+ * For the batch that takes these messages out of Junk, before its write: a
+ * case that a junk mark had resolved, with nothing done to its status since,
+ * goes back to the status it had. An open one takes its place in the queue
+ * by when the message was received.
  */
-export async function reopenCasesOutOfJunk(
-  db: Db,
-  emailIds: string[],
-  now: number,
-): Promise<void> {
-  if (emailIds.length === 0) return;
+function reopenCasesOutOfJunk(emailIds: string[], now: number): SQL[] {
   const who = caseActor();
+  const restored = changingSides(emailIds, "junk");
   // The newest event that says what the status is.
   const last = (column: "type" | "from_value" | "to_value" | "message_id") =>
     sql`(SELECT ${sql.raw(`ev.${column}`)} FROM case_events ev
@@ -103,11 +108,12 @@ export async function reopenCasesOutOfJunk(
          ORDER BY ev.id DESC LIMIT 1)`;
   const byJunkMark = sql`c.id IN ${casesOf(emailIds)}
     AND ${casesOnSql(sql`c.inbox`)}
+    AND ${restored} IS NOT NULL
     AND ${last("type")} = 'status_changed'
     AND ${last("to_value")} = 'done'
     AND ${last("message_id")} IS NOT NULL
     AND ${last("from_value")} IN ('open', 'waiting')`;
-  await batchSql(db, [
+  return [
     sql`
       UPDATE cases AS c SET
         status = ${last("from_value")},
@@ -115,7 +121,7 @@ export async function reopenCasesOutOfJunk(
           THEN MIN(${now}, (
             SELECT cm.message_at FROM case_messages cm
             WHERE cm.case_id = c.id AND cm.message_kind = 'received'
-              AND cm.message_id = ${messageOf(emailIds)}))
+              AND cm.message_id = ${restored}))
           ELSE ${now} END,
         revision = c.revision + 1,
         updated_at = ${now}
@@ -128,42 +134,58 @@ export async function reopenCasesOutOfJunk(
         (case_id, type, from_value, to_value, origin, actor_user_id,
          message_kind, message_id, created_at)
       SELECT c.id, 'status_changed', 'done', c.status, ${who.origin},
-             ${who.userSql}, 'received', ${messageOf(emailIds)}, ${now}
+             ${who.userSql}, 'received', ${restored}, ${now}
       FROM cases c WHERE ${byJunkMark} AND c.status <> 'done'`,
-  ]);
+  ];
 }
 
 /**
- * Before these messages are taken out of Junk: those that never got a case,
- * of an inbox with cases on and received since, are put on the pending list.
- * Returns them, for `decidePendingNow` once they are out of Junk. Written
- * first so that a failure in between leaves the hourly repair a message to
- * decide, and not mail without a case for good.
+ * For the batch that takes these messages out of Junk, before its write:
+ * those that never got a case, of an inbox with cases on and received since,
+ * are put on the pending list and returned, for `decidePendingNow` once the
+ * batch is done. If deciding fails, the hourly repair finds them there.
  *
- * Older mail gets no case this way: a teammate starts one for it.
+ * Older mail and imported mail get no case this way: a teammate starts one.
  */
-export async function oweCasesOutOfJunk(
-  db: Db,
-  emailIds: string[],
-  now: number,
-): Promise<string[]> {
-  if (emailIds.length === 0) return [];
-  const rows = await db.all<{ id: string }>(sql`
+function oweCasesOutOfJunk(emailIds: string[], now: number): SQL {
+  return sql`
     INSERT INTO case_pending (email_id, created_at)
     SELECT e.id, ${now}
     FROM emails e
     JOIN sender_identities s ON lower(trim(s.email)) = e.recipient
     WHERE e.id IN ${jsonList(emailIds)}
+      AND e.import_job_id IS NULL
       AND s.cases_since IS NOT NULL
       AND e.received_at >= s.cases_since
-      AND EXISTS (
-        SELECT 1 FROM mailbox_message_state m
-        WHERE m.message_kind = 'received' AND m.message_id = e.id
-          AND m.spam_at IS NOT NULL)
+      AND ${inJunk(sql`e.id`)}
       AND NOT EXISTS (
         SELECT 1 FROM case_messages cm
         WHERE cm.message_kind = 'received' AND cm.message_id = e.id)
     ON CONFLICT (email_id) DO NOTHING
-    RETURNING email_id AS id`);
-  return rows.map((row) => row.id);
+    RETURNING email_id AS id`;
+}
+
+/**
+ * What a junk mark on these received messages (`emails.id`) means for their
+ * cases: the statements to run in the batch that writes the mark, before it.
+ * Taking mail out of Junk starts with the statement that returns the
+ * messages now owed a case (`owedCases`).
+ */
+export function junkCaseStatements(
+  emailIds: string[],
+  spam: boolean,
+  now: number,
+): SQL[] {
+  if (emailIds.length === 0) return [];
+  return spam
+    ? resolveCasesLeftToJunk(emailIds, now)
+    : [
+        oweCasesOutOfJunk(emailIds, now),
+        ...reopenCasesOutOfJunk(emailIds, now),
+      ];
+}
+
+/** The messages `junkCaseStatements(ids, false, now)` put on the pending list. */
+export function owedCases(results: D1Result[]): string[] {
+  return ((results[0]?.results ?? []) as { id: string }[]).map((row) => row.id);
 }

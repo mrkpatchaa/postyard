@@ -4,15 +4,7 @@ import {
   CASE_ORIGINS,
   CASE_STATUSES,
 } from "../db/cases.schema";
-import {
-  MAX_CASE_MESSAGES,
-  assertSnoozable,
-  setCaseOwner,
-  setCaseSnooze,
-  setCaseStatus,
-  startCase,
-} from "../lib/cases/actions";
-import { inboxesWithCases } from "../lib/cases/enabled";
+import { MAX_CASE_MESSAGES, patchCase, startCase } from "../lib/cases/actions";
 import {
   CASE_VIEWS,
   caseEventLines,
@@ -23,7 +15,6 @@ import {
   listCases,
   otherCasesOfCustomer,
 } from "../lib/cases/query";
-import { isInboxAllowed } from "../lib/inbox-permissions";
 import {
   assertSnoozeTime,
   assigneeFor,
@@ -178,22 +169,15 @@ casesRouter.openapi(listRoute, async (c) => {
   const db = c.get("db");
   const allowed = c.get("allowedInboxes")!;
   const query = c.req.valid("query");
-  const inbox = query.inbox?.trim().toLowerCase();
-  if (
-    inbox !== undefined &&
-    (!isInboxAllowed(allowed, inbox) ||
-      !(await inboxesWithCases(db, [inbox])).has(inbox))
-  ) {
-    return c.json({ error: "Inbox not found" }, 404);
-  }
   try {
     const page = await listCases(db, allowed, {
       view: query.view ?? "open",
       userId: c.get("user").id,
-      inbox,
+      inbox: query.inbox,
       cursor: query.cursor,
       now: Math.floor(Date.now() / 1000),
     });
+    if (!page) return c.json({ error: "Inbox not found" }, 404);
     return c.json(page, 200);
   } catch (error) {
     if (error instanceof InvalidCursorError) {
@@ -209,7 +193,7 @@ const countsRoute = createRoute({
   tags: ["Cases"],
   security: bearerSecurity,
   description:
-    "How many cases each view holds, for each inbox with cases on that the caller can open. An inbox with no case yet is listed with zeros, so this also says which inboxes use cases.",
+    "How many cases each view holds, for each inbox with cases on that the caller can open. An inbox with no case yet is listed with zeros, so this also says which inboxes use cases. Done is not counted: it only grows.",
   responses: {
     500: { description: "Internal server error" },
     200: {
@@ -225,7 +209,6 @@ const countsRoute = createRoute({
                 unassigned: z.number().int(),
                 waiting: z.number().int(),
                 snoozed: z.number().int(),
-                done: z.number().int(),
               }),
             ),
           }),
@@ -403,7 +386,7 @@ const patchRoute = createRoute({
   tags: ["Cases"],
   security: bearerSecurity,
   description:
-    "Resolve or reopen a case (`status`), give it to a teammate or to nobody (`assignedUserId`), snooze it or wake it (`snoozedUntil`, unix seconds, at most 366 days away). Everything is checked before anything is written, and the status is written first. With `revision`, the status changes only if that is still the case's revision: otherwise 409 `CASE_CHANGED` and nothing is written, so nobody resolves past mail they have not seen. Resolving or reopening keeps the owner and clears the snooze. A resolved case cannot be snoozed.",
+    "Resolve or reopen a case (`status`), give it to a teammate or to nobody (`assignedUserId`), snooze it or wake it (`snoozedUntil`, unix seconds, at most 366 days away). The fields asked for are written together or not at all. With `revision`, the status changes only if that is still the case's revision: otherwise 409 `CASE_CHANGED` and nothing is written, so nobody resolves past mail they have not seen. Resolving or reopening keeps the owner and clears the snooze. A resolved case cannot be snoozed.",
   request: {
     params: CaseParams,
     body: {
@@ -453,40 +436,24 @@ casesRouter.openapi(patchRoute, async (c) => {
     const before = await getCase(db, allowed, id, now);
     if (!before) return c.json({ error: NOT_FOUND }, 404);
 
-    // Checked first, so that a refusal leaves the case as it was.
     const assignee =
       body.assignedUserId === undefined
         ? undefined
         : await assigneeFor(db, body.assignedUserId, [before.inbox]);
-    if (body.snoozedUntil !== undefined && body.snoozedUntil !== null) {
+    if (body.snoozedUntil !== undefined) {
       assertSnoozeTime(body.snoozedUntil, now);
-      if ((body.status ?? before.status) === "done") {
-        throw new InvalidMessageStateError(
-          "A resolved case cannot be snoozed. Reopen it first.",
-        );
-      }
     }
-
-    if (body.status !== undefined) {
-      await setCaseStatus(db, {
-        caseId: id,
+    // One batch: every field asked for is written, or none is.
+    await patchCase(db, {
+      caseId: id,
+      patch: {
         status: body.status,
         revision: body.revision,
-        now,
-      });
-    }
-    if (assignee !== undefined) {
-      await setCaseOwner(db, { caseIds: [id], assignee, now });
-    }
-    if (body.snoozedUntil !== undefined) {
-      // Again, at the write: the case may have been resolved meanwhile.
-      if (body.snoozedUntil !== null) await assertSnoozable(db, [id]);
-      await setCaseSnooze(db, {
-        caseIds: [id],
-        until: body.snoozedUntil,
-        now,
-      });
-    }
+        assignee,
+        snoozedUntil: body.snoozedUntil,
+      },
+      now,
+    });
 
     const after = await getCase(db, allowed, id, now);
     if (!after) return c.json({ error: NOT_FOUND }, 404);

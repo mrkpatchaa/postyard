@@ -8,6 +8,8 @@ import {
   getDb,
 } from "./helpers";
 import { users } from "../db/auth.schema";
+import { mailboxMessageState } from "../db/mailbox-message-state.schema";
+import { senderIdentities } from "../db/sender-identities.schema";
 import {
   callTool,
   createUserWithPassword,
@@ -103,6 +105,24 @@ describe("MCP message state tools", () => {
       ]),
     );
   });
+  it("changes nothing when the snooze of a set_message_state call is refused", async () => {
+    // The inbox uses support cases and this mail is in none: no snooze.
+    await getDb()
+      .insert(senderIdentities)
+      .values({ email: MINE, casesSince: 1, createdAt: 1, updatedAt: 1 });
+    const token = await getAccessToken(
+      MEMBER,
+      "openid email:read email:manage",
+    );
+    const out = await callTool(token, "set_message_state", {
+      refs: ["received:mcp-state-mine"],
+      archived: true,
+      snoozeUntil: Math.floor(Date.now() / 1000) + 3600,
+    });
+    expect(out.isError).toBe(true);
+    expect(await getDb().select().from(mailboxMessageState)).toEqual([]);
+  });
+
   it("snoozes through set_message_state and exposes the snoozed folder", async () => {
     const token = await getAccessToken(
       MEMBER,

@@ -47,7 +47,10 @@ import {
   serializeMessageRef,
   type MessageRef,
 } from "../lib/messages/types";
-import { snoozeConversations } from "../lib/messages/conversation-state";
+import {
+  assertCanSnooze,
+  snoozeConversations,
+} from "../lib/messages/conversation-state";
 import {
   DEFAULT_WAIT_SECONDS,
   MAX_WAIT_SECONDS,
@@ -505,6 +508,11 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     },
     guard(ctx, SCOPE_MANAGE, async (input) => {
       const refs = parseRefs(input.refs);
+      // A snooze that will be refused (a past time, mail that is in no
+      // support case) is refused before the other fields are written.
+      if (input.snoozeUntil !== undefined) {
+        await assertCanSnooze(db, allowed, refs, input.snoozeUntil);
+      }
       if (
         input.archived !== undefined ||
         input.spam !== undefined ||

@@ -399,7 +399,6 @@ describe("support cases: the API", () => {
         unassigned: 0,
         waiting: 0,
         snoozed: 0,
-        done: 0,
       },
       {
         inbox: INBOX,
@@ -408,7 +407,6 @@ describe("support cases: the API", () => {
         unassigned: 0,
         waiting: 0,
         snoozed: 1,
-        done: 0,
       },
     ]);
 
@@ -609,6 +607,27 @@ describe("support cases: the API", () => {
     });
     expect(await read(id)).toMatchObject({ assignedUserId: BOB.id });
     expect(await audited("mail.assigned")).toHaveLength(1);
+
+    // So is the case of an owner who can no longer open the inbox.
+    const access = { userId: EVE.id, email: INBOX };
+    await getDb()
+      .insert(inboxPermissions)
+      .values({ ...access, createdAt: 1 });
+    expect((await patch(id, { assignedUserId: EVE.id })).status).toBe(200);
+    await getDb()
+      .delete(inboxPermissions)
+      .where(
+        and(
+          eq(inboxPermissions.userId, access.userId),
+          eq(inboxPermissions.email, access.email),
+        ),
+      );
+    expect(await read(id)).toMatchObject({ assignedUserId: null });
+    await deliver({
+      messageId: "third@example.com",
+      inReplyTo: "again@example.com",
+    });
+    expect(await read(id)).toMatchObject({ assignedUserId: BOB.id });
   });
 
   it("starts a separate case from messages of a case", async () => {
@@ -685,6 +704,32 @@ describe("support cases: the API", () => {
       messages: [request, other],
     });
     expect(mixed.status).toBe(400);
+  });
+
+  it("puts the first case back when the mail that reopened it moves with older mail", async () => {
+    await deliver({ messageId: "request@example.com" });
+    await deliver({
+      messageId: "also@example.com",
+      inReplyTo: "request@example.com",
+    });
+    await reply("request@example.com");
+    const first = await idOf("request@example.com");
+    expect(await read(first)).toMatchObject({ status: "waiting" });
+    await deliver({
+      messageId: "other@example.com",
+      inReplyTo: "request@example.com",
+    });
+    expect(await read(first)).toMatchObject({ status: "open" });
+
+    const started = await jane("POST", "/api/cases", {
+      messages: [await ref("also@example.com"), await ref("other@example.com")],
+    });
+    expect(started.status).toBe(201);
+    // Without the two, the last thing in the first case is the reply.
+    expect(await read(first)).toMatchObject({
+      status: "waiting",
+      messageCount: 2,
+    });
   });
 
   it("starts a case for mail from before cases were turned on", async () => {
@@ -797,6 +842,28 @@ describe("support cases: the API", () => {
       ]);
     });
 
+    it("changes no case for mail that is already where the mark puts it", async () => {
+      await deliver({ messageId: "request@example.com" });
+      const id = await idOf("request@example.com");
+      await deliver({
+        messageId: "away@example.com",
+        inReplyTo: "request@example.com",
+        headers: ["Auto-Submitted: auto-replied"],
+      });
+      await junk("request@example.com", true);
+      expect(await read(id)).toMatchObject({ status: "done", revision: 2 });
+
+      // A mail client that archives a message says "not junk" with it. The
+      // automatic answer was not junk, and the customer's mail still is.
+      await junk("away@example.com", false);
+      expect(await read(id)).toMatchObject({ status: "done", revision: 2 });
+
+      // Reopened by hand; the mark repeated on mail that is junk already.
+      await patch(id, { status: "open" });
+      await junk("request@example.com", true);
+      expect(await read(id)).toMatchObject({ status: "open", revision: 3 });
+    });
+
     it("opens the case that mail filed as junk on arrival never got", async () => {
       await getDb()
         .update(senderIdentities)
@@ -811,9 +878,17 @@ describe("support cases: the API", () => {
         inReplyTo: "request@example.com",
         headers: ["X-Spam-Score: 9"],
       });
-      // Junk from before cases were turned on.
+      // Junk from before cases were turned on, and junk an import brought.
       await deliverHistorical({ messageId: "old@example.com" }, 500);
       await junk("old@example.com", true);
+      await deliver({
+        messageId: "imported@example.com",
+        headers: ["X-Spam-Score: 9"],
+      });
+      await getDb()
+        .update(emails)
+        .set({ importJobId: "job-1" })
+        .where(eq(emails.id, await emailIdOf("imported@example.com")));
       expect(await counts()).toMatchObject({ cases: 0, pending: 0 });
 
       const out = await jane("POST", "/api/messages/mailbox-state", {
@@ -821,14 +896,17 @@ describe("support cases: the API", () => {
           await ref("more@example.com"),
           await ref("request@example.com"),
           await ref("old@example.com"),
+          await ref("imported@example.com"),
         ],
         spam: false,
       });
       expect(out.status).toBe(200);
-      // One case for the request and its follow-up; none for the old mail.
+      // One case for the request and its follow-up; none for the old mail
+      // or the imported mail.
       const id = await idOf("request@example.com");
       expect(await idOf("more@example.com")).toBe(id);
       expect(await caseOf("old@example.com")).toBeNull();
+      expect(await caseOf("imported@example.com")).toBeNull();
       expect(await counts()).toMatchObject({
         cases: 1,
         messages: 2,
@@ -838,6 +916,51 @@ describe("support cases: the API", () => {
         "created >open customer",
         "customer_replied open>open customer",
       ]);
+    });
+
+    it("keeps a request and its answer in one case when more mail leaves Junk than is decided at once", async () => {
+      await getDb()
+        .update(senderIdentities)
+        .set({ spamThreshold: 5, casesSince: nowSeconds() - 3600 })
+        .where(eq(senderIdentities.email, INBOX));
+      const total = 27;
+      for (let n = 0; n < total; n++) {
+        await deliver({
+          messageId: `junk-${n}@example.com`,
+          from: `sender-${n}@example.com`,
+          headers: ["X-Spam-Score: 9"],
+        });
+      }
+      // The answer has the lowest id and the request the highest: by id,
+      // the answer would be decided in the first lot and the request not.
+      const stored = await getDb()
+        .select({ id: emails.id, messageId: emails.messageId })
+        .from(emails)
+        .orderBy(emails.id);
+      const answer = stored[0]!;
+      const request = stored[total - 1]!;
+      const at = nowSeconds() - 600;
+      await getDb()
+        .update(emails)
+        .set({ receivedAt: at })
+        .where(eq(emails.id, request.id));
+      await getDb()
+        .update(emails)
+        .set({ receivedAt: at + 60, inReplyTo: request.messageId })
+        .where(eq(emails.id, answer.id));
+
+      const out = await jane("POST", "/api/messages/mailbox-state", {
+        refs: stored.map((row) => `received:${row.id}`),
+        spam: false,
+      });
+      expect(out.status).toBe(200);
+      const placed = await getDb()
+        .select({ id: caseMessages.messageId, caseId: caseMessages.caseId })
+        .from(caseMessages);
+      const caseOfEmail = (id: string) =>
+        placed.find((row) => row.id === id)?.caseId;
+      expect(caseOfEmail(request.id)).toBeDefined();
+      expect(caseOfEmail(answer.id)).toBe(caseOfEmail(request.id));
     });
   });
 

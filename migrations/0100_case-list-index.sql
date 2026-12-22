@@ -1,0 +1,1 @@
+CREATE INDEX `cases_status_changed_idx` ON `cases` (`status`,`status_changed_at`);

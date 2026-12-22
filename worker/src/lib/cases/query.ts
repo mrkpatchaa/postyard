@@ -15,7 +15,7 @@ import {
 } from "../inbox-permissions";
 import { InvalidCursorError } from "../messages/cursor";
 import type { MessageRef } from "../messages/types";
-import { casesOnSql } from "./enabled";
+import { canOpenSql, casesOnSql } from "./enabled";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Db = DrizzleD1Database<any>;
@@ -72,6 +72,8 @@ type SummaryRow = {
   person_email: string | null;
   person_name: string | null;
   message_count: number;
+  /** The case's rowid: what breaks a tie in the lists' order. */
+  seq: number;
 };
 
 /**
@@ -79,12 +81,9 @@ type SummaryRow = {
  * whose owner lost access counts as unassigned. Worked out at each read, so
  * every way of losing access is covered.
  */
-const ownerSql = sql`(
-  SELECT u.id FROM users u
-  WHERE u.id = c.assigned_user_id
-    AND (u.role = 'admin' OR EXISTS (
-      SELECT 1 FROM inbox_permissions ip
-      WHERE ip.user_id = u.id AND lower(ip.email) = c.inbox)))`;
+const ownerSql = sql`(CASE
+  WHEN ${canOpenSql(sql`c.assigned_user_id`, sql`c.inbox`)}
+  THEN c.assigned_user_id END)`;
 
 const asleepSql = (now: number) => sql`COALESCE(c.snoozed_until > ${now}, 0)`;
 
@@ -109,7 +108,8 @@ function summarySelect(now: number): SQL {
          ORDER BY cm.message_at, cm.id LIMIT 1)) AS subject,
       p.id AS person_id, p.email AS person_email, p.name AS person_name,
       (SELECT COUNT(*) FROM case_messages cm WHERE cm.case_id = c.id)
-        AS message_count
+        AS message_count,
+      c.rowid AS seq
     FROM cases c
     LEFT JOIN people p ON p.id = (
       SELECT e.person_id FROM case_messages cm
@@ -154,13 +154,13 @@ function viewSql(view: CaseView, userId: string, now: number): SQL {
       return sql`c.status = 'open' AND NOT ${asleep}`;
     case "mine":
       return sql`c.status = 'open' AND NOT ${asleep}
-        AND ${ownerSql} = ${userId}`;
+        AND c.assigned_user_id = ${userId} AND ${ownerSql} = ${userId}`;
     case "unassigned":
       return sql`c.status = 'open' AND NOT ${asleep} AND ${ownerSql} IS NULL`;
     case "waiting":
       return sql`c.status = 'waiting' AND NOT ${asleep}`;
     case "snoozed":
-      return sql`c.status <> 'done' AND ${asleep}`;
+      return sql`c.status IN ('open', 'waiting') AND ${asleep}`;
     case "done":
       return sql`c.status = 'done'`;
   }
@@ -170,17 +170,17 @@ function viewSql(view: CaseView, userId: string, now: number): SQL {
 const oldestFirst = (view: CaseView) =>
   view === "open" || view === "mine" || view === "unassigned";
 
-type Cursor = { at: number; id: string };
+type Cursor = { at: number; seq: number };
 
 function encodeCursor(cursor: Cursor): string {
-  return btoa(JSON.stringify([cursor.at, cursor.id]));
+  return btoa(JSON.stringify([cursor.at, cursor.seq]));
 }
 
 function decodeCursor(value: string): Cursor {
   try {
-    const [at, id] = JSON.parse(atob(value)) as unknown[];
-    if (Number.isInteger(at) && typeof id === "string" && id.length > 0) {
-      return { at: at as number, id };
+    const [at, seq] = JSON.parse(atob(value)) as unknown[];
+    if (Number.isInteger(at) && Number.isInteger(seq)) {
+      return { at: at as number, seq: seq as number };
     }
   } catch {
     // Falls through.
@@ -188,12 +188,37 @@ function decodeCursor(value: string): Cursor {
   throw new InvalidCursorError("Invalid case cursor");
 }
 
+/** The inboxes with cases on that the reader can open, lowercased. */
+export async function readableCaseInboxes(
+  db: Db,
+  allowed: AllowedInboxes,
+): Promise<string[]> {
+  const rows = await db.all<{ inbox: string }>(sql`
+    SELECT DISTINCT lower(trim(s.email)) AS inbox FROM sender_identities s
+    WHERE s.cases_since IS NOT NULL
+      ${inboxScopeSql(allowed, sql`lower(trim(s.email))`)}
+    ORDER BY 1`);
+  return rows.map((row) => row.inbox);
+}
+
 export interface CasePage {
   cases: CaseSummary[];
   nextCursor: string | null;
 }
 
-/** One page of a view, over one inbox or every inbox the reader can open. */
+/**
+ * One page of a view, over one inbox or every inbox the reader can open.
+ * Null for an inbox the reader cannot open or that has cases off.
+ *
+ * Read in index order, so a page costs a page: the cases of one inbox by
+ * `cases_inbox_status_idx`, those of several by `cases_status_changed_idx`
+ * with the inboxes as a filter. The `+` keeps SQLite off the inbox index
+ * there, which would read every case of the view and sort them. Ties in
+ * time follow the order the cases were stored in (the rowid both indexes
+ * end with). The inboxes are read first and bound: asking "is this inbox's
+ * setting on" for each case would be turned into a join that loses the
+ * order.
+ */
 export async function listCases(
   db: Db,
   allowed: AllowedInboxes,
@@ -204,25 +229,35 @@ export async function listCases(
     cursor?: string;
     now: number;
   },
-): Promise<CasePage> {
+): Promise<CasePage | null> {
   const { view, now } = query;
   const ascending = oldestFirst(view);
   const cursor = query.cursor ? decodeCursor(query.cursor) : null;
+  const asked = query.inbox?.trim().toLowerCase();
+  const readable = await readableCaseInboxes(db, allowed);
+  const inboxes =
+    asked === undefined
+      ? readable
+      : readable.filter((inbox) => inbox === asked);
+  if (inboxes.length === 0) {
+    return asked === undefined ? { cases: [], nextCursor: null } : null;
+  }
+
+  const scope =
+    inboxes.length === 1
+      ? sql`c.inbox = ${inboxes[0]}`
+      : sql`+c.inbox IN ${jsonList(inboxes)}`;
   const after = !cursor
     ? sql``
     : ascending
-      ? sql`AND (c.status_changed_at, c.id) > (${cursor.at}, ${cursor.id})`
-      : sql`AND (c.status_changed_at, c.id) < (${cursor.at}, ${cursor.id})`;
-  const inbox = query.inbox
-    ? sql`AND c.inbox = ${query.inbox.trim().toLowerCase()}`
-    : sql``;
+      ? sql`AND (c.status_changed_at, c.rowid) > (${cursor.at}, ${cursor.seq})`
+      : sql`AND (c.status_changed_at, c.rowid) < (${cursor.at}, ${cursor.seq})`;
   const order = ascending
-    ? sql`c.status_changed_at, c.id`
-    : sql`c.status_changed_at DESC, c.id DESC`;
+    ? sql`c.status_changed_at, c.rowid`
+    : sql`c.status_changed_at DESC, c.rowid DESC`;
   const rows = await db.all<SummaryRow>(sql`
     ${summarySelect(now)}
-    WHERE ${viewSql(view, query.userId, now)} ${inbox}
-      AND ${readableSql(allowed)} ${after}
+    WHERE ${viewSql(view, query.userId, now)} AND ${scope} ${after}
     ORDER BY ${order}
     LIMIT ${CASES_PER_PAGE + 1}`);
   const page = rows.slice(0, CASES_PER_PAGE);
@@ -231,17 +266,30 @@ export async function listCases(
     cases: page.map(toSummary),
     nextCursor:
       rows.length > CASES_PER_PAGE && last
-        ? encodeCursor({ at: last.status_changed_at, id: last.id })
+        ? encodeCursor({ at: last.status_changed_at, seq: last.seq })
         : null,
   };
 }
 
-export type CaseCounts = { inbox: string } & Record<CaseView, number>;
+/** The views that are counted: every one but Done, which only grows. */
+export const COUNTED_VIEWS = [
+  "open",
+  "mine",
+  "unassigned",
+  "waiting",
+  "snoozed",
+] as const satisfies readonly CaseView[];
+export type CaseCounts = { inbox: string } & Record<
+  (typeof COUNTED_VIEWS)[number],
+  number
+>;
 
 /**
  * How many cases each view holds, for each inbox with cases on that the
  * reader can open. An inbox with no case yet is listed too: the list is also
- * how a client learns which inboxes use cases.
+ * how a client learns which inboxes use cases. Reads the cases that are not
+ * resolved and no other, so the cost follows the work in hand, not the age
+ * of the inbox; that is why Done has no count.
  */
 export async function countCases(
   db: Db,
@@ -255,11 +303,12 @@ export async function countCases(
     SELECT s.inbox AS inbox,
       ${count("open")} AS open, ${count("mine")} AS mine,
       ${count("unassigned")} AS unassigned, ${count("waiting")} AS waiting,
-      ${count("snoozed")} AS snoozed, ${count("done")} AS done
+      ${count("snoozed")} AS snoozed
     FROM (
       SELECT DISTINCT lower(trim(email)) AS inbox FROM sender_identities
       WHERE cases_since IS NOT NULL) s
-    LEFT JOIN cases c ON c.inbox = s.inbox
+    LEFT JOIN cases c
+      ON c.inbox = s.inbox AND c.status IN ('open', 'waiting')
     WHERE 1 ${inboxScopeSql(allowed, sql`s.inbox`)}
     GROUP BY s.inbox
     ORDER BY s.inbox`);
@@ -376,11 +425,11 @@ export async function otherCasesOfCustomer(
     WHERE c.id <> ${caseId} AND c.status <> 'done'
       AND c.id IN (
         SELECT cm.case_id
-        FROM emails e
-        JOIN case_messages cm
+        FROM linked l
+        CROSS JOIN emails e ON e.person_id = l.id
+        CROSS JOIN case_messages cm
           ON cm.message_kind = 'received' AND cm.message_id = e.id
-        WHERE e.person_id IN (SELECT id FROM linked)
-          AND cm.origin = 'customer')
+        WHERE cm.origin = 'customer')
       AND ${readableSql(allowed)}
     ORDER BY c.last_message_at DESC, c.id
     LIMIT ${OTHER_CASES_READ}`);

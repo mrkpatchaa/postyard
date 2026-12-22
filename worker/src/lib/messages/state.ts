@@ -34,11 +34,8 @@ import {
   type AllowedInboxes,
 } from "../inbox-permissions";
 import { decidePendingNow } from "../cases/inbound";
-import {
-  oweCasesOutOfJunk,
-  reopenCasesOutOfJunk,
-  resolveCasesLeftToJunk,
-} from "../cases/junk";
+import { batchSql } from "../cases/batch";
+import { junkCaseStatements, owedCases } from "../cases/junk";
 import { rowKey, visibleRows, type RowRef } from "./row-state";
 import type { MessageRef } from "./types";
 
@@ -361,16 +358,21 @@ export async function setMailboxState(
     updatedAt: now,
   }));
 
-  // What a junk mark means for support cases. An import replays old state
-  // and changes none.
-  const caseMail =
+  // What a junk mark means for support cases (docs/cases.md): statements
+  // that go first in the batch, since they read the junk state as it was.
+  // An import replays old state and changes no case.
+  const caseStatements =
     changes.spam === undefined || currentAuditActor().channel === "import"
       ? []
-      : resolved
-          .filter((message) => message.ref.kind === "received")
-          .map((message) => message.ref.id);
+      : junkCaseStatements(
+          resolved
+            .filter((message) => message.ref.kind === "received")
+            .map((message) => message.ref.id),
+          changes.spam,
+          now,
+        );
 
-  const statements: any[] = [];
+  const statements: any[] = [...caseStatements];
   for (
     let start = 0;
     start < rows.length;
@@ -402,18 +404,27 @@ export async function setMailboxState(
         }),
     );
   }
-  // Out of Junk, mail that never got a support case is owed one: noted
-  // before the write, decided after it (docs/cases.md).
-  const owedCases =
-    changes.spam === false ? await oweCasesOutOfJunk(db, caseMail, now) : [];
-
-  await runWriteBatches(db, statements);
+  // One batch, so one transaction, up to some 400 messages. Past that the
+  // case statements are in the first batch and a retry of the call finishes
+  // the rest, as for the state itself (`runWriteBatches`).
+  const results: D1Result[] = [];
+  for (
+    let start = 0;
+    start < statements.length;
+    start += WRITE_BATCH_STATEMENTS
+  ) {
+    results.push(
+      ...(await batchSql(
+        db,
+        statements.slice(start, start + WRITE_BATCH_STATEMENTS),
+      )),
+    );
+  }
   await auditMailboxState(db, userId, resolved, changes, flagsBefore);
   await trainSpamFilter(userId, resolved, changes.spam, flagsBefore);
-  if (changes.spam === true) await resolveCasesLeftToJunk(db, caseMail, now);
-  if (changes.spam === false) {
-    await reopenCasesOutOfJunk(db, caseMail, now);
-    await decidePendingNow(db, owedCases, now);
+  // Out of Junk, mail that never got a case is decided now that it is out.
+  if (changes.spam === false && caseStatements.length > 0) {
+    await decidePendingNow(db, owedCases(results), now);
   }
 
   /**

@@ -263,8 +263,6 @@ type PendingRow = {
   references_header: string | null;
   raw_headers: string | null;
   received_at: number;
-  /** The order messages were stored in. */
-  stored: number;
   sender: string | null;
   cases_on: number | null;
 };
@@ -276,13 +274,23 @@ type PendingRow = {
 const RETRY_DELAY_SECONDS = 60 * 60;
 
 /**
- * The waiting messages `where` selects, oldest first, with what deciding one
- * needs.
+ * The waiting messages `where` selects, with what deciding one needs: those
+ * waiting longest first, or (`byMail`) the oldest mail first. Either way
+ * mail waiting equally long comes in the order it was received, so that an
+ * answer finds the case of what it answers.
  */
-function pendingRows(db: Db, where: SQL, limit: number): Promise<PendingRow[]> {
+function pendingRows(
+  db: Db,
+  where: SQL,
+  limit: number,
+  byMail = false,
+): Promise<PendingRow[]> {
+  const waiting = byMail
+    ? sql``
+    : sql`q.created_at + q.tries * ${RETRY_DELAY_SECONDS},`;
   return db.all<PendingRow>(sql`
     SELECT e.id, e.recipient AS inbox, e.in_reply_to, e.references_header,
-           e.raw_headers, e.received_at, e.rowid AS stored, p.email AS sender,
+           e.raw_headers, e.received_at, p.email AS sender,
            (SELECT 1 FROM sender_identities s
             WHERE lower(trim(s.email)) = e.recipient
               AND s.cases_since IS NOT NULL) AS cases_on
@@ -290,7 +298,7 @@ function pendingRows(db: Db, where: SQL, limit: number): Promise<PendingRow[]> {
     JOIN emails e ON e.id = q.email_id
     LEFT JOIN people p ON p.id = e.person_id
     WHERE ${where}
-    ORDER BY q.created_at + q.tries * ${RETRY_DELAY_SECONDS}, q.email_id
+    ORDER BY ${waiting} e.received_at, e.rowid
     LIMIT ${limit}`);
 }
 
@@ -468,8 +476,8 @@ export async function decidePendingNow(
     db,
     sql`q.email_id IN ${jsonList(emailIds)}`,
     REPAIR_BATCH,
+    true,
   );
-  rows.sort((a, b) => a.received_at - b.received_at || a.stored - b.stored);
   for (const row of rows) {
     try {
       await decidePending(db, row, now);

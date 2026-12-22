@@ -16,7 +16,7 @@ import {
 } from "../inbox-permissions";
 import { users } from "../../db/auth.schema";
 import { assertSnoozable, setCaseOwner, setCaseSnooze } from "../cases/actions";
-import { inboxesWithCases } from "../cases/enabled";
+import { casesOnSql, inboxesWithCases } from "../cases/enabled";
 import {
   InvalidMessageStateError,
   MessageStateAccessError,
@@ -211,6 +211,31 @@ async function resolveTargets(
   return { conversations: [...distinct.values()], caseIds: [...caseIds] };
 }
 
+/**
+ * True while `inbox` keeps its owners and snoozes on conversations. Part of
+ * each conversation write: cases may have been turned on since the targets
+ * were resolved, which clears the inbox's conversation state, and a row
+ * written after that would hide mail that no case snoozes.
+ */
+const keepsConversationState = (inbox: string) =>
+  sql`NOT ${casesOnSql(sql`${inbox.trim().toLowerCase()}`)}`;
+
+/**
+ * Refuses what `snoozeConversations` would refuse for these messages,
+ * without writing: for a caller that changes other state in the same call
+ * and must not be left half done.
+ */
+export async function assertCanSnooze(
+  db: DrizzleD1Database<any>,
+  allowed: AllowedInboxes,
+  refs: MessageRef[],
+  until: number | null,
+): Promise<void> {
+  assertSnoozeTime(until, Math.floor(Date.now() / 1000));
+  const { caseIds } = await resolveTargets(db, allowed, refs, false);
+  if (until !== null) await assertSnoozable(db, caseIds);
+}
+
 /** Refuses a snooze time that is past or more than 366 days away. */
 export function assertSnoozeTime(until: number | null, now: number): void {
   if (
@@ -279,26 +304,16 @@ export async function snoozeConversations(
 
   const before = await conversationStateBefore(db, userId, conversations);
   for (const conversation of conversations) {
-    await db
-      .insert(inboxConversationState)
-      .values({
-        inbox: conversation.inbox,
-        conversationKey: conversation.conversationKey,
-        snoozedUntil: until,
-        snoozedBy: userId,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: [
-          inboxConversationState.inbox,
-          inboxConversationState.conversationKey,
-        ],
-        set: {
-          snoozedUntil: until,
-          snoozedBy: userId,
-          updatedAt: now,
-        },
-      });
+    await db.run(sql`
+      INSERT INTO inbox_conversation_state
+        (inbox, conversation_key, snoozed_until, snoozed_by, updated_at)
+      SELECT ${conversation.inbox}, ${conversation.conversationKey}, ${until},
+             ${userId}, ${now}
+      WHERE ${keepsConversationState(conversation.inbox)}
+      ON CONFLICT (inbox, conversation_key) DO UPDATE SET
+        snoozed_until = excluded.snoozed_until,
+        snoozed_by = excluded.snoozed_by,
+        updated_at = excluded.updated_at`);
   }
 
   await auditSnooze(db, userId, conversations, until, before);
@@ -339,26 +354,16 @@ export async function assignConversations(
   const before = await conversationStateBefore(db, _actorUserId, conversations);
   const now = Math.floor(Date.now() / 1000);
   for (const conversation of conversations) {
-    await db
-      .insert(inboxConversationState)
-      .values({
-        inbox: conversation.inbox,
-        conversationKey: conversation.conversationKey,
-        assignedUserId: userId,
-        assignedAt: userId === null ? null : now,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: [
-          inboxConversationState.inbox,
-          inboxConversationState.conversationKey,
-        ],
-        set: {
-          assignedUserId: userId,
-          assignedAt: userId === null ? null : now,
-          updatedAt: now,
-        },
-      });
+    await db.run(sql`
+      INSERT INTO inbox_conversation_state
+        (inbox, conversation_key, assigned_user_id, assigned_at, updated_at)
+      SELECT ${conversation.inbox}, ${conversation.conversationKey}, ${userId},
+             ${userId === null ? null : now}, ${now}
+      WHERE ${keepsConversationState(conversation.inbox)}
+      ON CONFLICT (inbox, conversation_key) DO UPDATE SET
+        assigned_user_id = excluded.assigned_user_id,
+        assigned_at = excluded.assigned_at,
+        updated_at = excluded.updated_at`);
   }
 
   await auditAssign(db, _actorUserId, conversations, assignee, before);

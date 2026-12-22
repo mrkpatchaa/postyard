@@ -82,6 +82,8 @@ export const cases = sqliteTable(
       table.statusChangedAt,
     ),
     index("cases_assigned_status_idx").on(table.assignedUserId, table.status),
+    // The list over several inboxes: one status, in time order.
+    index("cases_status_changed_idx").on(table.status, table.statusChangedAt),
   ],
 );
 

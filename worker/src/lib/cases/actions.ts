@@ -23,7 +23,7 @@ import {
 } from "../messages/state";
 import type { MessageRef } from "../messages/types";
 import { batchSql } from "./batch";
-import { casesOnSql, inboxesWithCases } from "./enabled";
+import { canOpenSql, casesOnSql, inboxesWithCases } from "./enabled";
 import { replyOriginOf } from "./reply";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -31,6 +31,13 @@ type Db = DrizzleD1Database<any>;
 
 /** Messages one separation or start takes. */
 export const MAX_CASE_MESSAGES = 100;
+/**
+ * History lines a separation reads, newest first: enough for the lines of
+ * the messages it moves (two or three each), whatever the case's age.
+ */
+const HISTORY_READ = 400;
+/** The history lines whose `from_value` is the status before them. */
+const STATUS_LINES = new Set(["customer_replied", "replied", "status_changed"]);
 
 /** Who is acting: the channel for the history line, and the person. */
 export function caseActor() {
@@ -56,6 +63,7 @@ function byInbox(rows: { id: string; inbox: string }[]): Map<string, string[]> {
 }
 
 type Changed = { id: string; inbox: string };
+type Assignee = { id: string; email: string };
 const changedRows = (result: D1Result | undefined): Changed[] =>
   (result?.results ?? []) as Changed[];
 
@@ -65,13 +73,17 @@ const changedRows = (result: D1Result | undefined): Changed[] =>
  * `openedBy` is for a rule: it gives the mail the rule ran on, and the
  * owner is then set only on a case that mail opened, or on one that has
  * none. Without it an "assign to Ana" rule would take a case back from Bob
- * at every reply of the customer.
+ * at every reply of the customer. An owner who can no longer open the inbox
+ * is none, as on every read.
+ *
+ * A case is given only to a user who can open its inbox at the write: one
+ * removed a moment ago gets nothing, and the case keeps the owner it had.
  */
 export async function setCaseOwner(
   db: Db,
   input: {
     caseIds: string[];
-    assignee: { id: string; email: string } | null;
+    assignee: Assignee | null;
     openedBy?: string;
     now: number;
   },
@@ -82,15 +94,22 @@ export async function setCaseOwner(
   const ruleGuard =
     input.openedBy === undefined
       ? sql``
-      : sql`AND (c.assigned_user_id IS NULL OR EXISTS (
-          SELECT 1 FROM case_events opened
-          WHERE opened.case_id = c.id AND opened.type = 'created'
-            AND opened.message_kind = 'received'
-            AND opened.message_id = ${input.openedBy}))`;
+      : sql`AND (
+          NOT ${canOpenSql(sql`c.assigned_user_id`, sql`c.inbox`)}
+          OR EXISTS (
+            SELECT 1 FROM case_events opened
+            WHERE opened.case_id = c.id AND opened.type = 'created'
+              AND opened.message_kind = 'received'
+              AND opened.message_id = ${input.openedBy}))`;
+  const canTake =
+    userId === null
+      ? sql``
+      : sql`AND ${canOpenSql(sql`${userId}`, sql`c.inbox`)}`;
   const changes = sql`
     c.id IN ${jsonList(input.caseIds)}
     AND c.assigned_user_id IS NOT ${userId}
     AND ${casesOnSql(sql`c.inbox`)}
+    ${canTake}
     ${ruleGuard}`;
   const results = await batchSql(db, [
     sql`
@@ -101,38 +120,44 @@ export async function setCaseOwner(
       FROM cases c WHERE ${changes}`,
     sql`
       UPDATE cases AS c SET
-        assigned_user_id = (SELECT id FROM users WHERE id = ${userId}),
+        assigned_user_id = ${userId},
         assigned_at = ${userId === null ? null : input.now},
         updated_at = ${input.now}
       WHERE ${changes}
       RETURNING id, inbox`,
   ]);
   const changed = changedRows(results[1]);
-  if (who.audited) {
-    for (const [inbox, ids] of byInbox(changed)) {
-      await recordBulkAudit(db, {
-        action: input.assignee
-          ? AUDIT_ACTIONS.mailAssigned
-          : AUDIT_ACTIONS.mailUnassigned,
-        targetType: "case",
-        inbox,
-        refs: ids,
-        summary: (n) =>
-          input.assignee
-            ? `Assigned ${cases(n)} in ${inbox} to ${input.assignee.email}`
-            : `Unassigned ${cases(n)} in ${inbox}`,
-        ...(input.assignee
-          ? {
-              details: {
-                assigneeUserId: input.assignee.id,
-                assignee: input.assignee.email,
-              },
-            }
-          : {}),
-      });
-    }
-  }
+  if (who.audited) await auditOwner(db, changed, input.assignee);
   return changed.length;
+}
+
+async function auditOwner(
+  db: Db,
+  changed: Changed[],
+  assignee: Assignee | null,
+): Promise<void> {
+  for (const [inbox, ids] of byInbox(changed)) {
+    await recordBulkAudit(db, {
+      action: assignee
+        ? AUDIT_ACTIONS.mailAssigned
+        : AUDIT_ACTIONS.mailUnassigned,
+      targetType: "case",
+      inbox,
+      refs: ids,
+      summary: (n) =>
+        assignee
+          ? `Assigned ${cases(n)} in ${inbox} to ${assignee.email}`
+          : `Unassigned ${cases(n)} in ${inbox}`,
+      ...(assignee
+        ? {
+            details: {
+              assigneeUserId: assignee.id,
+              assignee: assignee.email,
+            },
+          }
+        : {}),
+    });
+  }
 }
 
 /**
@@ -178,25 +203,31 @@ export async function setCaseSnooze(
       RETURNING id, inbox`,
   ]);
   const changed = changedRows(results[1]);
-  if (who.audited) {
-    for (const [inbox, ids] of byInbox(changed)) {
-      await recordBulkAudit(db, {
-        action:
-          until === null
-            ? AUDIT_ACTIONS.mailUnsnoozed
-            : AUDIT_ACTIONS.mailSnoozed,
-        targetType: "case",
-        inbox,
-        refs: ids,
-        summary: (n) =>
-          until === null
-            ? `Unsnoozed ${cases(n)} in ${inbox}`
-            : `Snoozed ${cases(n)} in ${inbox} until ${new Date(until * 1000).toISOString()}`,
-        ...(until === null ? {} : { details: { until } }),
-      });
-    }
-  }
+  if (who.audited) await auditSnooze(db, changed, until);
   return changed.length;
+}
+
+async function auditSnooze(
+  db: Db,
+  changed: Changed[],
+  until: number | null,
+): Promise<void> {
+  for (const [inbox, ids] of byInbox(changed)) {
+    await recordBulkAudit(db, {
+      action:
+        until === null
+          ? AUDIT_ACTIONS.mailUnsnoozed
+          : AUDIT_ACTIONS.mailSnoozed,
+      targetType: "case",
+      inbox,
+      refs: ids,
+      summary: (n) =>
+        until === null
+          ? `Unsnoozed ${cases(n)} in ${inbox}`
+          : `Snoozed ${cases(n)} in ${inbox} until ${new Date(until * 1000).toISOString()}`,
+      ...(until === null ? {} : { details: { until } }),
+    });
+  }
 }
 
 /** Refuses to snooze a resolved case, before anything is written. */
@@ -215,84 +246,167 @@ export async function assertSnoozable(
   }
 }
 
+/** What `patchCase` may change; a field left out stays as it is. */
+export interface CasePatch {
+  status?: Extract<CaseStatus, "open" | "done">;
+  /** With `status`: the case's revision as the caller saw it. */
+  revision?: number;
+  /** null gives the case to nobody. */
+  assignee?: Assignee | null;
+  /** null wakes the case. */
+  snoozedUntil?: number | null;
+}
+
 /**
- * Resolves a case, or reopens it, by hand. The owner stays, the snooze goes,
- * and the revision goes up, so a reply written before the change no longer
- * sets the status.
+ * Changes one case by hand: its status, its owner, its snooze, or several
+ * at once. One batch: all of it applies or none does, and every statement
+ * reads the case as it was before the batch.
  *
- * With `revision`, the change is made only if that is still the case's
- * revision: nobody resolves past mail they have not seen
- * (`MessageStateConflictError`, CASE_CHANGED). A case already in that status
- * is left as it is. Returns whether anything changed.
+ * A status change keeps the owner, clears the snooze and raises the
+ * revision, so a reply written before it no longer sets the status. With
+ * `revision`, the status changes only if that is still the case's revision:
+ * nobody resolves past mail they have not seen (`MessageStateConflictError`,
+ * CASE_CHANGED). Asking for the status the case has changes nothing.
+ *
+ * Refused, with nothing written: a snooze on a case that is or becomes
+ * resolved (`InvalidMessageStateError`), and an owner who cannot open the
+ * inbox (`MessageStateAccessError`), each as things stand at the write.
  */
-export async function setCaseStatus(
+export async function patchCase(
   db: Db,
-  input: {
-    caseId: string;
-    status: Extract<CaseStatus, "open" | "done">;
-    revision?: number;
-    now: number;
-  },
-): Promise<boolean> {
+  input: { caseId: string; patch: CasePatch; now: number },
+): Promise<void> {
   const who = caseActor();
-  const { caseId, status, now } = input;
-  const seen =
-    input.revision === undefined
-      ? sql``
-      : sql`AND c.revision = ${input.revision}`;
-  const changes = sql`c.id = ${caseId} AND c.status <> ${status}
-    AND ${casesOnSql(sql`c.inbox`)} ${seen}`;
-  const results = await batchSql(db, [
-    sql`
+  const { caseId, now } = input;
+  const { status, revision, assignee, snoozedUntil: until } = input.patch;
+  const ownerId = assignee?.id ?? null;
+
+  const statusChanges =
+    status === undefined ? sql`0` : sql`(c.status <> ${status})`;
+  const stale =
+    status === undefined || revision === undefined
+      ? sql`0`
+      : sql`(c.status <> ${status} AND c.revision <> ${revision})`;
+  const resolved =
+    status === undefined
+      ? sql`(c.status = 'done')`
+      : sql`${status === "done" ? 1 : 0}`;
+  const snoozeRefused = typeof until === "number" ? resolved : sql`0`;
+  const ownerRefused = assignee
+    ? sql`(NOT ${canOpenSql(sql`${assignee.id}`, sql`c.inbox`)})`
+    : sql`0`;
+  const ok = sql`c.id = ${caseId} AND ${casesOnSql(sql`c.inbox`)}
+    AND NOT ${stale} AND NOT ${snoozeRefused} AND NOT ${ownerRefused}`;
+  const asleep = sql`COALESCE(c.snoozed_until > ${now}, 0)`;
+
+  // The history lines first; `index` remembers which statement wrote which.
+  const statements: SQL[] = [];
+  const index: { status?: number; owner?: number; snooze?: number } = {};
+  if (status !== undefined) {
+    index.status = statements.length;
+    statements.push(sql`
       INSERT INTO case_events
         (case_id, type, from_value, to_value, origin, actor_user_id, created_at)
       SELECT c.id, 'status_changed', c.status, ${status}, ${who.origin},
              ${who.userSql}, ${now}
-      FROM cases c WHERE ${changes}`,
-    sql`
+      FROM cases c WHERE ${ok} AND ${statusChanges}`);
+  }
+  if (assignee !== undefined) {
+    index.owner = statements.length;
+    statements.push(sql`
+      INSERT INTO case_events
+        (case_id, type, from_value, to_value, origin, actor_user_id, created_at)
+      SELECT c.id, 'assigned', c.assigned_user_id, ${ownerId}, ${who.origin},
+             ${who.userSql}, ${now}
+      FROM cases c WHERE ${ok} AND c.assigned_user_id IS NOT ${ownerId}`);
+  }
+  if (typeof until === "number") {
+    index.snooze = statements.length;
+    statements.push(sql`
+      INSERT INTO case_events
+        (case_id, type, from_value, to_value, origin, actor_user_id,
+         created_at)
+      SELECT c.id, 'snoozed',
+             CASE WHEN ${asleep} THEN CAST(c.snoozed_until AS TEXT) END,
+             ${String(until)}, ${who.origin}, ${who.userSql}, ${now}
+      FROM cases c WHERE ${ok} AND c.snoozed_until IS NOT ${until}`);
+  } else if (until === null || status !== undefined) {
+    // Woken by hand, or by the status change.
+    if (until === null) index.snooze = statements.length;
+    statements.push(sql`
       INSERT INTO case_events
         (case_id, type, from_value, origin, actor_user_id, created_at)
       SELECT c.id, 'unsnoozed', CAST(c.snoozed_until AS TEXT), ${who.origin},
              ${who.userSql}, ${now}
-      FROM cases c WHERE ${changes} AND c.snoozed_until > ${now}`,
-    sql`
-      UPDATE cases AS c SET
-        status = ${status},
-        status_changed_at = ${now},
-        revision = c.revision + 1,
-        snoozed_until = NULL,
-        updated_at = ${now}
-      WHERE ${changes}
-      RETURNING id, inbox`,
-  ]);
-  const [changed] = changedRows(results[2]);
-  if (!changed) {
-    const [row] = await db.all<{ status: CaseStatus }>(sql`
-      SELECT c.status FROM cases c
+      FROM cases c
+      WHERE ${ok} AND ${asleep} ${until === null ? sql`` : sql`AND ${statusChanges}`}`);
+  }
+  const update = statements.length;
+  statements.push(sql`
+    UPDATE cases AS c SET
+      status = CASE WHEN ${statusChanges} THEN ${status ?? null}
+                    ELSE c.status END,
+      status_changed_at = CASE WHEN ${statusChanges} THEN ${now}
+                               ELSE c.status_changed_at END,
+      revision = c.revision + ${statusChanges},
+      assigned_user_id = ${assignee === undefined ? sql`c.assigned_user_id` : sql`${ownerId}`},
+      assigned_at = ${
+        assignee === undefined
+          ? sql`c.assigned_at`
+          : sql`CASE WHEN c.assigned_user_id IS ${ownerId} THEN c.assigned_at
+                     ELSE ${ownerId === null ? null : now} END`
+      },
+      snoozed_until = ${
+        until === undefined
+          ? sql`CASE WHEN ${statusChanges} THEN NULL ELSE c.snoozed_until END`
+          : sql`${until}`
+      },
+      updated_at = ${now}
+    WHERE ${ok}
+    RETURNING id, inbox`);
+
+  const results = await batchSql(db, statements);
+  const changed = changedRows(results[update]);
+  if (changed.length === 0) {
+    const [row] = await db.all<{ status: CaseStatus; owner_ok: number }>(sql`
+      SELECT c.status,
+        ${assignee ? canOpenSql(sql`${assignee.id}`, sql`c.inbox`) : sql`1`}
+          AS owner_ok
+      FROM cases c
       WHERE c.id = ${caseId} AND ${casesOnSql(sql`c.inbox`)}`);
-    if (!row) throw new MessageStateAccessError();
-    if (row.status === status) return false;
+    if (!row || !row.owner_ok) throw new MessageStateAccessError();
+    if (typeof until === "number" && (status ?? row.status) === "done") {
+      throw new InvalidMessageStateError(
+        "A resolved case cannot be snoozed. Reopen it first.",
+      );
+    }
     throw new MessageStateConflictError(
       "CASE_CHANGED",
       "The case changed since you opened it. Load it again.",
     );
   }
-  if (who.audited) {
+
+  if (!who.audited) return;
+  const wrote = (statement: number | undefined) =>
+    statement !== undefined && (results[statement]?.meta?.changes ?? 0) > 0;
+  if (wrote(index.status)) {
+    const [{ id, inbox }] = changed;
     await recordAudit(db, {
       action:
         status === "done"
           ? AUDIT_ACTIONS.caseResolved
           : AUDIT_ACTIONS.caseReopened,
       targetType: "case",
-      targetId: changed.id,
-      inbox: changed.inbox,
+      targetId: id,
+      inbox,
       summary:
         status === "done"
-          ? `Resolved a case in ${changed.inbox}`
-          : `Reopened a case in ${changed.inbox}`,
+          ? `Resolved a case in ${inbox}`
+          : `Reopened a case in ${inbox}`,
     });
   }
-  return true;
+  if (wrote(index.owner)) await auditOwner(db, changed, assignee ?? null);
+  if (wrote(index.snooze)) await auditSnooze(db, changed, until ?? null);
 }
 
 type Located = {
@@ -521,39 +635,51 @@ async function separate(
     );
   }
 
-  // Back to the status it had, when it is open only because a moved message
-  // reopened it and nothing else has happened to it since.
-  let restoreTo: CaseStatus | null = null;
-  if (old.status === "open") {
-    const history = await db.all<{
-      type: string;
-      from_value: string | null;
-      message_kind: string | null;
-      message_id: string | null;
-    }>(sql`
-      SELECT type, from_value, message_kind, message_id FROM case_events
-      WHERE case_id = ${from} ORDER BY id`);
-    const ofMoved = (event: (typeof history)[number]) =>
-      event.message_id !== null &&
-      movedSet.has(`${event.message_kind}:${event.message_id}`);
-    const reopened = history.findIndex(
-      (event) => event.type === "customer_replied" && ofMoved(event),
-    );
+  // Back to the status it had, when it is open only because of the moved
+  // messages: the newest lines of its history are all theirs, and before the
+  // first of them it was waiting or done. Read newest first, as far as that
+  // run goes. Anything written to the history after this read stops the
+  // batch (`intact`): an owner, a snooze or a delivered reply does not raise
+  // the revision.
+  const recent = await db.all<{
+    id: number;
+    type: string;
+    from_value: string | null;
+    message_kind: string | null;
+    message_id: string | null;
+  }>(sql`
+    SELECT id, type, from_value, message_kind, message_id FROM case_events
+    WHERE case_id = ${from} ORDER BY id DESC LIMIT ${HISTORY_READ}`);
+  const newestEvent = recent[0]?.id ?? null;
+  let before: string | null = null;
+  let run = 0;
+  for (const event of recent) {
     if (
-      reopened !== -1 &&
-      history.slice(reopened).every(ofMoved) &&
-      (history[reopened].from_value === "waiting" ||
-        history[reopened].from_value === "done")
+      event.message_id === null ||
+      !movedSet.has(`${event.message_kind}:${event.message_id}`)
     ) {
-      restoreTo = history[reopened].from_value as CaseStatus;
+      break;
     }
+    run++;
+    // The oldest line of the run that carries a status says what the status
+    // was before it. A run that reaches the case's first line has none.
+    if (event.type === "created") before = null;
+    else if (STATUS_LINES.has(event.type)) before = event.from_value;
   }
+  const restoreTo: CaseStatus | null =
+    old.status === "open" &&
+    run < recent.length &&
+    (before === "waiting" || before === "done")
+      ? (before as CaseStatus)
+      : null;
 
   const who = caseActor();
   // The first statement checks that the case is as it was read, with every
   // chosen message in it and a received one staying. The others apply only
   // if it did: the new case exists.
   const intact = sql`c.revision = ${old.revision}
+    AND (SELECT MAX(ev.id) FROM case_events ev WHERE ev.case_id = c.id)
+        IS ${newestEvent}
     AND (SELECT COUNT(*) FROM case_messages cm
          WHERE cm.case_id = c.id
            AND cm.message_kind || ':' || cm.message_id IN ${jsonList(moved)}
@@ -620,6 +746,9 @@ async function separate(
         status_changed_at = CASE
           WHEN ${restoreTo} IS NOT NULL AND c.status = 'open'
           THEN ${now} ELSE c.status_changed_at END,
+        snoozed_until = CASE
+          WHEN ${restoreTo} = 'done' AND c.status = 'open'
+          THEN NULL ELSE c.snoozed_until END,
         revision = c.revision + 1,
         last_message_at = (SELECT MAX(cm.message_at) FROM case_messages cm
                            WHERE cm.case_id = c.id),
