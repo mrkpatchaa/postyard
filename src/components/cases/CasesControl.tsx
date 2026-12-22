@@ -100,7 +100,7 @@ export default function CasesControl({ inbox, onChange }: Props) {
         >
           <span
             className={cn(
-              "absolute top-0.5 h-4 w-4 rounded-full bg-card shadow-sm transition-transform",
+              "absolute left-0 top-0.5 h-4 w-4 rounded-full bg-card shadow-sm transition-transform",
               on ? "translate-x-4" : "translate-x-0.5",
             )}
           />
