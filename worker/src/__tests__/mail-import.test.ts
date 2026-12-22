@@ -16,6 +16,8 @@ import { inboxPermissions } from "../db/inbox-permissions.schema";
 import { people } from "../db/people.schema";
 import { rules } from "../db/rules.schema";
 import { sentEmails } from "../db/sent-emails.schema";
+import { sequenceEmails } from "../db/sequence-emails.schema";
+import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
 import { parseRawEmail } from "../lib/email-parser";
 import { storeReceivedMessage } from "../lib/inbound/store-received";
 import { storeSentMessage } from "../lib/inbound/store-sent";
@@ -576,6 +578,158 @@ describe("the import job", () => {
     });
   });
 
+  it("stops the sequence a reply in the file answers, and no later one", async () => {
+    await createTestPerson({ id: "p1", email: "alice@example.com" });
+    const replied = Math.floor(Date.UTC(2026, 5, 1, 10) / 1000);
+    for (const [id, enrolledAt] of [
+      ["before", replied - 86_400],
+      ["after", replied + 86_400],
+    ] as const) {
+      await getDb().insert(sequenceEnrollments).values({
+        id,
+        sequenceId: "seq-1",
+        personId: "p1",
+        status: "active",
+        variables: "{}",
+        fromAddress: INBOX,
+        enrolledAt,
+      });
+      await getDb()
+        .insert(sequenceEmails)
+        .values({
+          id: `${id}-step`,
+          enrollmentId: id,
+          stepOrder: 1,
+          templateSlug: "welcome",
+          scheduledAt: replied + 7 * 86_400,
+          status: "pending",
+        });
+    }
+
+    const job = await importFile(
+      mbox([message({ date: "Mon, 01 Jun 2026 10:00:00 +0000" })]),
+    );
+    await runAll(job.id);
+
+    expect(
+      await getDb()
+        .select({
+          id: sequenceEnrollments.id,
+          status: sequenceEnrollments.status,
+        })
+        .from(sequenceEnrollments)
+        .orderBy(sequenceEnrollments.id),
+    ).toEqual([
+      { id: "after", status: "active" },
+      { id: "before", status: "cancelled" },
+    ]);
+    expect(
+      await getDb()
+        .select({ id: sequenceEmails.id, status: sequenceEmails.status })
+        .from(sequenceEmails)
+        .orderBy(sequenceEmails.id),
+    ).toEqual([
+      { id: "after-step", status: "pending" },
+      { id: "before-step", status: "cancelled" },
+    ]);
+  });
+
+  /** Alice, in a sequence since a day before the default message's date. */
+  async function enrolledAlice() {
+    await createTestPerson({ id: "p1", email: "alice@example.com" });
+    await getDb()
+      .insert(sequenceEnrollments)
+      .values({
+        id: "running",
+        sequenceId: "seq-1",
+        personId: "p1",
+        status: "active",
+        variables: "{}",
+        fromAddress: INBOX,
+        enrolledAt: Math.floor(Date.UTC(2026, 4, 31, 10) / 1000),
+      });
+  }
+
+  async function enrollmentStatus() {
+    const [row] = await getDb()
+      .select({ status: sequenceEnrollments.status })
+      .from(sequenceEnrollments);
+    return row.status;
+  }
+
+  it("stops no sequence for a message without a usable date", async () => {
+    await enrolledAlice();
+    const job = await importFile(message({ date: "some time ago" }), {
+      filename: "undated.eml",
+    });
+    await runAll(job.id);
+    expect(await jobRow(job.id)).toMatchObject({ importedCount: 1 });
+    expect(await enrollmentStatus()).toBe("active");
+  });
+
+  it("stops no sequence for a file imported into a test inbox", async () => {
+    await enrolledAlice();
+    await getDb().run(
+      sql`INSERT INTO sender_identities (email, purpose, created_at, updated_at) VALUES (${INBOX}, 'test', 1, 1)`,
+    );
+    const job = await importFile(mbox([message({})]));
+    await runAll(job.id);
+    expect(await jobRow(job.id)).toMatchObject({ importedCount: 1 });
+    expect(await enrollmentStatus()).toBe("active");
+  });
+
+  it("stops the sequence again when a retried slice meets its own message", async () => {
+    await enrolledAlice();
+    const job = await importFile(
+      mbox([
+        message({ subject: "A", id: "a@example.com" }),
+        message({
+          subject: "B",
+          id: "b@example.com",
+          from: "Bob <bob@example.com>",
+        }),
+      ]),
+    );
+    const db = getDb();
+    let inserts = 0;
+    // The second message fails, and so does saving the slice's progress.
+    const failing = new Proxy(db, {
+      get(target, property, receiver) {
+        if (property === "insert") {
+          return (table: unknown) => {
+            if (table === emails && ++inserts === 2) {
+              throw new Error("D1 is down");
+            }
+            return target.insert(table as typeof emails);
+          };
+        }
+        if (property === "update") {
+          return (table: unknown) => {
+            if (table === asyncJobs && inserts >= 2) {
+              throw new Error("D1 is down");
+            }
+            return target.update(table as typeof asyncJobs);
+          };
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    await expect(runMailImportSlice(failing, env, job.id, 0)).rejects.toThrow(
+      "D1 is down",
+    );
+    expect(await jobRow(job.id)).toMatchObject({ processedRows: 0 });
+    // As if the attempt had died between storing A and stopping the sequence.
+    await getDb()
+      .update(sequenceEnrollments)
+      .set({ status: "active", cancelledAt: null });
+
+    // The retry comes once the dead attempt's claim on the slice has lapsed.
+    const later = () => Date.now() + 3_600_000;
+    expect(await runMailImportSlice(getDb(), env, job.id, 0, later)).toBeNull();
+    expect(await jobRow(job.id)).toMatchObject({ importedCount: 2 });
+    expect(await enrollmentStatus()).toBe("cancelled");
+  });
+
   it("stops a slice on its budget of D1 and R2 calls", async () => {
     const job = await importFile(
       mbox(
@@ -586,7 +740,7 @@ describe("the import job", () => {
     );
     expect(await runMailImportSlice(getDb(), env, job.id, 0)).toBe(1);
     expect((await jobRow(job.id)).processedRows).toBe(
-      Math.ceil(IMPORT_LIMITS.sliceOps / 6),
+      Math.ceil(IMPORT_LIMITS.sliceOps / 7),
     );
     let slice: number | null = importParams(await jobRow(job.id)).slice;
     while (slice !== null) {

@@ -7,6 +7,7 @@ import { emails } from "../../db/emails.schema";
 import { parseRaw } from "../email-parser";
 import { fetchInternalDomains } from "../internal-domains";
 import { ingestParsedEmail } from "../../email-handler";
+import { stopSequencesAnsweredBy } from "../cancel-sequence";
 import {
   MESSAGE_FAILED_PREFIX,
   NO_PERSONAL_INBOX_ERROR,
@@ -198,6 +199,9 @@ async function processOutlookMessage(
     };
     if (already.length > 0) {
       await oweCase(already[0].id);
+      // And it stops the sequences it answers, which the import that
+      // stored it could not be asked to do.
+      await stopSequencesAnsweredBy(db, already[0].id);
       continue;
     }
 
@@ -205,7 +209,7 @@ async function processOutlookMessage(
     // Graph's id goes into the row's own insert, as Gmail's does.
     const outcome = await ingestParsedEmail(db, parsed, env, ctx, {
       ...(historical
-        ? { historical: { receivedAt } }
+        ? { historical: { receivedAt, dated: at !== null } }
         : { arrivedAt: receivedAt }),
       outlookMessageId: messageId,
     });
