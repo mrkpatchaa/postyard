@@ -161,8 +161,9 @@ inbox, kept in D1.
   own output or from a model a message talked into something. A message counts
   once, even if two people mark it at the same moment; changing its label
   moves it, and a reply never undoes an explicit junk mark. One web or API mark
-  trains at most 50 messages; a JMAP client moves messages one by one, so each
-  one it moves trains. An API key or MCP client that replies to everything
+  trains at most 50 messages, and so does one JMAP `Email/set` request for the
+  messages it moves the same way; a client that moves messages one request at a
+  time trains each one. An API key or MCP client that replies to everything
   automatically would teach the filter that everything is fine: give such
   integrations their own inbox.
 - **When it scores**: once it has seen 20 junk and 20 not-junk messages, each
