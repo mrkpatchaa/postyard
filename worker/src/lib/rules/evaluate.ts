@@ -44,8 +44,62 @@ export type RuleEvaluationResult = {
   caseWish: CaseWish;
 };
 
-/** An owner and a snooze a rule asked for; null where it asked for none. */
-export type CaseWish = { ownerId: string | null; snoozedUntil: number | null };
+/**
+ * An owner and a snooze rules asked for, each with the rule that asked;
+ * null where none did.
+ */
+export type CaseWish = {
+  owner: { userId: string; rule: RuleRow } | null;
+  snooze: { until: number; rule: RuleRow } | null;
+};
+
+/**
+ * Gives the case of a received message what rules asked for it, as those
+ * rules: for a message whose case was decided after the rules ran. The
+ * owner follows a rule's usual limits (only a case this mail opened, or
+ * one without an owner). A failure is logged, like any rule action's.
+ */
+export async function applyCaseWish(
+  db: DrizzleD1Database<any>,
+  input: { emailId: string; inbox: string },
+  wish: CaseWish,
+): Promise<void> {
+  const inbox = input.inbox.trim().toLowerCase();
+  const allowed = { isAdmin: false as const, inboxes: [inbox] };
+  const refs = [{ kind: "received" as const, id: input.emailId }];
+  const { owner, snooze } = wish;
+  if (owner) {
+    try {
+      await runWithAudit(ruleActor(owner.rule), () =>
+        assignConversations(
+          db,
+          allowed,
+          null,
+          refs,
+          owner.userId,
+          input.emailId,
+        ),
+      );
+    } catch (error) {
+      console.warn(
+        `[rules] late assign failed for rule ${owner.rule.id}:`,
+        error,
+      );
+    }
+  }
+  if (snooze) {
+    try {
+      await runWithAudit(ruleActor(snooze.rule), () =>
+        snoozeConversations(db, allowed, null, refs, snooze.until, true),
+      );
+    } catch (error) {
+      console.warn(
+        `[rules] late snooze failed for rule ${snooze.rule.id}:`,
+        error,
+      );
+    }
+  }
+}
 
 export type RuleEvaluationRuntime = {
   env: CloudflareBindings;
@@ -289,7 +343,7 @@ export async function runMatchedRules(
   const result: RuleEvaluationResult = {
     markedSpam: false,
     snoozed: false,
-    caseWish: { ownerId: null, snoozedUntil: null },
+    caseWish: { owner: null, snooze: null },
   };
   const now = input.now ?? Math.floor(Date.now() / 1000);
 
@@ -301,9 +355,12 @@ export async function runMatchedRules(
       for (const action of actions) {
         // Noted whether or not the action finds something to act on.
         if (action.type === "assign") {
-          result.caseWish.ownerId = action.userId;
+          result.caseWish.owner = { userId: action.userId, rule };
         } else if (action.type === "snooze") {
-          result.caseWish.snoozedUntil = now + action.hours * 60 * 60;
+          result.caseWish.snooze = {
+            until: now + action.hours * 60 * 60,
+            rule,
+          };
         }
         try {
           const actionResult = await runAction(

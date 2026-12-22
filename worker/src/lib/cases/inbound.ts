@@ -410,15 +410,16 @@ export async function oweCase(
 /**
  * The same, with what a rule asked for the case while the message had
  * none: the owner and the snooze go to the case the message opens
- * (`recordCaseInbound`). A message that is in a case by now gets no row.
+ * (`recordCaseInbound`). A message that is in a case by now gets no row:
+ * this returns false, and the caller gives the case what was asked.
  */
 export async function oweCaseWithWish(
   db: Db,
   emailId: string,
   now: number,
   wish: { ownerId: string | null; snoozedUntil: number | null },
-): Promise<void> {
-  await db.run(sql`
+): Promise<boolean> {
+  const result = await db.run(sql`
     INSERT INTO case_pending
       (email_id, rule_owner_id, rule_snoozed_until, created_at)
     SELECT ${emailId}, ${wish.ownerId}, ${wish.snoozedUntil}, ${now}
@@ -428,6 +429,7 @@ export async function oweCaseWithWish(
     ON CONFLICT (email_id) DO UPDATE SET
       rule_owner_id = excluded.rule_owner_id,
       rule_snoozed_until = excluded.rule_snoozed_until`);
+  return (result.meta?.changes ?? 0) > 0;
 }
 
 /** Ends a message's wait for a case when none is owed. */

@@ -968,6 +968,46 @@ describe("support cases: hourly repair", () => {
     expect(await counts()).toMatchObject({ cases: 1, events: 3, pending: 0 });
   });
 
+  it("gives a case opened after the rules ran what they asked for, at once", async () => {
+    const now = nowSeconds();
+    await inbox(INBOX);
+    const { userId } = await createTestUser();
+    await getDb()
+      .insert(rules)
+      .values({
+        id: "junk-and-assign",
+        name: "junk-and-assign",
+        inbox: INBOX,
+        trigger: "message.received",
+        conditions: [],
+        actions: [{ type: "mark_spam" }, { type: "assign", userId }],
+        position: 0,
+        stopProcessing: 0,
+        enabled: 1,
+        matchCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+    // The rule cannot file the message as junk, so it is owed a case after
+    // all, decided once the rules have run.
+    await bindings.DB.exec(
+      "CREATE TRIGGER junk_down BEFORE INSERT ON mailbox_message_state WHEN NEW.spam_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'junk is down'); END",
+    );
+    try {
+      await deliver({ messageId: "request@example.com" });
+    } finally {
+      await bindings.DB.exec("DROP TRIGGER junk_down");
+    }
+    const found = (await caseOf("request@example.com"))!;
+    expect(found.case.assignedUserId).toBe(userId);
+    expect(await eventsOf(found.case.id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "assigned", origin: "rule" }),
+      ]),
+    );
+    expect(await counts()).toMatchObject({ cases: 1, pending: 0 });
+  });
+
   it("leaves mail it could neither file as junk nor give a case to the hourly job", async () => {
     await inbox(INBOX, { spamThreshold: 5 });
     await bindings.DB.exec(

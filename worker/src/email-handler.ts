@@ -43,6 +43,7 @@ import {
   runMatchedRules,
   filesAsJunk,
   selectMatchingRules,
+  applyCaseWish,
   type CaseWish,
   type MatchedRule,
 } from "./lib/rules/evaluate";
@@ -487,13 +488,27 @@ export async function ingestParsedEmail(
   // Once the rules ran, what is still undecided and not junk gets its
   // case: a message a rule was to file as junk and did not, or a first call
   // that failed. Junk has no case and no pending one.
-  // What a rule asked for its case meanwhile is kept with the pending row,
-  // for the case it opens, now or at the hourly repair.
+  // The rules found no case to give an owner or a snooze to. Decided now,
+  // the case gets them at once; still undecided, they are kept with the
+  // pending row for the case the hourly repair opens. If someone else
+  // decided it in between, there is no row to keep them on: at once too.
   if (casesOn && !caseDecided && !autoFiledSpam) {
-    if (caseWish && (caseWish.ownerId || caseWish.snoozedUntil)) {
+    await recordCase();
+    if (caseWish && (caseWish.owner || caseWish.snooze)) {
       try {
-        await oweCaseWithWish(db, emailId, now, caseWish);
-        casePending = true;
+        const kept =
+          !caseDecided &&
+          (await oweCaseWithWish(db, emailId, now, {
+            ownerId: caseWish.owner?.userId ?? null,
+            snoozedUntil: caseWish.snooze?.until ?? null,
+          }));
+        if (!kept) {
+          await applyCaseWish(
+            db,
+            { emailId, inbox: recipientCanonical },
+            caseWish,
+          );
+        }
       } catch (error) {
         console.warn(
           "Failed to keep a rule's owner or snooze for the case:",
@@ -501,7 +516,6 @@ export async function ingestParsedEmail(
         );
       }
     }
-    await recordCase();
   }
 
   if (
