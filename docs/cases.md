@@ -12,8 +12,30 @@ request there is a case, with its own status, owner, snooze and history. The
 customer's timeline stays as it is. An inbox without cases does not change at
 all.
 
-Cases are used through the API today (`/api/cases`, below). The web app has
-no page for them yet.
+Cases are worked on the **Cases** page of the web app, or through the API
+(`/api/cases`, below).
+
+## In the web app
+
+- **Inboxes** (admins): each inbox has a **Support cases** switch. Turning it
+  on first says how many conversations lose their owner and how many snoozed
+  ones come back, and asks to confirm.
+- **Cases**, in the sidebar once an inbox you can read uses cases: pick an
+  inbox (or all of them), then a view: Open, Mine, Unassigned, Waiting,
+  Snoozed or Done, each with its count. A case shows its messages and its
+  history in one timeline, and the customer's other cases underneath.
+  Opening a case marks its mail read.
+- On a case: **Reply**, **Resolve** or **Reopen**, choose an owner, snooze or
+  wake. A message that is about something else can be moved to a case of its
+  own from its card.
+- **Send** on a reply sets the case to Waiting. The arrow next to it offers
+  **Send and resolve** and **Send and keep open**. A reply written in the
+  Mail page to a message in a case sets the case to Waiting too, without the
+  choice.
+- In the Mail page a message in a case carries a **Case** label with its
+  status, which opens the case. Received mail of a cases inbox that is in no
+  case offers **Start a case** instead. For such an inbox the Assigned and
+  Snoozed folders are not listed: owner and snooze belong to the case.
 
 ## Turning cases on and off
 

@@ -70,4 +70,17 @@ export const TEST_IDS = {
 
   // API keys
   apiKeyRevealed: "api-key-revealed",
+
+  // Support cases
+  inboxCasesToggle: "inbox-cases-toggle",
+  casesView: (view: string) => `cases-view-${view}`,
+  caseRow: "case-row",
+  caseDetail: "case-detail",
+  caseStatus: "case-status",
+  caseOwner: "case-owner",
+  caseOwnerMenu: "case-owner-menu",
+  caseOwnerOption: "case-owner-option",
+  caseReply: "case-reply",
+  replySendMenu: "reply-send-menu",
+  replySendResolve: "reply-send-resolve",
 } as const;
