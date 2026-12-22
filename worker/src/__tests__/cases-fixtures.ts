@@ -98,6 +98,20 @@ export async function deliver(mail: Mail) {
   await settle();
 }
 
+/**
+ * Delivers live mail the way a mailbox sync does: it reached the mailbox
+ * `ago` seconds before the sync brings it in.
+ */
+export async function deliverSynced(mail: Mail, ago: number) {
+  const { bytes, from, to } = rawMail(mail);
+  const { ctx, settle } = executionContext();
+  const parsed = await parseRawEmail(bytes, { from, to });
+  await ingestParsedEmail(getDb(), parsed, bindings, ctx, {
+    arrivedAt: nowSeconds() - ago,
+  });
+  await settle();
+}
+
 /** Stores old mail the way a mailbox backfill does. */
 export async function deliverHistorical(
   mail: Mail,

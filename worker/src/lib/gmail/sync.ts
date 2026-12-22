@@ -28,6 +28,7 @@ import {
 import { backfillAccount } from "./backfill";
 import { isAutoResponse, oweStoredMessageCase } from "../cases/inbound";
 import { caseReplyJoinSql, statusAfterSend } from "../cases/reply";
+import { isGeneratedMessageId } from "../message-id";
 import { citedIdsOf } from "../messages/thread-key";
 import {
   HISTORY_GAP_ERROR,
@@ -431,6 +432,55 @@ export async function mirrorSentMessage(
   const { ids, parsed, inbox, internalDomains } = opts;
   const gmailMessageId = ids.messageId;
   const label = ids.provider === "gmail" ? "Gmail" : "Outlook";
+  const now = nowSeconds();
+  // When the message was actually sent, not when we got around to pulling it.
+  const sentAt = parseDateHeader(header(parsed.headers, "date")) ?? now;
+
+  // A reply written in the mailbox answers its support case as one written
+  // here does (docs/cases.md): it joins the case of what it cites and leaves
+  // it waiting for the customer, unless the case changed after the reply
+  // was written (the customer wrote again, somebody set the status) or a
+  // later reply set the status already. Not for an import, and not for a
+  // message sent from another address than the inbox's: that one is filed
+  // here only for want of a better place (`resolveSentInbox`).
+  //
+  // Two kinds of message join and change nothing. The mailbox's own
+  // automatic answer (a vacation notice). And the Sent copy of a reply
+  // Postyard itself is sending, which can get here before the send has
+  // written its row: that row then replaces this one and sets what its
+  // sender chose. Such a copy is known by the Message-ID Postyard wrote,
+  // as long as the mailbox keeps it.
+  //
+  // Throws when the case cannot be written: the caller stops the run at
+  // this message, and the next run finds the row stored and joins it.
+  const joinCase = async (sentEmailId: string): Promise<void> => {
+    if (!opts.cases || opts.historical) return;
+    if (parsed.from.address.trim().toLowerCase() !== inbox) return;
+    const citedIds = citedIdsOf(
+      header(parsed.headers, "in-reply-to"),
+      header(parsed.headers, "references"),
+    );
+    if (citedIds.length === 0) return;
+    // A clock ahead of ours must not put the reply after changes to come.
+    const writtenAt = Math.min(sentAt, now);
+    await db.run(
+      caseReplyJoinSql({
+        sentEmailId,
+        fromAddress: inbox,
+        answers: { citedIds },
+        origin: "mailbox",
+        actorUserId: null,
+        statusAfterSend:
+          isAutoResponse(parsed.headers) ||
+          isGeneratedMessageId(parsed.messageId, inbox)
+            ? null
+            : statusAfterSend("mailbox"),
+        revisionSeen: "unless_changed_in_mailbox",
+        acceptedAt: writtenAt,
+        sentAt: writtenAt,
+      }),
+    );
+  };
 
   // ECHO SUPPRESSION. Postyard now sends replies THROUGH Gmail, and Gmail
   // files those in the same mailbox's Sent folder, so they come straight back
@@ -459,7 +509,7 @@ export async function mirrorSentMessage(
   // write `sent_emails` rows under the same `from_address`. Several inboxes
   // sharing one account does not change that.
   const echo = await db
-    .select({ id: sentEmails.id })
+    .select({ id: sentEmails.id, resendId: sentEmails.resendId })
     .from(sentEmails)
     .where(
       and(
@@ -470,7 +520,14 @@ export async function mirrorSentMessage(
       ),
     )
     .limit(1);
-  if (echo.length > 0) return false;
+  if (echo.length > 0) {
+    // A copy stored earlier (the import reached the message before the live
+    // sync did, or a run that stored it could not record its case) still
+    // owes the case its reply. A row Postyard's own send wrote does not: it
+    // joined as it was sent, and it alone carries the provider's send id.
+    if (echo[0].resendId === null) await joinCase(echo[0].id);
+    return false;
+  }
 
   // Outlook's sendMail answers 202 with no id, so a reply Postyard sent has
   // no Outlook id on its row to match. It does carry the Message-ID Postyard
@@ -536,10 +593,7 @@ export async function mirrorSentMessage(
   // mail is not, and `sent_emails.person_id` is nullable precisely so a row
   // can be stored without one. A message to an address we have never heard
   // from is therefore recorded, not dropped and not a failure.
-  const now = nowSeconds();
-  // When the message was actually sent, not when we got around to pulling it.
-  const sentAt = parseDateHeader(header(parsed.headers, "date")) ?? now;
-
+  //
   // Stored the way every sent message is (`storeSentMessage`): its To, Cc and
   // Bcc, its attachments, the conversation id and thread key the send path
   // computes, so a mirrored reply lands in the thread it answers.
@@ -571,44 +625,13 @@ export async function mirrorSentMessage(
     return false;
   }
 
-  // A reply written in the mailbox answers its support case as one written
-  // here does (docs/cases.md): it joins the case of what it cites and leaves
-  // it waiting for the customer, unless the case received mail after the
-  // reply was sent. The mailbox's own automatic answer (a vacation notice)
-  // joins and changes nothing. Not for an import.
-  //
-  // Guarded for the reason given below: the row is committed, so a throw
-  // would not be retried. The reply then shows on the timeline and not in
-  // the case.
-  if (opts.cases && !opts.historical) {
-    const citedIds = citedIdsOf(
-      header(parsed.headers, "in-reply-to"),
-      header(parsed.headers, "references"),
-    );
-    if (citedIds.length > 0) {
-      try {
-        await db.run(
-          caseReplyJoinSql({
-            sentEmailId: stored.sentId,
-            fromAddress: inbox,
-            answers: { citedIds },
-            origin: "mailbox",
-            actorUserId: null,
-            statusAfterSend: isAutoResponse(parsed.headers)
-              ? null
-              : statusAfterSend("mailbox"),
-            revisionSeen: "unless_mail_since",
-            sentAt,
-            now,
-          }),
-        );
-      } catch (err) {
-        console.error(
-          `${label} sync for ${inbox}: mirrored sent message ${gmailMessageId}, but it could not join its support case:`,
-          err,
-        );
-      }
-    }
+  // The row is committed, so the steps below still run if its case cannot
+  // be written; the failure is thrown once they have.
+  let caseFailure: { error: unknown } | null = null;
+  try {
+    await joinCase(stored.sentId);
+  } catch (error) {
+    caseFailure = { error };
   }
 
   // A rep who answered this lead from their phone has made contact, so the
@@ -645,6 +668,7 @@ export async function mirrorSentMessage(
     }
   }
 
+  if (caseFailure) throw caseFailure.error;
   return true;
 }
 
@@ -835,7 +859,9 @@ async function processMessage(
     // Gmail's ids go into the row's own insert: a later UPDATE of `emails`
     // would write a JMAP change and re-index the message for search.
     const outcome = await ingestParsedEmail(db, parsed, env, ctx, {
-      ...(historical ? { historical: { receivedAt } } : {}),
+      ...(historical
+        ? { historical: { receivedAt } }
+        : { arrivedAt: receivedAt }),
       gmailMessageId: messageId,
       gmailThreadId: message.threadId || null,
     });

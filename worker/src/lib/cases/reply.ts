@@ -67,21 +67,63 @@ export interface CaseReply {
   actorUserId: string | null;
   statusAfterSend: CaseStatus | null;
   /**
-   * The case's revision its sender saw: a number the client sent, the
-   * revision when the reply joins (`current`), or for a message written
-   * outside Postyard and mirrored later, the current one unless the case
-   * received mail after it was sent (`unless_mail_since`).
+   * What its sender saw of the case: the revision a client sent or the send
+   * read before the message went out, or the revision when the reply joins
+   * (`current`, for a send that has not gone out yet).
+   *
+   * A reply recorded later than it was made has no revision to give. It
+   * takes the current one unless the case changed since `acceptedAt`: a
+   * customer wrote, or somebody set its status by hand. For a reply Postyard
+   * accepted (`unless_changed`), the customer's mail counts from when
+   * Postyard recorded it; for one written in the mailbox
+   * (`unless_changed_in_mailbox`), from when it reached the mailbox, which
+   * is what its writer was looking at.
    */
-  revisionSeen: number | "current" | "unless_mail_since";
-  /** When the reply was sent, or accepted for sending. */
+  revisionSeen:
+    | number
+    | "current"
+    | "unless_changed"
+    | "unless_changed_in_mailbox";
+  /**
+   * When Postyard accepted the reply, or when it was written in the
+   * mailbox. Replies set the status in this order, whenever each is
+   * delivered or recorded (migration 0099).
+   */
+  acceptedAt: number;
+  /** When the reply was sent, or is to be. */
   sentAt: number;
-  now: number;
+}
+
+/** The inbox still has cases on. */
+const casesOnSql = (inbox: SQL): SQL => sql`EXISTS (
+  SELECT 1 FROM sender_identities s
+  WHERE lower(trim(s.email)) = ${inbox} AND s.cases_since IS NOT NULL)`;
+
+/**
+ * The case's revision, or NULL when it changed since `since`: customer mail
+ * (`customerMailAt` is the column that says when), or a status set by hand,
+ * a case started by hand or a separation.
+ */
+function revisionUnlessChangedSql(customerMailAt: SQL, since: number): SQL {
+  return sql`CASE WHEN EXISTS (
+        SELECT 1 FROM case_messages newer
+        WHERE newer.case_id = target.id
+          AND newer.origin = 'customer'
+          AND ${customerMailAt} >= ${since})
+      OR EXISTS (
+        SELECT 1 FROM case_events changed
+        WHERE changed.case_id = target.id
+          AND changed.type IN ('created', 'status_changed', 'separated')
+          AND changed.origin <> 'customer'
+          AND changed.created_at >= ${since})
+    THEN NULL ELSE target.revision END`;
 }
 
 /**
  * One statement that puts a reply in its case, if there is one: the case of
- * what it answers, in the inbox it is sent from. Meant for the batch that
- * writes the reply's `sent_emails` row; it does nothing without that row.
+ * what it answers, in the inbox it is sent from, while that inbox has cases
+ * on. Meant for the batch that writes the reply's `sent_emails` row; it does
+ * nothing without that row.
  */
 export function caseReplyJoinSql(reply: CaseReply): SQL {
   const from = reply.fromAddress.trim().toLowerCase();
@@ -94,14 +136,11 @@ export function caseReplyJoinSql(reply: CaseReply): SQL {
   const revisionSeen =
     reply.revisionSeen === "current"
       ? sql`target.revision`
-      : reply.revisionSeen === "unless_mail_since"
-        ? sql`CASE WHEN EXISTS (
-                SELECT 1 FROM case_messages newer
-                WHERE newer.case_id = target.id
-                  AND newer.message_kind = 'received'
-                  AND newer.message_at > ${reply.sentAt})
-              THEN NULL ELSE target.revision END`
-        : sql`${reply.revisionSeen}`;
+      : reply.revisionSeen === "unless_changed"
+        ? revisionUnlessChangedSql(sql`newer.created_at`, reply.acceptedAt)
+        : reply.revisionSeen === "unless_changed_in_mailbox"
+          ? revisionUnlessChangedSql(sql`newer.message_at`, reply.acceptedAt)
+          : sql`${reply.revisionSeen}`;
   return sql`
     INSERT INTO case_messages
       (case_id, message_kind, message_id, origin, message_at, actor_user_id,
@@ -109,10 +148,11 @@ export function caseReplyJoinSql(reply: CaseReply): SQL {
     SELECT target.id, 'sent', ${reply.sentEmailId}, ${reply.origin},
            ${reply.sentAt},
            (SELECT id FROM users WHERE id = ${reply.actorUserId}),
-           ${reply.statusAfterSend}, ${revisionSeen}, ${reply.now}
+           ${reply.statusAfterSend}, ${revisionSeen}, ${reply.acceptedAt}
     FROM cases target
     WHERE target.id = ${target}
       AND target.inbox = ${from}
+      AND ${casesOnSql(sql`target.inbox`)}
       AND EXISTS (
         SELECT 1 FROM sent_emails se WHERE se.id = ${reply.sentEmailId})
     ON CONFLICT (message_kind, message_id) DO NOTHING`;
@@ -120,8 +160,9 @@ export function caseReplyJoinSql(reply: CaseReply): SQL {
 
 /**
  * The case a reply to `message` from `fromAddress` joins, with its revision
- * now. Read when a reply is accepted, before it is sent, so that customer
- * mail arriving during the send is not taken as seen.
+ * now: none once the inbox has cases off. Read when a reply is accepted,
+ * before it is sent, so that customer mail arriving during the send is not
+ * taken as seen.
  */
 export async function caseAnswered(
   db: Db,
@@ -133,7 +174,8 @@ export async function caseAnswered(
     FROM case_messages cm
     JOIN cases k ON k.id = cm.case_id
     WHERE cm.message_kind = ${message.kind} AND cm.message_id = ${message.id}
-      AND k.inbox = ${fromAddress.trim().toLowerCase()}`);
+      AND k.inbox = ${fromAddress.trim().toLowerCase()}
+      AND ${casesOnSql(sql`k.inbox`)}`);
   return row ?? null;
 }
 
@@ -150,6 +192,7 @@ export async function caseCited(
   const from = fromAddress.trim().toLowerCase();
   const [row] = await db.all<{ id: string; revision: number }>(sql`
     SELECT k.id, k.revision FROM cases k
-    WHERE k.id = ${citedCaseSql(from, citedIds)} AND k.inbox = ${from}`);
+    WHERE k.id = ${citedCaseSql(from, citedIds)} AND k.inbox = ${from}
+      AND ${casesOnSql(sql`k.inbox`)}`);
   return row ?? null;
 }

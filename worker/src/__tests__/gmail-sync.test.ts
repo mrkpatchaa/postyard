@@ -1735,6 +1735,64 @@ describe("syncAccount — several inboxes on one Google mailbox", () => {
     expect(row.lastError).toBeNull();
     expect(row.historyId).toBe("9100");
   });
+
+  it("leaves a case waiting after a reply typed in Gmail, when one run brings the request and the reply", async () => {
+    // docs/cases.md. The request reached the mailbox 50 minutes ago and was
+    // answered there 40 minutes ago; the case goes by those times, not by
+    // the time of the sync.
+    await seedInbox("choyin@acme.dev", null);
+    await getDb()
+      .update(senderIdentities)
+      .set({ casesSince: 1 })
+      .where(eq(senderIdentities.email, "choyin@acme.dev"));
+    const now = Math.floor(Date.now() / 1000);
+    stubGmail({
+      historyIds: ["m1", "m2"],
+      messages: {
+        m1: {
+          internalDate: String((now - 3000) * 1000),
+          raw: addressed({
+            from: "jane@example.com",
+            to: "choyin@acme.dev",
+            messageId: "<q1@example.com>",
+          }),
+        },
+        m2: {
+          labelIds: ["SENT"],
+          internalDate: String((now - 2400) * 1000),
+          raw: [
+            `From: Choyin <choyin@acme.dev>`,
+            `To: jane@example.com`,
+            `Date: ${new Date((now - 2400) * 1000).toUTCString()}`,
+            `In-Reply-To: <q1@example.com>`,
+            `Message-ID: <r1@mail.gmail.com>`,
+            `Subject: Re: Alias subject`,
+            `Content-Type: text/plain; charset=utf-8`,
+            ``,
+            `reply`,
+          ].join("\r\n"),
+        },
+      },
+    });
+
+    await run();
+
+    expect(await getDb().select().from(cases)).toMatchObject([
+      { inbox: "choyin@acme.dev", status: "waiting" },
+    ]);
+    expect(
+      await getDb()
+        .select({
+          kind: caseMessages.messageKind,
+          at: caseMessages.messageAt,
+        })
+        .from(caseMessages)
+        .orderBy(caseMessages.id),
+    ).toEqual([
+      { kind: "received", at: now - 3000 },
+      { kind: "sent", at: now - 2400 },
+    ]);
+  });
 });
 
 describe("the one-year import job", () => {

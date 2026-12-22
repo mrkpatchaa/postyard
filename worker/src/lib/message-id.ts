@@ -17,6 +17,31 @@ export function generateMessageId(fromAddress: string): string {
 }
 
 /**
+ * Whether `messageId` has the form `generateMessageId(fromAddress)` writes:
+ * a 21-character nanoid at the address's domain. Mail clients and mailbox
+ * providers write other forms (a UUID, a longer token, their own host), so a
+ * match is taken to mean Postyard wrote the message.
+ */
+export function isGeneratedMessageId(
+  messageId: string | null | undefined,
+  fromAddress: string,
+): boolean {
+  const at = fromAddress.lastIndexOf("@");
+  if (!messageId || at < 0) return false;
+  const bare = messageId.trim().replace(/^<|>$/g, "");
+  const split = bare.lastIndexOf("@");
+  return (
+    split === 21 &&
+    /^[A-Za-z0-9_-]{21}$/.test(bare.slice(0, split)) &&
+    bare.slice(split + 1).toLowerCase() ===
+      fromAddress
+        .slice(at + 1)
+        .trim()
+        .toLowerCase()
+  );
+}
+
+/**
  * The Message-ID a sent message actually carries on the wire: the provider's
  * own when it replaced ours (`SendEmailResult.deliveredMessageId`), otherwise the
  * one we submitted. `sent_emails.message_id` stores this, so a later reply's

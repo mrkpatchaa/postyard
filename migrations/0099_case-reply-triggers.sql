@@ -31,6 +31,12 @@ END;
 -- sender saw it (no customer mail, manual status change or separation
 -- since) and no reply accepted later has set the status already. Either way
 -- the history gets one line, which reads the case as it was.
+--
+-- "Accepted later" goes by `case_messages.created_at`, the time a reply was
+-- accepted (for one written in the mailbox, the time it was written), then
+-- by id. Not by id alone: a reply recorded long after it was made (a
+-- recovery, a mailbox sync) has a high id and an old time. If the reply that
+-- set the status is gone, ids decide.
 CREATE TRIGGER case_reply_settled
 AFTER UPDATE OF settled_at ON case_messages
 WHEN NEW.message_kind = 'sent'
@@ -42,7 +48,11 @@ BEGIN
   SELECT c.id, 'replied', c.status,
     CASE WHEN NEW.status_after_send IS NOT NULL
           AND c.revision = NEW.revision_seen
-          AND (c.status_reply_id IS NULL OR c.status_reply_id < NEW.id)
+          AND (c.status_reply_id IS NULL OR COALESCE(
+            (SELECT holder.created_at < NEW.created_at
+               OR (holder.created_at = NEW.created_at AND holder.id < NEW.id)
+             FROM case_messages holder WHERE holder.id = c.status_reply_id),
+            c.status_reply_id < NEW.id))
          THEN NEW.status_after_send ELSE c.status END,
     NEW.origin, NEW.actor_user_id, 'sent', NEW.message_id,
     'replied:' || NEW.message_id, NEW.settled_at
@@ -58,7 +68,11 @@ BEGIN
     AND NEW.status_after_send = 'done'
     AND c.snoozed_until > NEW.settled_at
     AND c.revision = NEW.revision_seen
-    AND (c.status_reply_id IS NULL OR c.status_reply_id < NEW.id);
+    AND (c.status_reply_id IS NULL OR COALESCE(
+      (SELECT holder.created_at < NEW.created_at
+         OR (holder.created_at = NEW.created_at AND holder.id < NEW.id)
+       FROM case_messages holder WHERE holder.id = c.status_reply_id),
+      c.status_reply_id < NEW.id));
   UPDATE cases SET
     status = NEW.status_after_send,
     status_changed_at = CASE
@@ -71,7 +85,11 @@ BEGIN
   WHERE id = NEW.case_id
     AND NEW.status_after_send IS NOT NULL
     AND revision = NEW.revision_seen
-    AND (status_reply_id IS NULL OR status_reply_id < NEW.id);
+    AND (status_reply_id IS NULL OR COALESCE(
+      (SELECT holder.created_at < NEW.created_at
+         OR (holder.created_at = NEW.created_at AND holder.id < NEW.id)
+       FROM case_messages holder WHERE holder.id = cases.status_reply_id),
+      status_reply_id < NEW.id));
   UPDATE cases
   SET last_message_at = MAX(last_message_at, NEW.message_at)
   WHERE id = NEW.case_id;

@@ -943,9 +943,14 @@ export async function replyToEmail(
             origin: replyOrigin,
             actorUserId: replyActor.actorUserId,
             statusAfterSend: statusAfterSend(replyOrigin, raw.case?.status),
-            revisionSeen: raw.case?.revision ?? answeredCase.revision,
+            // Never a revision the case had not reached when the reply
+            // was accepted: nobody can have seen one.
+            revisionSeen: Math.min(
+              raw.case?.revision ?? answeredCase.revision,
+              answeredCase.revision,
+            ),
+            acceptedAt: now,
             sentAt: now,
-            now,
           })
         : undefined,
     );

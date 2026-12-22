@@ -66,7 +66,8 @@ export const cases = sqliteTable(
     revision: integer("revision").notNull().default(1),
     /**
      * `case_messages.id` of the reply that last set the status. A reply
-     * accepted before that one never sets it, however late it is delivered.
+     * accepted before that one (by its `created_at`, then its id) never sets
+     * it, however late it is delivered or recorded.
      */
     statusReplyId: integer("status_reply_id"),
     /** The newest `case_messages.message_at`; a trigger keeps it on deletes. */
@@ -92,7 +93,7 @@ export const cases = sqliteTable(
 export const caseMessages = sqliteTable(
   "case_messages",
   {
-    /** The order messages joined in, which is the order replies were accepted in. */
+    /** The order messages joined in. */
     id: integer("id").primaryKey({ autoIncrement: true }),
     caseId: text("case_id")
       .notNull()
@@ -101,7 +102,10 @@ export const caseMessages = sqliteTable(
     /** `emails.id` or `sent_emails.id`. */
     messageId: text("message_id").notNull(),
     origin: text("origin", { enum: CASE_ORIGINS }).notNull(),
-    /** When the message was received or sent. */
+    /**
+     * When the message was received or sent. For mail a mailbox sync brought
+     * in, when it reached the mailbox.
+     */
     messageAt: integer("message_at").notNull(),
     actorUserId: text("actor_user_id").references(() => users.id, {
       onDelete: "set null",
@@ -116,6 +120,11 @@ export const caseMessages = sqliteTable(
      * (migration 0099); a reply that is never delivered keeps it empty.
      */
     settledAt: integer("settled_at"),
+    /**
+     * Received mail: when Postyard recorded it. A reply: when it was
+     * accepted for sending, or written in the mailbox. Replies set the
+     * status in that order.
+     */
     createdAt: integer("created_at").notNull(),
   },
   (table) => [

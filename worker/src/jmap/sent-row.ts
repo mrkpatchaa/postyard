@@ -12,11 +12,7 @@ import { attachments } from "../db/attachments.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import type { SendEmailResult } from "../lib/email-sender";
 import { batchSql } from "../lib/cases/batch";
-import {
-  caseReplyJoinSql,
-  statusAfterSend,
-  type CaseReply,
-} from "../lib/cases/reply";
+import { caseReplyJoinSql, statusAfterSend } from "../lib/cases/reply";
 import { deliveredMessageId } from "../lib/message-id";
 import { citedIdsOf } from "../lib/messages/thread-key";
 import {
@@ -115,9 +111,10 @@ export function submissionCitedIds(message: SubmissionMessage): string[] {
  * message cites nothing: it is not a reply.
  *
  * `seen` says what its sender saw of the case: the revision read before the
- * message went out, or `current` for a send that has not gone out yet.
- * `accepted` is for a row written later than the send (recovery): the case
- * must not have received mail since that time.
+ * message went out, or `current` for a send being scheduled now. `accepted`
+ * is for a row written later than the submission was accepted (recovery):
+ * the case must not have changed since that time, and a reply accepted
+ * after it keeps the status it set.
  */
 export function jmapCaseReplySql(
   row: typeof sentEmails.$inferInsert,
@@ -129,9 +126,6 @@ export function jmapCaseReplySql(
   const citedIds = submissionCitedIds(message);
   if (citedIds.length === 0) return null;
   const late = typeof seen === "object";
-  const revisionSeen: CaseReply["revisionSeen"] = late
-    ? "unless_mail_since"
-    : seen;
   return caseReplyJoinSql({
     sentEmailId: row.id,
     fromAddress: row.fromAddress,
@@ -139,9 +133,12 @@ export function jmapCaseReplySql(
     origin: "jmap",
     actorUserId: userId,
     statusAfterSend: statusAfterSend("jmap"),
-    revisionSeen,
-    sentAt: late ? seen.accepted : (row.sentAt ?? now),
-    now,
+    revisionSeen: late ? "unless_changed" : seen,
+    acceptedAt: late ? seen.accepted : now,
+    // A recovered row is written long after its message went out; one still
+    // scheduled keeps its release time.
+    sentAt:
+      late && row.status !== "scheduled" ? seen.accepted : (row.sentAt ?? now),
   });
 }
 
@@ -235,21 +232,15 @@ export async function writeSentRow(
     .insert(sentEmails)
     .values(values)
     .onConflictDoNothing({ target: sentEmails.id });
-  // A canceled send answers nobody. One that went out earlier sets the
-  // status only if the case received no mail since it was accepted; one that
-  // is still to go out is judged when it does.
+  // A canceled send answers nobody. Any other sets the status only if the
+  // case has not changed since the submission was accepted: this row is
+  // written later, by a recovery.
   const caseReply =
     status === "canceled"
       ? null
-      : jmapCaseReplySql(
-          values,
-          message,
-          submission.userId,
-          now,
-          status === "scheduled"
-            ? "current"
-            : { accepted: submission.createdAt },
-        );
+      : jmapCaseReplySql(values, message, submission.userId, now, {
+          accepted: submission.createdAt,
+        });
   if (caseReply) await batchSql(db, [insert, caseReply]);
   else await insert;
 }

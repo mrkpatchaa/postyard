@@ -324,6 +324,54 @@ describe("Outlook live sync", () => {
     });
   });
 
+  it("leaves a case waiting after a reply typed in Outlook, when one run brings the request and the reply", async () => {
+    // docs/cases.md. The request reached the mailbox 50 minutes ago and was
+    // answered there 40 minutes ago; the case goes by those times, not by
+    // the time of the sync.
+    await getDb()
+      .update(senderIdentities)
+      .set({ casesSince: 1 })
+      .where(eq(senderIdentities.email, MAILBOX));
+    const now = Math.floor(Date.now() / 1000);
+    const at = (seconds: number) => new Date(seconds * 1000);
+    stubGraph({
+      inbox: [[{ id: "m1", receivedDateTime: at(now - 3000).toISOString() }]],
+      sent: [[{ id: "s1", receivedDateTime: at(now - 2400).toISOString() }]],
+      mimes: {
+        m1: inbound("m1"),
+        s1: [
+          `From: ${MAILBOX}`,
+          `To: customer@example.com`,
+          `Date: ${at(now - 2400).toUTCString()}`,
+          `In-Reply-To: <m1@example.com>`,
+          `Message-ID: <s1@contoso.com>`,
+          `Subject: Re: Hello from Outlook`,
+          `Content-Type: text/plain; charset=utf-8`,
+          ``,
+          `reply`,
+        ].join("\r\n"),
+      },
+    });
+
+    await run();
+
+    expect(await getDb().select().from(cases)).toMatchObject([
+      { inbox: MAILBOX, status: "waiting" },
+    ]);
+    expect(
+      await getDb()
+        .select({
+          kind: caseMessages.messageKind,
+          at: caseMessages.messageAt,
+        })
+        .from(caseMessages)
+        .orderBy(caseMessages.id),
+    ).toEqual([
+      { kind: "received", at: now - 3000 },
+      { kind: "sent", at: now - 2400 },
+    ]);
+  });
+
   it("does not mirror a reply Postyard sent itself, matched by Message-ID", async () => {
     const now = Math.floor(Date.now() / 1000);
     await getDb().insert(sentEmails).values({
