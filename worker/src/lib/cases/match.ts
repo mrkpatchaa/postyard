@@ -1,0 +1,63 @@
+import { sql, type SQL } from "drizzle-orm";
+import { bareMessageId } from "../messages/thread-key";
+
+/** How many cited Message-IDs a message is matched against. */
+const MAX_CITED = 20;
+
+/**
+ * The case of the first message `citedIds` names (nearest first, as
+ * `citedIdsOf` returns them) that is in a case of `inbox`: as received mail,
+ * as sent mail, or as a JMAP send by its content's own Message-ID (the
+ * provider may have delivered it under another). A scalar subquery, NULL when
+ * none is; the ids are bound as one JSON value per arm.
+ *
+ * By Message-ID only. A case never follows the customer, the subject or the
+ * inbox's grouping (`thread_key`, `conversation_id`), so regrouping, linking
+ * customers and re-threading cannot move mail between cases, and it works in
+ * an inbox grouped by customer, where `thread_key` is null. See docs/cases.md.
+ *
+ * The join order is fixed (CROSS JOIN): the few cited ids come first and each
+ * step is an index lookup. Left to itself SQLite starts from `case_messages`
+ * and reads every message of every case. The `+` keeps `from_address` out of
+ * the index choice, so sent mail is found by its Message-ID.
+ */
+export function citedCaseSql(
+  inbox: string,
+  citedIds: string[],
+): SQL<string | null> {
+  const cited = citedIds.slice(0, MAX_CITED).map(bareMessageId);
+  if (cited.length === 0) return sql<null>`NULL`;
+  const json = JSON.stringify(cited);
+  const box = inbox.trim().toLowerCase();
+  return sql<string | null>`(SELECT case_id FROM (
+      SELECT c.key AS pos, 0 AS arm, cm.case_id AS case_id
+      FROM json_each(${json}) c
+      CROSS JOIN emails e
+        ON e.message_id IN (c.value, '<' || c.value || '>')
+       AND e.recipient = ${box}
+      CROSS JOIN case_messages cm
+        ON cm.message_kind = 'received' AND cm.message_id = e.id
+      CROSS JOIN cases k ON k.id = cm.case_id AND k.inbox = ${box}
+      UNION ALL
+      SELECT c.key AS pos, 1 AS arm, cm.case_id AS case_id
+      FROM json_each(${json}) c
+      CROSS JOIN sent_emails se
+        ON se.message_id IN (c.value, '<' || c.value || '>')
+       AND +se.from_address = ${box}
+      CROSS JOIN case_messages cm
+        ON cm.message_kind = 'sent' AND cm.message_id = se.id
+      CROSS JOIN cases k ON k.id = cm.case_id AND k.inbox = ${box}
+      UNION ALL
+      SELECT c.key AS pos, 2 AS arm, cm.case_id AS case_id
+      FROM json_each(${json}) c
+      CROSS JOIN jmap_message_content jc ON jc.message_id = c.value
+      CROSS JOIN sent_emails se
+        ON se.jmap_content_id = jc.id
+       AND +se.from_address = ${box}
+      CROSS JOIN case_messages cm
+        ON cm.message_kind = 'sent' AND cm.message_id = se.id
+      CROSS JOIN cases k ON k.id = cm.case_id AND k.inbox = ${box}
+    )
+    ORDER BY pos, arm
+    LIMIT 1)`;
+}

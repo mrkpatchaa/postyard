@@ -33,6 +33,7 @@ import { mailboxMessageState } from "./mailbox-message-state.schema";
 import { mailboxes } from "./mailboxes.schema";
 import { messageMailboxes } from "./message-mailboxes.schema";
 import { inboxConversationState } from "./inbox-conversation-state.schema";
+import { caseEvents, caseMessages, casePending, cases } from "./cases.schema";
 import { agentSessions } from "./agent-sessions.schema";
 import { suggestedReplies } from "./suggested-replies.schema";
 import { rules } from "./rules.schema";
@@ -93,6 +94,10 @@ export const schema = {
   mailboxes,
   messageMailboxes,
   inboxConversationState,
+  cases,
+  caseMessages,
+  caseEvents,
+  casePending,
   agentSessions,
   suggestedReplies,
   rules,

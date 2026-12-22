@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Support cases, first part (nothing to see yet).** Groundwork for turning an inbox into a queue of customer requests, each with its own status, owner and history. Migrations `0097` and `0098` add the `cases`, `case_messages`, `case_events` and `case_pending` tables, a nullable `sender_identities.cases_since` column and three triggers that remove a case's rows with its mail. Apply them with `yarn db:migrate:prod` **before** deploying: the inbound handler reads the new column, so a Worker deployed ahead of `0097` fails every received message. No inbox has cases until the setting ships in a later change, and until then the new code does nothing.
+
 ### Changed
 
 - **New logo.** Postyard's mark is a grid of inboxes with the newest one lit, next to a lowercase "postyard" in JetBrains Mono. The favicon, the home-screen icons, the link-preview image (now `/og-image.png`; `/og-image.svg` is gone), `postyard-logo.png` and the mark in the sidebar and sign-in screens all use it; in the app the mark takes the theme's accent colour. The brand name in the sidebar and sign-in screens is now lowercase JetBrains Mono instead of uppercase Inter Tight. An instance that ships its own `public/postyard-logo.png` keeps it.

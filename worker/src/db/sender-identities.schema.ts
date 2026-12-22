@@ -65,6 +65,11 @@ export const senderIdentities = sqliteTable("sender_identities", {
    * See docs/inboxes.md, "Plus addresses".
    */
   plusAddresses: integer("plus_addresses").notNull().default(0),
+  /**
+   * When support cases were turned on for the inbox, unix seconds; NULL when
+   * they are off. Mail received from then on gets a case (docs/cases.md).
+   */
+  casesSince: integer("cases_since"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 });

@@ -35,6 +35,7 @@ import {
   type OutlookAuthConfig,
 } from "./token";
 import { backfillOutlookAccount } from "./backfill";
+import { oweStoredMessageCase } from "../cases/inbound";
 
 /**
  * The Outlook mail sync: the same engine as Gmail's (`lib/gmail/sync.ts`) on
@@ -70,13 +71,19 @@ function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-/** The inboxes mapped to this mailbox, lowercased. */
+/**
+ * The inboxes mapped to this mailbox, lowercased, and those of them that
+ * have cases on (docs/cases.md).
+ */
 async function mappedInboxes(
   db: DrizzleD1Database<typeof schema>,
   accountId: string,
-): Promise<string[]> {
+): Promise<{ inboxes: string[]; caseInboxes: Set<string> }> {
   const rows = await db
-    .select({ email: senderIdentities.email })
+    .select({
+      email: senderIdentities.email,
+      casesSince: senderIdentities.casesSince,
+    })
     .from(senderIdentities)
     .where(
       and(
@@ -84,7 +91,13 @@ async function mappedInboxes(
         eq(senderIdentities.source, "outlook"),
       ),
     );
-  return [...new Set(rows.map((r) => r.email.trim().toLowerCase()))];
+  const address = (row: { email: string }) => row.email.trim().toLowerCase();
+  return {
+    inboxes: [...new Set(rows.map(address))],
+    caseInboxes: new Set(
+      rows.filter((row) => row.casesSince !== null).map(address),
+    ),
+  };
 }
 
 async function processOutlookMessage(
@@ -95,6 +108,7 @@ async function processOutlookMessage(
     accessToken: string;
     account: OutlookAccountRow;
     inboxes: string[];
+    caseInboxes: Set<string>;
     getInternalDomains: () => Promise<string[]>;
   },
   messageId: string,
@@ -167,7 +181,24 @@ async function processOutlookMessage(
         ),
       )
       .limit(1);
-    if (already.length > 0) continue;
+    // Live mail the import stored first, as history, is owed its case all
+    // the same (docs/cases.md). Only for an inbox with cases on. A failure
+    // stops the run at this message, like any other: moving on would lose
+    // the request.
+    const oweCase = async (emailId: string) => {
+      if (historical || !mc.caseInboxes.has(inbox)) return;
+      await oweStoredMessageCase(db, {
+        emailId,
+        inbox,
+        provider: { kind: "outlook", id: messageId },
+        parsed,
+        now: nowSeconds(),
+      });
+    };
+    if (already.length > 0) {
+      await oweCase(already[0].id);
+      continue;
+    }
 
     parsed.to = inbox;
     // Graph's id goes into the row's own insert, as Gmail's does.
@@ -175,6 +206,11 @@ async function processOutlookMessage(
       ...(historical ? { historical: { receivedAt } } : {}),
       outlookMessageId: messageId,
     });
+    // The import can also store the message between the check above and
+    // this call: it then comes back as a duplicate of the import's row.
+    if (outcome.status === "duplicate" && "emailId" in outcome) {
+      await oweCase(outcome.emailId);
+    }
     if (outcome.status !== "stored") continue;
     stored++;
   }
@@ -195,7 +231,7 @@ export async function prepareOutlookAccount(
   cfg: OutlookAuthConfig,
 ): Promise<{ accessToken: string; handle: HandleOutlookMessage } | null> {
   const accessToken = await getOutlookAccessToken(db, account.id, cfg);
-  const inboxes = await mappedInboxes(db, account.id);
+  const { inboxes, caseInboxes } = await mappedInboxes(db, account.id);
 
   // Stall rather than drop, exactly as Gmail does: consuming the delta round
   // with nowhere to file it would lose that mail for good.
@@ -218,7 +254,16 @@ export async function prepareOutlookAccount(
   };
   const handle: HandleOutlookMessage = (id, kind, historical, receivedAt) =>
     processOutlookMessage(
-      { db, env, ctx, accessToken, account, inboxes, getInternalDomains },
+      {
+        db,
+        env,
+        ctx,
+        accessToken,
+        account,
+        inboxes,
+        caseInboxes,
+        getInternalDomains,
+      },
       id,
       kind,
       historical,

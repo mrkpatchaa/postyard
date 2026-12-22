@@ -26,6 +26,7 @@ import {
   resolveSentInbox,
 } from "./route-inbox";
 import { backfillAccount } from "./backfill";
+import { oweStoredMessageCase } from "../cases/inbound";
 import {
   HISTORY_GAP_ERROR,
   MESSAGE_FAILED_PREFIX,
@@ -686,6 +687,8 @@ async function processMessage(
     account: GmailAccountRow;
     /** This account's mapped inbox addresses — never empty here. */
     inboxes: string[];
+    /** Those of them that have cases on (docs/cases.md). */
+    caseInboxes: Set<string>;
     getInternalDomains: () => Promise<string[]>;
   },
   messageId: string,
@@ -764,7 +767,24 @@ async function processMessage(
         and(eq(emails.gmailMessageId, messageId), eq(emails.recipient, inbox)),
       )
       .limit(1);
-    if (already.length > 0) continue;
+    // Live mail the import stored first, as history, is owed its case all
+    // the same (docs/cases.md). Only for an inbox with cases on. A failure
+    // stops the run at this message, like any other: moving on would lose
+    // the request.
+    const oweCase = async (emailId: string) => {
+      if (historical || !mc.caseInboxes.has(inbox)) return;
+      await oweStoredMessageCase(db, {
+        emailId,
+        inbox,
+        provider: { kind: "gmail", id: messageId },
+        parsed,
+        now: nowSeconds(),
+      });
+    };
+    if (already.length > 0) {
+      await oweCase(already[0].id);
+      continue;
+    }
 
     parsed.to = inbox;
     // Gmail's ids go into the row's own insert: a later UPDATE of `emails`
@@ -774,6 +794,12 @@ async function processMessage(
       gmailMessageId: messageId,
       gmailThreadId: message.threadId || null,
     });
+
+    // The import can also store the message between the check above and
+    // this call: it then comes back as a duplicate of the import's row.
+    if (outcome.status === "duplicate" && "emailId" in outcome) {
+      await oweCase(outcome.emailId);
+    }
 
     // Count what happened, not what was attempted: a blocked sender or a
     // duplicate is a skip, never an ingest — and neither stalls the run.
@@ -818,6 +844,7 @@ async function prepareAccount(
     .select({
       email: senderIdentities.email,
       gmailGroupAddress: senderIdentities.gmailGroupAddress,
+      casesSince: senderIdentities.casesSince,
     })
     .from(senderIdentities)
     .where(
@@ -827,6 +854,11 @@ async function prepareAccount(
       ),
     );
   const inboxes = mappedAddresses(mappings);
+  const caseInboxes = new Set(
+    mappings
+      .filter((mapping) => mapping.casesSince !== null)
+      .map((mapping) => mapping.email.trim().toLowerCase()),
+  );
 
   // No inbox at all — so stall, before touching history or the backfill.
   //
@@ -862,7 +894,16 @@ async function prepareAccount(
   };
   const handle: HandleMessage = (messageId, historical) =>
     processMessage(
-      { db, env, ctx, accessToken, account, inboxes, getInternalDomains },
+      {
+        db,
+        env,
+        ctx,
+        accessToken,
+        account,
+        inboxes,
+        caseInboxes,
+        getInternalDomains,
+      },
       messageId,
       historical,
     );

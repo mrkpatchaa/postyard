@@ -14,6 +14,7 @@ import { senderIdentities } from "../db/sender-identities.schema";
 import { emails } from "../db/emails.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import { people } from "../db/people.schema";
+import { caseMessages, casePending, cases } from "../db/cases.schema";
 import { encryptSecret } from "../lib/crypto";
 import {
   syncAccount,
@@ -1922,6 +1923,45 @@ describe("the one-year import job", () => {
     expect(rows).toHaveLength(1);
     // The live copy won: it is unread.
     expect(rows[0].isRead).toBe(0);
+  });
+
+  it("opens the case of live mail the import stored first", async () => {
+    // docs/cases.md. The import's window ends when it first runs, after live
+    // sync began, so both reach the mail from in between. The import stores
+    // it as history, which gets no case; the live sync then finds it stored.
+    await getDb()
+      .update(senderIdentities)
+      .set({ casesSince: 1 })
+      .where(eq(senderIdentities.email, "choyin@acme.dev"));
+    stubGmail({
+      historyIds: ["x1"],
+      listIds: ["x1"],
+      messages: oldMessages(["x1"]),
+    });
+
+    await chunk();
+    expect(await getDb().select().from(caseMessages)).toHaveLength(0);
+    await run();
+
+    const rows = await getDb().select().from(emails);
+    expect(rows).toHaveLength(1);
+    expect(await getDb().select().from(caseMessages)).toMatchObject([
+      { messageKind: "received", messageId: rows[0].id, origin: "customer" },
+    ]);
+    expect(await getDb().select().from(cases)).toMatchObject([
+      { inbox: "choyin@acme.dev", status: "open" },
+    ]);
+    expect(await getDb().select().from(casePending)).toHaveLength(0);
+
+    // Seen again, it changes nothing.
+    await getDb()
+      .update(gmailAccounts)
+      .set({ historyId: "9000" })
+      .where(eq(gmailAccounts.id, "acct-1"));
+    await run();
+    expect(await getDb().select().from(cases)).toMatchObject([
+      { status: "open", revision: 1 },
+    ]);
   });
 
   it("does nothing once the import has finished", async () => {

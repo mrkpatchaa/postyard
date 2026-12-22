@@ -14,6 +14,7 @@ import { gmailAccounts } from "../db/gmail-accounts.schema";
 import { senderIdentities } from "../db/sender-identities.schema";
 import { emails } from "../db/emails.schema";
 import { sentEmails } from "../db/sent-emails.schema";
+import { caseMessages, cases } from "../db/cases.schema";
 import { decryptSecret, encryptSecret } from "../lib/crypto";
 import {
   runOutlookBackfillChunk,
@@ -547,6 +548,33 @@ describe("Outlook one-year import", () => {
     expect(row.backfillCompletedAt).not.toBeNull();
     expect(row.backfillCount).toBe(4);
     expect(row.backfillReached).toBe(Date.UTC(2025, 2, 1) / 1000);
+  });
+
+  it("opens the case of live mail the import stored first", async () => {
+    // docs/cases.md: the import and the live sync both reach mail received
+    // between the connection and the import's first run.
+    await getDb()
+      .update(senderIdentities)
+      .set({ casesSince: 1 })
+      .where(eq(senderIdentities.email, MAILBOX));
+    stubGraph({
+      list: [[{ id: "m1", receivedDateTime: "2025-10-10T00:00:00Z" }]],
+      inbox: [[{ id: "m1", receivedDateTime: "2025-10-10T00:00:00Z" }]],
+      mimes: { m1: inbound("m1") },
+    });
+
+    await chunk();
+    expect(await getDb().select().from(caseMessages)).toHaveLength(0);
+    await run();
+
+    const rows = await getDb().select().from(emails);
+    expect(rows).toHaveLength(1);
+    expect(await getDb().select().from(caseMessages)).toMatchObject([
+      { messageKind: "received", messageId: rows[0].id, origin: "customer" },
+    ]);
+    expect(await getDb().select().from(cases)).toMatchObject([
+      { inbox: MAILBOX, status: "open" },
+    ]);
   });
 
   it("resumes mid-page from the saved link and offset", async () => {
