@@ -36,6 +36,11 @@ interface MailSelectionBarProps {
   trash: boolean;
   mailboxes: Mailbox[];
   assignees?: InboxAssignee[];
+  /**
+   * A selected message is of an inbox with support cases: owner and snooze
+   * belong to its case (docs/cases.md), so neither is offered here.
+   */
+  caseOwned?: boolean;
   onSeen: () => void;
   onStar: () => void;
   onArchive: () => void;
@@ -60,6 +65,7 @@ export default function MailSelectionBar({
   trash,
   mailboxes,
   assignees = [],
+  caseOwned = false,
   onSeen,
   onStar,
   onArchive,
@@ -140,25 +146,27 @@ export default function MailSelectionBar({
         {trash ? "Trash" : "Restore"}
       </button>
 
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <button type="button" disabled={busy} className={actionClass}>
-            <Clock3 size={12} />
-            Snooze
-          </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuItem onSelect={() => onSnooze(snoozeInHours(3))}>
-            In 3 hours
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => onSnooze(tomorrowAtEight())}>
-            Tomorrow at 08:00
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => onSnooze(nextMondayAtEight())}>
-            Next Monday at 08:00
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
+      {!caseOwned && (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button type="button" disabled={busy} className={actionClass}>
+              <Clock3 size={12} />
+              Snooze
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onSelect={() => onSnooze(snoozeInHours(3))}>
+              In 3 hours
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => onSnooze(tomorrowAtEight())}>
+              Tomorrow at 08:00
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => onSnooze(nextMondayAtEight())}>
+              Next Monday at 08:00
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
 
       {mailboxes.length > 0 && (
         <DropdownMenu>
@@ -184,29 +192,31 @@ export default function MailSelectionBar({
         </DropdownMenu>
       )}
 
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <button type="button" disabled={busy} className={actionClass}>
-            <UserRoundCheck size={12} />
-            Assign
-          </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuItem onSelect={() => onAssign(null)}>
-            Unassign
-          </DropdownMenuItem>
-          {assignees.map((user) => (
-            <DropdownMenuItem
-              key={user.id}
-              onSelect={() => onAssign(user.id)}
-              data-testid="mail-bulk-assign-option"
-              data-user-id={user.id}
-            >
-              {user.name || user.email}
+      {!caseOwned && (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button type="button" disabled={busy} className={actionClass}>
+              <UserRoundCheck size={12} />
+              Assign
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onSelect={() => onAssign(null)}>
+              Unassign
             </DropdownMenuItem>
-          ))}
-        </DropdownMenuContent>
-      </DropdownMenu>
+            {assignees.map((user) => (
+              <DropdownMenuItem
+                key={user.id}
+                onSelect={() => onAssign(user.id)}
+                data-testid="mail-bulk-assign-option"
+                data-user-id={user.id}
+              >
+                {user.name || user.email}
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
 
       {aiFile && (
         <button
