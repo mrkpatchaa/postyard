@@ -20,6 +20,7 @@ import {
 } from "./helpers";
 import { inboxPermissions } from "../db/inbox-permissions.schema";
 import { mailboxes } from "../db/mailboxes.schema";
+import { messageMailboxes } from "../db/message-mailboxes.schema";
 import { CORE_CAPABILITY, MAIL_CAPABILITY } from "../jmap/constants";
 import worker from "../index";
 import { acct, mbx, rid, sid, sys } from "./jmap-ids";
@@ -135,6 +136,58 @@ function countingD1(): { db: D1Database; queries: () => number } {
   return { db, queries: () => count };
 }
 
+/**
+ * One Email/set that gives every id these mailboxes, through the real
+ * worker. Expects all of them updated, and returns the D1 queries it took.
+ */
+async function setAllCounted(
+  apiKey: string,
+  userId: string,
+  ids: string[],
+  mailboxIds: Record<string, true>,
+): Promise<number> {
+  const counted = countingD1();
+  const response = await worker.fetch!(
+    new Request("http://localhost/jmap/api", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        using: [CORE_CAPABILITY, MAIL_CAPABILITY],
+        methodCalls: [
+          [
+            "Email/set",
+            {
+              accountId: acct(userId),
+              update: Object.fromEntries(ids.map((id) => [id, { mailboxIds }])),
+            },
+            "s",
+          ],
+        ],
+      }),
+    }) as any,
+    { ...env, DB: counted.db } as unknown as CloudflareBindings,
+    {
+      waitUntil: () => {},
+      passThroughOnException: () => {},
+      props: {},
+    } as unknown as ExecutionContext,
+  );
+  expect(response.status).toBe(200);
+  const body = (await response.json()) as {
+    methodResponses: [string, Record<string, any>, string][];
+  };
+  expect(body.methodResponses[0][0]).toBe("Email/set");
+  expect(body.methodResponses[0][1].notUpdated ?? null).toBeNull();
+  expect(Object.keys(body.methodResponses[0][1].updated)).toHaveLength(
+    ids.length,
+  );
+  expect(counted.queries()).toBeGreaterThan(0);
+  return counted.queries();
+}
+
 describe("JMAP Email/set", () => {
   beforeAll(async () => {
     await applyMigrations();
@@ -199,7 +252,7 @@ describe("JMAP Email/set", () => {
 
   it("moves a full set of messages to Junk and back within D1's query limit", async () => {
     const { userId, apiKey } = await seedReceived();
-    const ids: string[] = [];
+    const rawIds: string[] = [];
     for (let index = 0; index < 255; index += 1) {
       const id = `jmap-bulk-${String(index).padStart(3, "0")}`;
       await createTestEmail({
@@ -208,60 +261,64 @@ describe("JMAP Email/set", () => {
         recipient: MINE,
         messageId: `${id}@example.com`,
       });
-      ids.push(rid(id));
+      rawIds.push(id);
     }
-    ids.push(rid("jmap-write-email"));
+    rawIds.push("jmap-write-email");
+    const ids = rawIds.map((id) => rid(id));
 
     for (const role of ["junk", "inbox"] as const) {
-      const counted = countingD1();
-      const response = await worker.fetch!(
-        new Request("http://localhost/jmap/api", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            using: [CORE_CAPABILITY, MAIL_CAPABILITY],
-            methodCalls: [
-              [
-                "Email/set",
-                {
-                  accountId: acct(userId),
-                  update: Object.fromEntries(
-                    ids.map((id) => [
-                      id,
-                      { mailboxIds: { [sys(MINE, role)]: true } },
-                    ]),
-                  ),
-                },
-                "s",
-              ],
-            ],
-          }),
-        }) as any,
-        { ...env, DB: counted.db } as unknown as CloudflareBindings,
-        {
-          waitUntil: () => {},
-          passThroughOnException: () => {},
-          props: {},
-        } as unknown as ExecutionContext,
-      );
-      expect(response.status).toBe(200);
-      const body = (await response.json()) as {
-        methodResponses: [string, Record<string, any>, string][];
-      };
-      expect(body.methodResponses[0][0]).toBe("Email/set");
-      expect(body.methodResponses[0][1].notUpdated ?? null).toBeNull();
-      expect(Object.keys(body.methodResponses[0][1].updated)).toHaveLength(
-        ids.length,
-      );
-      expect(counted.queries()).toBeGreaterThan(0);
-      expect(counted.queries(), `${role}: D1 queries`).toBeLessThan(100);
+      const queries = await setAllCounted(apiKey, userId, ids, {
+        [sys(MINE, role)]: true,
+      });
+      expect(queries, `${role}: D1 queries`).toBeLessThan(100);
     }
 
-    const get = await emailGet(apiKey, userId, ids[0]);
+    let get = await emailGet(apiKey, userId, ids[0]);
     expect(get.list[0].mailboxIds).toEqual({ [sys(MINE, "inbox")]: true });
+
+    // Each message in folders of its own, all sent to the same one.
+    const folders = Array.from({ length: 12 }, (_, index) => ({
+      id: `jmap-bulk-folder-${index}`,
+      inbox: MINE,
+      name: `Bulk ${index}`,
+      role: null,
+      parentId: null,
+      sortOrder: index + 1,
+      createdBy: userId,
+      createdAt: 1,
+      updatedAt: 1,
+    }));
+    for (const folder of folders)
+      await getDb().insert(mailboxes).values(folder);
+    for (let start = 0; start < rawIds.length; start += 5) {
+      await getDb()
+        .insert(messageMailboxes)
+        .values(
+          rawIds.slice(start, start + 5).flatMap((id, offset) => {
+            const index = start + offset;
+            const own = [index % 12, (index * 5 + 3) % 12, (index >> 2) % 12];
+            return [...new Set(own.slice(0, 1 + (index % 3)))].map((n) => ({
+              messageKind: "received" as const,
+              messageId: id,
+              mailboxId: folders[n].id,
+              addedBy: userId,
+              addedAt: 1,
+            }));
+          }),
+        );
+    }
+    const target = {
+      [sys(MINE, "inbox")]: true,
+      [mbx("jmap-write-folder")]: true,
+    };
+    expect(
+      await setAllCounted(apiKey, userId, ids, target),
+      "folders: D1 queries",
+    ).toBeLessThan(100);
+    for (const id of [ids[0], ids[7], ids[255]]) {
+      get = await emailGet(apiKey, userId, id);
+      expect(get.list[0].mailboxIds).toEqual(target);
+    }
   });
 
   it("moves mail through system mailboxes and custom folders", async () => {

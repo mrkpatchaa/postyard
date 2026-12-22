@@ -344,6 +344,9 @@ interface MessageUpdatePlan {
   ref: MessageRef;
   /** Set when the message changes system mailbox (Inbox, Junk, Trash…). */
   systemState: Parameters<typeof setMailboxState>[4] | null;
+  inbox: string;
+  /** The custom folders asked for, sorted; `add` and `remove` lead there. */
+  folders: string[];
   add: string[];
   remove: string[];
   keywords: { seen?: boolean; starred?: boolean };
@@ -396,6 +399,8 @@ function planMessageUpdate(
   return {
     ref: message.ref,
     systemState: systemChanged ? systemState : null,
+    inbox: message.inbox.toLowerCase(),
+    folders: [...mailboxTarget.folders].sort(),
     add: setDifference(mailboxTarget.folders, currentFolders).sort(),
     remove: setDifference(currentFolders, mailboxTarget.folders).sort(),
     keywords,
@@ -419,64 +424,99 @@ async function applyMessageUpdates(
   plans: Map<string, MessageUpdatePlan>,
 ): Promise<Map<string, SetError>> {
   const failed = new Map<string, SetError>();
+  const refsOf = (ids: string[]) => ids.map((id) => plans.get(id)!.ref);
 
-  async function step<Change>(
-    changeOf: (plan: MessageUpdatePlan) => Change | null,
-    write: (refs: MessageRef[], change: Change) => Promise<unknown>,
+  /**
+   * Writes one change for these ids. The services check every ref before
+   * they write, so a refused group wrote nothing: it is halved until the
+   * message at fault is alone, which costs a few calls and not one per id.
+   */
+  async function writeGroup(
+    ids: string[],
+    write: (ids: string[]) => Promise<unknown>,
   ): Promise<void> {
-    const groups = new Map<string, { change: Change; ids: string[] }>();
-    for (const [id, plan] of plans) {
-      if (failed.has(id)) continue;
-      const change = changeOf(plan);
-      if (change === null) continue;
-      const key = JSON.stringify(change);
-      const group = groups.get(key);
-      if (group) group.ids.push(id);
-      else groups.set(key, { change, ids: [id] });
-    }
-    for (const { change, ids } of groups.values()) {
-      const refsOf = (list: string[]) => list.map((id) => plans.get(id)!.ref);
-      try {
-        await write(refsOf(ids), change);
-        continue;
-      } catch (error) {
-        if (!setErrorForService(error)) throw error;
-        // The services check every ref before they write, so nothing of
-        // the group was written. One by one, to name the message at fault.
-        if (ids.length === 1) {
-          failed.set(ids[0], setErrorForService(error)!);
-          continue;
-        }
+    try {
+      await write(ids);
+    } catch (error) {
+      const setError = setErrorForService(error);
+      if (!setError) throw error;
+      if (ids.length === 1) {
+        failed.set(ids[0], setError);
+        return;
       }
-      for (const id of ids) {
-        try {
-          await write(refsOf([id]), change);
-        } catch (error) {
-          const setError = setErrorForService(error);
-          if (!setError) throw error;
-          failed.set(id, setError);
-        }
-      }
+      const half = Math.ceil(ids.length / 2);
+      await writeGroup(ids.slice(0, half), write);
+      await writeGroup(ids.slice(half), write);
     }
   }
 
+  /**
+   * Groups the ids by `keyOf` (null: no change) and writes each group.
+   * `inOrder` keeps the request's order: only neighbours are grouped.
+   */
+  async function step(
+    keyOf: (plan: MessageUpdatePlan) => string | null,
+    write: (ids: string[]) => Promise<unknown>,
+    inOrder = false,
+  ): Promise<void> {
+    const groups: { key: string; ids: string[] }[] = [];
+    const byKey = new Map<string, { key: string; ids: string[] }>();
+    for (const [id, plan] of plans) {
+      if (failed.has(id)) continue;
+      const key = keyOf(plan);
+      if (key === null) continue;
+      const last = groups[groups.length - 1];
+      const group = inOrder
+        ? last?.key === key
+          ? last
+          : undefined
+        : byKey.get(key);
+      if (group) {
+        group.ids.push(id);
+        continue;
+      }
+      const created = { key, ids: [id] };
+      groups.push(created);
+      byKey.set(key, created);
+    }
+    for (const group of groups) await writeGroup(group.ids, write);
+  }
+
+  // In the request's order: a message that leaves Junk gets its support
+  // case here, and one that answers another must come after it.
   await step(
-    (plan) => plan.systemState,
-    (refs, state) => setMailboxState(db, allowed, userId, refs, state),
+    (plan) => (plan.systemState ? JSON.stringify(plan.systemState) : null),
+    (ids) =>
+      setMailboxState(
+        db,
+        allowed,
+        userId,
+        refsOf(ids),
+        plans.get(ids[0])!.systemState!,
+      ),
+    true,
   );
+  // By the folders asked for, not by what each message has to gain or lose
+  // to get there: adding a folder a message is in, or removing one it is
+  // not in, changes nothing, so messages that start from different folders
+  // still go together.
   await step(
     (plan) =>
       plan.add.length > 0 || plan.remove.length > 0
-        ? { add: plan.add, remove: plan.remove }
+        ? JSON.stringify([plan.inbox, plan.folders])
         : null,
-    (refs, change) => setMailboxMembership(db, allowed, userId, refs, change),
+    (ids) =>
+      setMailboxMembership(db, allowed, userId, refsOf(ids), {
+        add: plans.get(ids[0])!.folders,
+        remove: [...new Set(ids.flatMap((id) => plans.get(id)!.remove))].sort(),
+      }),
   );
   await step(
     (plan) =>
       plan.keywords.seen !== undefined || plan.keywords.starred !== undefined
-        ? plan.keywords
+        ? JSON.stringify([plan.keywords.seen, plan.keywords.starred])
         : null,
-    (refs, change) => setUserState(db, userId, refs, change),
+    (ids) => setUserState(db, userId, refsOf(ids), plans.get(ids[0])!.keywords),
   );
   return failed;
 }
