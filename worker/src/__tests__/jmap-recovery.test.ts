@@ -9,7 +9,8 @@ import {
   getDb,
 } from "./helpers";
 import { attachments } from "../db/attachments.schema";
-import { cases } from "../db/cases.schema";
+import { caseEvents, caseMessages, cases } from "../db/cases.schema";
+import { emails } from "../db/emails.schema";
 import { jmapDrafts } from "../db/jmap-drafts.schema";
 import { jmapMessageContent } from "../db/jmap-message-content.schema";
 import { jmapSubmissions } from "../db/jmap-submissions.schema";
@@ -186,9 +187,31 @@ describe("JMAP submission recovery", () => {
 
     const status = async () => (await getDb().select().from(cases))[0].status;
 
+    /** Runs the recovery, which must record the reply: how it joined. */
+    async function recovered() {
+      expect(await recoverClaimedSubmissions(getDb(), env, NOW)).toBe(1);
+      const [member] = await getDb()
+        .select()
+        .from(caseMessages)
+        .where(eq(caseMessages.messageId, "s1"));
+      expect(member).toMatchObject({
+        origin: "jmap",
+        statusAfterSend: "waiting",
+      });
+      expect(member.settledAt).not.toBeNull();
+      const replied = (await getDb().select().from(caseEvents)).filter(
+        (event) => event.type === "replied" && event.messageId === "s1",
+      );
+      expect(replied).toHaveLength(1);
+      return { revisionSeen: member.revisionSeen, replied: replied[0] };
+    }
+
     it("leaves the case waiting when nothing happened since", async () => {
       await seedReply();
-      await recoverClaimedSubmissions(getDb(), env, NOW);
+      expect(await recovered()).toMatchObject({
+        revisionSeen: 1,
+        replied: { fromValue: "open", toValue: "waiting" },
+      });
       expect(await status()).toBe("waiting");
     });
 
@@ -209,7 +232,31 @@ describe("JMAP submission recovery", () => {
         now: NOW - 60,
         autoResponse: false,
       });
-      await recoverClaimedSubmissions(getDb(), env, NOW);
+      expect(await recovered()).toMatchObject({
+        revisionSeen: null,
+        replied: { fromValue: "open", toValue: "open" },
+      });
+      expect(await status()).toBe("open");
+    });
+
+    it("changes nothing when the customer wrote since and that message was deleted", async () => {
+      await seedReply();
+      await createTestEmail({
+        id: "more-1",
+        personId: "p-alice",
+        recipient: INBOX,
+        messageId: "more-1@example.com",
+      });
+      await recordCaseInbound(getDb(), {
+        inbox: INBOX,
+        emailId: "more-1",
+        citedIds: ["orig-1@example.com"],
+        receivedAt: NOW - 60,
+        now: NOW - 60,
+        autoResponse: false,
+      });
+      await getDb().delete(emails).where(eq(emails.id, "more-1"));
+      expect(await recovered()).toMatchObject({ revisionSeen: null });
       expect(await status()).toBe("open");
     });
 
@@ -217,14 +264,17 @@ describe("JMAP submission recovery", () => {
       await seedReply();
       await laterReply("sent");
       expect(await status()).toBe("done");
-      await recoverClaimedSubmissions(getDb(), env, NOW);
+      expect(await recovered()).toMatchObject({
+        revisionSeen: 1,
+        replied: { fromValue: "done", toValue: "done" },
+      });
       expect(await status()).toBe("done");
     });
 
     it("leaves the status to a reply accepted after it and delivered later still", async () => {
       await seedReply();
       await laterReply("retrying");
-      await recoverClaimedSubmissions(getDb(), env, NOW);
+      await recovered();
       expect(await status()).toBe("waiting");
 
       await getDb()
@@ -232,6 +282,28 @@ describe("JMAP submission recovery", () => {
         .set({ status: "sent", sentAt: NOW })
         .where(eq(sentEmails.id, "later"));
       expect(await status()).toBe("done");
+    });
+
+    it("sets nothing from a Sent row written again after its first was deleted", async () => {
+      await seedReply();
+      // Accepted, its on-success step still owed, and its Sent row gone:
+      // nothing left says whether the send went out.
+      await getDb()
+        .update(jmapSubmissions)
+        .set({ attemptState: "accepted" })
+        .where(eq(jmapSubmissions.id, "e1"));
+      await getDb()
+        .update(outboxEmails)
+        .set({ status: "failed" })
+        .where(eq(outboxEmails.sentEmailId, "s1"));
+
+      expect(await applyPendingOnSuccess(getDb(), env, NOW)).toBe(1);
+      const [member] = await getDb()
+        .select()
+        .from(caseMessages)
+        .where(eq(caseMessages.messageId, "s1"));
+      expect(member).toMatchObject({ origin: "jmap", statusAfterSend: null });
+      expect(await status()).toBe("open");
     });
   });
 

@@ -398,6 +398,9 @@ function parseDateHeader(raw: string | undefined): number | null {
   return seconds > 0 ? seconds : null;
 }
 
+/** What a stored Sent row says about when its message was written. */
+type StoredCopy = { id: string; sentAt: number; createdAt: number };
+
 /**
  * Mirror one message from the mailbox's Sent folder onto the timeline.
  *
@@ -453,7 +456,7 @@ export async function mirrorSentMessage(
   //
   // Throws when the case cannot be written: the caller stops the run at
   // this message, and the next run finds the row stored and joins it.
-  const joinCase = async (sentEmailId: string): Promise<void> => {
+  const joinCase = async (stored: StoredCopy): Promise<void> => {
     if (!opts.cases || opts.historical) return;
     if (parsed.from.address.trim().toLowerCase() !== inbox) return;
     const citedIds = citedIdsOf(
@@ -461,11 +464,15 @@ export async function mirrorSentMessage(
       header(parsed.headers, "references"),
     );
     if (citedIds.length === 0) return;
-    // A clock ahead of ours must not put the reply after changes to come.
-    const writtenAt = Math.min(sentAt, now);
+    // When it was written: its Date, but never later than the moment its
+    // row was stored. Both are read from the row, so a join made at a later
+    // run gives the same time as the first would have: a message with no
+    // Date, or one from a clock ahead of ours, must not move past changes
+    // the case saw in between.
+    const writtenAt = Math.min(stored.sentAt, stored.createdAt);
     await db.run(
       caseReplyJoinSql({
-        sentEmailId,
+        sentEmailId: stored.id,
         fromAddress: inbox,
         answers: { citedIds },
         origin: "mailbox",
@@ -508,24 +515,39 @@ export async function mirrorSentMessage(
   // (`sender_identities.email` is its primary key), so no two accounts can
   // write `sent_emails` rows under the same `from_address`. Several inboxes
   // sharing one account does not change that.
-  const echo = await db
-    .select({ id: sentEmails.id, resendId: sentEmails.resendId })
-    .from(sentEmails)
-    .where(
-      and(
-        ids.provider === "gmail"
-          ? eq(sentEmails.gmailMessageId, ids.messageId)
-          : eq(sentEmails.outlookMessageId, ids.messageId),
-        eq(sentEmails.fromAddress, inbox),
-      ),
-    )
-    .limit(1);
+  const storedCopy = (): Promise<
+    (StoredCopy & { resendId: string | null })[]
+  > =>
+    db
+      .select({
+        id: sentEmails.id,
+        resendId: sentEmails.resendId,
+        sentAt: sentEmails.sentAt,
+        createdAt: sentEmails.createdAt,
+      })
+      .from(sentEmails)
+      .where(
+        and(
+          ids.provider === "gmail"
+            ? eq(sentEmails.gmailMessageId, ids.messageId)
+            : eq(sentEmails.outlookMessageId, ids.messageId),
+          eq(sentEmails.fromAddress, inbox),
+        ),
+      )
+      .limit(1);
+  // A copy stored by somebody else (the import reached the message before
+  // the live sync did, or a run that stored it could not record its case)
+  // still owes the case its reply. A row Postyard's own send wrote does
+  // not: it joined as it was sent, and it alone carries the provider's send
+  // id.
+  const joinStoredCopy = async (
+    copy: (StoredCopy & { resendId: string | null }) | undefined,
+  ): Promise<void> => {
+    if (copy && copy.resendId === null) await joinCase(copy);
+  };
+  const echo = await storedCopy();
   if (echo.length > 0) {
-    // A copy stored earlier (the import reached the message before the live
-    // sync did, or a run that stored it could not record its case) still
-    // owes the case its reply. A row Postyard's own send wrote does not: it
-    // joined as it was sent, and it alone carries the provider's send id.
-    if (echo[0].resendId === null) await joinCase(echo[0].id);
+    await joinStoredCopy(echo[0]);
     return false;
   }
 
@@ -536,7 +558,13 @@ export async function mirrorSentMessage(
   // insert below carries the same condition (`skipIfMessageIdStored`).
   if (ids.provider === "outlook" && parsed.messageId) {
     const ours = await db
-      .select({ id: sentEmails.id })
+      .select({
+        id: sentEmails.id,
+        resendId: sentEmails.resendId,
+        sentAt: sentEmails.sentAt,
+        createdAt: sentEmails.createdAt,
+        outlookMessageId: sentEmails.outlookMessageId,
+      })
       .from(sentEmails)
       .where(
         and(
@@ -545,7 +573,13 @@ export async function mirrorSentMessage(
         ),
       )
       .limit(1);
-    if (ours.length > 0) return false;
+    if (ours.length > 0) {
+      // This very message, stored by the import since the read above.
+      if (ours[0].outlookMessageId === ids.messageId) {
+        await joinStoredCopy(ours[0]);
+      }
+      return false;
+    }
   }
 
   // The counterparty of a SENT message is its RECIPIENT, not its sender —
@@ -622,6 +656,11 @@ export async function mirrorSentMessage(
     console.log(
       `${label} sync for ${inbox}: sent message ${gmailMessageId} is already on the timeline; not mirrored again.`,
     );
+    // Somebody stored it since the read at the top. If that was the import,
+    // its row has no case yet, and this run is the one that owes it.
+    if (stored && opts.cases && !opts.historical) {
+      await joinStoredCopy((await storedCopy())[0]);
+    }
     return false;
   }
 
@@ -629,7 +668,7 @@ export async function mirrorSentMessage(
   // be written; the failure is thrown once they have.
   let caseFailure: { error: unknown } | null = null;
   try {
-    await joinCase(stored.sentId);
+    await joinCase({ id: stored.sentId, sentAt, createdAt: now });
   } catch (error) {
     caseFailure = { error };
   }

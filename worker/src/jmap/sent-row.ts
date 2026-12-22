@@ -109,36 +109,52 @@ export function submissionCitedIds(message: SubmissionMessage): string[] {
  * The statement that puts a JMAP send in the support case of what it cites
  * (docs/cases.md), for the batch that writes its Sent row. Null when the
  * message cites nothing: it is not a reply.
- *
- * `seen` says what its sender saw of the case: the revision read before the
- * message went out, or `current` for a send being scheduled now. `accepted`
- * is for a row written later than the submission was accepted (recovery):
- * the case must not have changed since that time, and a reply accepted
- * after it keeps the status it set.
  */
 export function jmapCaseReplySql(
   row: typeof sentEmails.$inferInsert,
   message: SubmissionMessage,
   userId: string,
-  now: number,
-  seen: number | "current" | { accepted: number },
+  reply: {
+    /**
+     * When the submission was accepted: its claim, before the provider was
+     * called. Replies set the status in this order, so a row written after
+     * a slow send, or later still by a recovery, keeps its place.
+     */
+    acceptedAt: number;
+    /**
+     * What its sender saw of the case: the revision read before the message
+     * went out, or `current` for a send being scheduled now. A row written
+     * later than that (a recovery) has no such reading: `unless_changed`
+     * lets it set the status only if the case has not changed since the
+     * submission was accepted.
+     */
+    seen: number | "current" | "unless_changed";
+    /**
+     * False for a row written again after its first one was deleted: it
+     * joins the case and sets nothing. What the first row had set stands,
+     * and nothing here says whether that send was delivered.
+     */
+    setsStatus?: boolean;
+  },
 ): SQL | null {
   const citedIds = submissionCitedIds(message);
   if (citedIds.length === 0) return null;
-  const late = typeof seen === "object";
   return caseReplyJoinSql({
     sentEmailId: row.id,
     fromAddress: row.fromAddress,
     answers: { citedIds },
     origin: "jmap",
     actorUserId: userId,
-    statusAfterSend: statusAfterSend("jmap"),
-    revisionSeen: late ? "unless_changed" : seen,
-    acceptedAt: late ? seen.accepted : now,
+    statusAfterSend:
+      reply.setsStatus === false ? null : statusAfterSend("jmap"),
+    revisionSeen: reply.seen,
+    acceptedAt: reply.acceptedAt,
     // A recovered row is written long after its message went out; one still
     // scheduled keeps its release time.
     sentAt:
-      late && row.status !== "scheduled" ? seen.accepted : (row.sentAt ?? now),
+      reply.seen === "unless_changed" && row.status !== "scheduled"
+        ? reply.acceptedAt
+        : (row.sentAt ?? reply.acceptedAt),
   });
 }
 
@@ -180,6 +196,11 @@ export async function writeSentRow(
   now: number,
   /** From the held outbox row: the id the accepted message went out with. */
   deliveredId: string | null = null,
+  /**
+   * True when the submission's first Sent row was deleted and this one
+   * takes its place: it sets no support case's status.
+   */
+  replacesDeletedRow = false,
 ) {
   const [content] = await db
     .select()
@@ -238,8 +259,10 @@ export async function writeSentRow(
   const caseReply =
     status === "canceled"
       ? null
-      : jmapCaseReplySql(values, message, submission.userId, now, {
-          accepted: submission.createdAt,
+      : jmapCaseReplySql(values, message, submission.userId, {
+          acceptedAt: submission.createdAt,
+          seen: "unless_changed",
+          setsStatus: !replacesDeletedRow,
         });
   if (caseReply) await batchSql(db, [insert, caseReply]);
   else await insert;
@@ -287,12 +310,17 @@ export async function ensureSubmissionSentRow(
       : submission.attemptState === "releasing" && !outbox
         ? "scheduled"
         : "sent";
+  // The row that was deleted had joined its support case, and set it if it
+  // was delivered. This one joins again and sets nothing: `sent` above is
+  // what is left when nothing says otherwise, and a send that failed for
+  // good reads the same once its row is gone.
   await writeSentRow(
     db,
     submission,
     status,
     now,
     outbox?.deliveredMessageId ?? null,
+    true,
   );
   return true;
 }

@@ -357,6 +357,8 @@ async function recordAcceptedSubmission(
     content: JmapContentRow;
     message: SubmissionMessage;
     result: OutboxSendResult;
+    /** When the submission was claimed, before the provider was called. */
+    acceptedAt: number;
     /** The revision of the support case it answers, read before the send. */
     caseRevision: number | null;
   },
@@ -410,13 +412,10 @@ async function recordAcceptedSubmission(
   const caseReply =
     input.caseRevision === null
       ? null
-      : jmapCaseReplySql(
-          sentRow,
-          message,
-          input.userId,
-          now,
-          input.caseRevision,
-        );
+      : jmapCaseReplySql(sentRow, message, input.userId, {
+          acceptedAt: input.acceptedAt,
+          seen: input.caseRevision,
+        });
   await batchSql(db, caseReply ? [...statements, caseReply] : statements);
   try {
     await cancelSequencesForPerson(db, personId);
@@ -506,13 +505,10 @@ async function scheduleSubmission(
       sentAt: input.releaseAt,
       jmapReceivedAt: now,
     };
-    const caseReply = jmapCaseReplySql(
-      scheduledRow,
-      message,
-      input.userId,
-      now,
-      "current",
-    );
+    const caseReply = jmapCaseReplySql(scheduledRow, message, input.userId, {
+      acceptedAt: now,
+      seen: "current",
+    });
     const statements = [
       // `sent_at` is when it goes out (the web shows "Scheduled for"); the JMAP
       // Email's receivedAt is pinned to now, so the release can move sent_at.
@@ -897,6 +893,7 @@ async function createSubmission(
         content,
         message,
         result,
+        acceptedAt: now,
         caseRevision: answered?.revision ?? null,
       });
     } catch (error) {

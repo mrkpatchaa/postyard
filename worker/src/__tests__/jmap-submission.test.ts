@@ -20,6 +20,7 @@ import { sentEmails } from "../db/sent-emails.schema";
 import { suppressions } from "../db/suppressions.schema";
 import { NoopSender, PostmarkSender } from "../lib/email-sender";
 import { recordCaseInbound } from "../lib/cases/inbound";
+import { caseReplyJoinSql } from "../lib/cases/reply";
 import { attemptOutboxRow } from "../lib/outbox";
 import { submissionAttachmentLeaves } from "../lib/submit-message";
 import { parseDraftEmailId, parseRawBlobId } from "../jmap/public-ids";
@@ -945,6 +946,82 @@ describe("EmailSubmission/set create", () => {
     });
     const [theCase] = await getDb().select().from(cases);
     expect(theCase.status).toBe("waiting");
+  });
+
+  it("a reply keeps its place among replies by when it was accepted, however slow the send", async () => {
+    await getDb()
+      .update(senderIdentities)
+      .set({ casesSince: 1 })
+      .where(eq(senderIdentities.email, MINE));
+    await createTestPerson({ id: "p-bob", email: "bob@example.com" });
+    await createTestEmail({
+      id: "orig-1",
+      personId: "p-bob",
+      recipient: MINE,
+      subject: "Question",
+      messageId: "orig-1@example.com",
+    });
+    const now = Math.floor(Date.now() / 1000);
+    await recordCaseInbound(getDb(), {
+      inbox: MINE,
+      emailId: "orig-1",
+      citedIds: [],
+      receivedAt: now,
+      now,
+      autoResponse: false,
+    });
+
+    const { sender } = recordingSender();
+    const draft = await createDraft(userId, sender, {
+      subject: "Question",
+      inReplyTo: ["orig-1@example.com"],
+      references: ["orig-1@example.com"],
+    });
+    // While the provider takes its time, a teammate's reply is accepted and
+    // delivered, and resolves the case.
+    const send = sender.send.bind(sender);
+    sender.send = async (params) => {
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      const at = Math.floor(Date.now() / 1000);
+      await getDb().insert(sentEmails).values({
+        id: "later",
+        fromAddress: MINE,
+        toAddress: "bob@example.com",
+        subject: "Re: Question",
+        status: "sent",
+        sentAt: at,
+        createdAt: at,
+      });
+      await getDb().run(
+        caseReplyJoinSql({
+          sentEmailId: "later",
+          fromAddress: MINE,
+          answers: { kind: "received", id: "orig-1" },
+          origin: "web",
+          actorUserId: null,
+          statusAfterSend: "done",
+          revisionSeen: 1,
+          acceptedAt: at,
+          sentAt: at,
+        }),
+      );
+      return send(params);
+    };
+    const responses = await runJmap(
+      userId,
+      [submitCall(userId, draft.id)],
+      sender,
+    );
+    expect(submissionResult(responses).created.s1).toBeDefined();
+
+    const [sent] = await sentRowsFor(parseRawBlobId(draft.blobId)!);
+    const [member] = await getDb()
+      .select()
+      .from(caseMessages)
+      .where(eq(caseMessages.messageId, sent.id));
+    expect(member.settledAt).not.toBeNull();
+    const [theCase] = await getDb().select().from(cases);
+    expect(theCase.status).toBe("done");
   });
 
   it("keeps a reply's exact subject and threads it with the original", async () => {

@@ -647,6 +647,50 @@ describe("support cases: replies written in the mailbox", () => {
     expect(await membership("our-own")).toBeNull();
   });
 
+  it("gives a reply joined at a later run the time its row was stored", async () => {
+    // No Date header: the time of the run that stores it stands in.
+    const copy = { gmailId: "g-1", inReplyTo: "request@example.com" };
+    const stored = await mirrored({ ...copy, historical: true });
+    // Stored an hour ago; the customer wrote again half an hour ago.
+    const hourAgo = nowSeconds() - 3600;
+    await getDb()
+      .update(sentEmails)
+      .set({ sentAt: hourAgo, createdAt: hourAgo })
+      .where(eq(sentEmails.id, stored));
+    await deliverSynced(
+      { messageId: "more@example.com", inReplyTo: "request@example.com" },
+      1800,
+    );
+
+    expect(await sync(copy)).toBe(false);
+    expect(await membership(stored)).toMatchObject({
+      origin: "mailbox",
+      revisionSeen: null,
+    });
+    expect((await theCase()).status).toBe("open");
+  });
+
+  it("joins the row an import stored while the sync was storing its own", async () => {
+    // The import's insert lands between the sync's read and its insert.
+    await bindings.DB.exec(
+      "CREATE TRIGGER import_first BEFORE INSERT ON sent_emails WHEN NEW.gmail_message_id = 'g-1' AND NEW.id <> 'imported' BEGIN INSERT INTO sent_emails (id, from_address, to_address, subject, status, gmail_message_id, sent_at, created_at) VALUES ('imported', NEW.from_address, NEW.to_address, NEW.subject, 'sent', NEW.gmail_message_id, NEW.sent_at, NEW.created_at); END",
+    );
+    try {
+      expect(
+        await sync({
+          gmailId: "g-1",
+          inReplyTo: "request@example.com",
+          writtenAgo: 1200,
+        }),
+      ).toBe(false);
+    } finally {
+      await bindings.DB.exec("DROP TRIGGER import_first");
+    }
+    expect(await getDb().select().from(sentEmails)).toHaveLength(1);
+    expect(await membership("imported")).toMatchObject({ origin: "mailbox" });
+    expect((await theCase()).status).toBe("waiting");
+  });
+
   it("stops at a reply whose case cannot be written, and joins it at the next run", async () => {
     const copy = {
       gmailId: "g-1",

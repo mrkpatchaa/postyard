@@ -100,11 +100,23 @@ const casesOnSql = (inbox: SQL): SQL => sql`EXISTS (
   WHERE lower(trim(s.email)) = ${inbox} AND s.cases_since IS NOT NULL)`;
 
 /**
- * The case's revision, or NULL when it changed since `since`: customer mail
- * (`customerMailAt` is the column that says when), or a status set by hand,
- * a case started by hand or a separation.
+ * The case's revision, or NULL when it changed since `since`: a customer
+ * wrote, or somebody set its status by hand, started it by hand or
+ * separated it.
+ *
+ * For a reply written in the mailbox (`inMailbox`), customer mail counts
+ * from when it reached the mailbox, which is what its writer was looking
+ * at. Otherwise it counts from when Postyard recorded it, and the history
+ * is read as well: it still says the customer wrote when that message has
+ * been deleted since.
  */
-function revisionUnlessChangedSql(customerMailAt: SQL, since: number): SQL {
+function revisionUnlessChangedSql(since: number, inMailbox: boolean): SQL {
+  const customerMailAt = inMailbox
+    ? sql`newer.message_at`
+    : sql`newer.created_at`;
+  const customerWrote = inMailbox
+    ? sql`0`
+    : sql`changed.type = 'customer_replied'`;
   return sql`CASE WHEN EXISTS (
         SELECT 1 FROM case_messages newer
         WHERE newer.case_id = target.id
@@ -113,8 +125,9 @@ function revisionUnlessChangedSql(customerMailAt: SQL, since: number): SQL {
       OR EXISTS (
         SELECT 1 FROM case_events changed
         WHERE changed.case_id = target.id
-          AND changed.type IN ('created', 'status_changed', 'separated')
-          AND changed.origin <> 'customer'
+          AND (${customerWrote}
+            OR (changed.type IN ('created', 'status_changed', 'separated')
+              AND changed.origin <> 'customer'))
           AND changed.created_at >= ${since})
     THEN NULL ELSE target.revision END`;
 }
@@ -137,9 +150,9 @@ export function caseReplyJoinSql(reply: CaseReply): SQL {
     reply.revisionSeen === "current"
       ? sql`target.revision`
       : reply.revisionSeen === "unless_changed"
-        ? revisionUnlessChangedSql(sql`newer.created_at`, reply.acceptedAt)
+        ? revisionUnlessChangedSql(reply.acceptedAt, false)
         : reply.revisionSeen === "unless_changed_in_mailbox"
-          ? revisionUnlessChangedSql(sql`newer.message_at`, reply.acceptedAt)
+          ? revisionUnlessChangedSql(reply.acceptedAt, true)
           : sql`${reply.revisionSeen}`;
   return sql`
     INSERT INTO case_messages
