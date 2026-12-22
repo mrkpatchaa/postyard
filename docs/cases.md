@@ -135,7 +135,10 @@ decision. The hourly job decides what a crash left behind, about 25 messages
 a run, oldest first, and logs each message it puts in a case. Mail the
 inbox's junk policy would have filed, and could not, is not junk: it gets
 its case like any other. A rule's `assign` or `snooze` that ran while a
-message had no case yet is not applied when it gets one.
+message had no case yet is kept with that note, and goes to the case the
+message opens: the owner if they can still open the inbox, the snooze if its
+time has not passed. The case's history shows both as the rule's. A message
+that joins an existing case instead brings neither.
 
 A message that answers one still waiting for its case is not decided first:
 the waiting one gets its case, then the answer joins it. Mail joins the case

@@ -36,7 +36,16 @@ export type RuleEvaluationInput = RuleMessage & {
 export type RuleEvaluationResult = {
   markedSpam: boolean;
   snoozed: boolean;
+  /**
+   * What the rules asked for the message's support case, the last rule
+   * winning: for a message that has no case yet, the caller keeps it for
+   * the case the message opens (docs/cases.md).
+   */
+  caseWish: CaseWish;
 };
+
+/** An owner and a snooze a rule asked for; null where it asked for none. */
+export type CaseWish = { ownerId: string | null; snoozedUntil: number | null };
 
 export type RuleEvaluationRuntime = {
   env: CloudflareBindings;
@@ -277,7 +286,12 @@ export async function runMatchedRules(
   input: RuleEvaluationInput,
   runtime?: RuleEvaluationRuntime,
 ): Promise<RuleEvaluationResult> {
-  const result: RuleEvaluationResult = { markedSpam: false, snoozed: false };
+  const result: RuleEvaluationResult = {
+    markedSpam: false,
+    snoozed: false,
+    caseWish: { ownerId: null, snoozedUntil: null },
+  };
+  const now = input.now ?? Math.floor(Date.now() / 1000);
 
   for (const { rule, actions } of matched) {
     // What the rule's actions do (a send, a junk mark) is audited as the
@@ -285,6 +299,12 @@ export async function runMatchedRules(
     // it finishes later under waitUntil.
     await runWithAudit(ruleActor(rule), async () => {
       for (const action of actions) {
+        // Noted whether or not the action finds something to act on.
+        if (action.type === "assign") {
+          result.caseWish.ownerId = action.userId;
+        } else if (action.type === "snooze") {
+          result.caseWish.snoozedUntil = now + action.hours * 60 * 60;
+        }
         try {
           const actionResult = await runAction(
             db,

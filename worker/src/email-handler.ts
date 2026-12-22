@@ -31,6 +31,7 @@ import { citedIdsOf } from "./lib/messages/thread-key";
 import {
   isAutoResponse,
   oweCase,
+  oweCaseWithWish,
   recordCaseInbound,
 } from "./lib/cases/inbound";
 import { setSystemSpamState } from "./lib/messages/state";
@@ -42,6 +43,7 @@ import {
   runMatchedRules,
   filesAsJunk,
   selectMatchingRules,
+  type CaseWish,
   type MatchedRule,
 } from "./lib/rules/evaluate";
 import type { RuleMessage } from "./lib/rules/match";
@@ -442,6 +444,7 @@ export async function ingestParsedEmail(
   if (casesOn && !autoFiledSpam && !ruleFilesJunk) await recordCase();
 
   let ruleSnoozed = false;
+  let caseWish: CaseWish | null = null;
   if (!autoFiledSpam) {
     try {
       const ruleResult = await runMatchedRules(
@@ -458,6 +461,7 @@ export async function ingestParsedEmail(
       );
       autoFiledSpam ||= ruleResult.markedSpam;
       ruleSnoozed = ruleResult.snoozed;
+      caseWish = ruleResult.caseWish;
     } catch (error) {
       console.warn("Failed to run inbound rules:", error);
     }
@@ -466,7 +470,22 @@ export async function ingestParsedEmail(
   // Once the rules ran, what is still undecided and not junk gets its
   // case: a message a rule was to file as junk and did not, or a first call
   // that failed. Junk has no case and no pending one.
-  if (casesOn && !caseDecided && !autoFiledSpam) await recordCase();
+  // What a rule asked for its case meanwhile is kept with the pending row,
+  // for the case it opens, now or at the hourly repair.
+  if (casesOn && !caseDecided && !autoFiledSpam) {
+    if (caseWish && (caseWish.ownerId || caseWish.snoozedUntil)) {
+      try {
+        await oweCaseWithWish(db, emailId, now, caseWish);
+        casePending = true;
+      } catch (error) {
+        console.warn(
+          "Failed to keep a rule's owner or snooze for the case:",
+          error,
+        );
+      }
+    }
+    await recordCase();
+  }
 
   if (
     shouldEnqueueSuggestedReply({
