@@ -662,10 +662,7 @@ async function separate(
   // One junk mark's line does belong to the run: the one that put the case
   // back when mail left Junk, if no customer message outside Junk stays.
   // The mail it spoke for is then all leaving, and what stays is the case
-  // the junk mark had resolved. The restore then depends on that still
-  // being so when it is written (`restorable`), and its line names the
-  // newest customer message that stays, as a junk mark's does: taking that
-  // mail out of Junk later puts the case back (`junkCaseStatements`).
+  // the junk mark had resolved.
   const recent = await db.all<{
     id: number;
     type: string;
@@ -680,7 +677,6 @@ async function separate(
   const newestEvent = recent[0]?.id ?? null;
   let before: string | null = null;
   let run = 0;
-  let onlyJunkStays = false;
   for (const event of recent) {
     if (
       !old.outside &&
@@ -690,7 +686,6 @@ async function separate(
     ) {
       run++;
       before = event.from_value;
-      onlyJunkStays = true;
       continue;
     }
     if (
@@ -706,17 +701,45 @@ async function separate(
     if (event.type === "created") before = null;
     else if (STATUS_LINES.has(event.type)) before = event.from_value;
   }
-  const restoreTo: CaseStatus | null =
-    old.status === "open" &&
-    run < recent.length &&
-    (before === "waiting" || before === "done")
-      ? (before as CaseStatus)
-      : null;
+  // "Done" before the run may be a junk mark's doing: the line that said so
+  // names a message. Whether that still holds depends on the mail that
+  // stays, not on the history.
+  // - Customer mail outside Junk stays (it left Junk while the case was
+  //   open for the moved mail): the mark's resolution is over, and the case
+  //   goes back to what it was before the mark.
+  // - None stays: the case is resolved again, with a line that names the
+  //   newest customer message left in Junk, as the mark's did. Taking that
+  //   mail out of Junk later puts the case back (`junkCaseStatements`).
+  const said = recent
+    .slice(run)
+    .find(
+      (event) =>
+        event.type === "created" ||
+        event.type === "status_changed" ||
+        event.type === "customer_replied" ||
+        (event.type === "replied" && event.to_value !== event.from_value),
+    );
+  const byJunkMark =
+    before === "done" &&
+    said?.type === "status_changed" &&
+    said.to_value === "done" &&
+    said.message_id !== null;
+  let restoreTo: CaseStatus | null = null;
+  let leftToJunk = false;
+  if (old.status === "open" && run < recent.length) {
+    if (byJunkMark && old.outside) {
+      restoreTo = said?.from_value === "waiting" ? "waiting" : null;
+    } else if (before === "waiting" || before === "done") {
+      restoreTo = before;
+      leftToJunk = byJunkMark;
+    }
+  }
 
   const who = caseActor();
   // The first statement checks that the case is as it was read, with every
-  // chosen message in it and a received one staying. The others apply only
-  // if it did: the new case exists.
+  // chosen message in it, a received one staying, and the mail that stays
+  // on the same side of Junk (a junk mark on it need not change the case).
+  // The others apply only if it did: the new case exists.
   const intact = sql`c.revision = ${old.revision}
     AND (SELECT MAX(ev.id) FROM case_events ev WHERE ev.case_id = c.id)
         IS ${newestEvent}
@@ -729,12 +752,11 @@ async function separate(
       WHERE cm.case_id = c.id AND cm.message_kind = 'received'
         AND cm.message_kind || ':' || cm.message_id
             NOT IN ${jsonList(moved)})
+    AND EXISTS (${stayingOutsideJunk}) = ${old.outside}
     AND ${casesOnSql(sql`c.inbox`)}`;
   const made = sql`EXISTS (SELECT 1 FROM cases WHERE id = ${caseId})`;
-  // When the earlier status is restored. True before and after the move.
-  const restorable = onlyJunkStays
-    ? sql`c.status = 'open' AND NOT EXISTS (${stayingOutsideJunk})`
-    : sql`c.status = 'open'`;
+  // When the earlier status is restored.
+  const restorable = sql`c.status = 'open'`;
   const movedMessages = sql`
     FROM case_messages cm
     WHERE cm.case_id = ${from}
@@ -769,7 +791,7 @@ async function separate(
   ];
   if (restoreTo) {
     // Read before the messages move: the moved ones are still in the case.
-    const leftInJunk = onlyJunkStays
+    const leftInJunk = leftToJunk
       ? sql`(SELECT cm.message_id FROM case_messages cm
              WHERE cm.case_id = c.id AND cm.message_kind = 'received'
                AND cm.origin = 'customer'

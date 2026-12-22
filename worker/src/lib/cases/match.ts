@@ -44,9 +44,13 @@ export function citedLinkSql(
 /**
  * The nearest received message `citedIds` names in `inbox` whose own case is
  * still to be decided (`case_pending`), as its `emails.id`; NULL when none
- * is. `except` holds the message being decided and those waiting on it. A
+ * is. `except` holds the message being decided and those waiting on it.
+ *
+ * Only one cited nearer than the message `citedCaseSql` matches counts: a
+ * message joins the case of the nearest message it cites, so a nearer one
+ * that waits is decided first, and one farther away changes nothing. A
  * message decided before the one it answers would get a case of its own,
- * and so would the other.
+ * or the case of an older message, and the other might get another.
  */
 export function citedPendingSql(
   inbox: string,
@@ -63,6 +67,7 @@ export function citedPendingSql(
      AND e.recipient = ${box}
     CROSS JOIN case_pending q ON q.email_id = e.id
     WHERE e.id NOT IN (SELECT value FROM json_each(${JSON.stringify(except)}))
+      AND c.key < COALESCE(${citedSql<number>(inbox, citedIds, "pos")}, ${MAX_CITED})
     ORDER BY c.key
     LIMIT 1)`;
 }
@@ -70,7 +75,7 @@ export function citedPendingSql(
 function citedSql<T>(
   inbox: string,
   citedIds: string[],
-  column: "case_id" | "link",
+  column: "case_id" | "link" | "pos",
 ): SQL<T | null> {
   const cited = citedIds.slice(0, MAX_CITED).map(bareMessageId);
   if (cited.length === 0) return sql<null>`NULL`;

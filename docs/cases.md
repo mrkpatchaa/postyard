@@ -102,21 +102,27 @@ really changes sides: a mail client that archives a message says "not junk"
 with it, and that changes no case. Taking out of Junk a message that never
 got a case opens one, if the message was received since cases were turned on
 and was not brought in by an import. When many leave Junk at once, the
-oldest 25 get their case at once and the hourly job decides the rest, 25 a
-run, oldest first. A call that marks more than about 400 messages writes
+oldest 25 get their case at once and the hourly job decides the rest, about
+25 a run, oldest first. A call that marks more than about 400 messages writes
 them in lots; each lot changes its messages and their cases together.
 
 **A failure never loses a request.** A message of an inbox with cases is
 stored with a note that its case is still to be decided, removed with the
-decision. The hourly job decides what a crash left behind, 25 messages a run,
-oldest first, and logs each message it puts in a case.
+decision. The hourly job decides what a crash left behind, about 25 messages
+a run, oldest first, and logs each message it puts in a case. Mail the
+inbox's junk policy would have filed, and could not, is not junk: it gets
+its case like any other. A rule's `assign` or `snooze` that ran while a
+message had no case yet is not applied when it gets one.
 
 A message that answers one still waiting for its case is not decided first:
-the waiting one gets its case, then the answer joins it. That goes three
-messages back. An answer at the end of a longer chain of waiting mail waits
-with it for the hourly job. A message the hourly job has failed to decide
-three times stops waiting for the one it answers and is decided alone, so
-mail that cannot be decided never keeps other mail without a case.
+the waiting one gets its case, then the answer joins it. Mail joins the case
+of the nearest message it cites, so a waiting message comes first when it is
+nearer than any cited message that has a case. That goes three messages
+back. An answer at the end of a longer chain of waiting mail waits with it
+for the hourly job, and so does one that still cites a waiting message after
+the first was decided. A message the hourly job has failed to decide three
+times stops waiting for the one it answers and is decided alone, so mail
+that cannot be decided never keeps other mail without a case.
 
 ## Replies
 
@@ -192,11 +198,14 @@ In an inbox with cases, the case holds the only owner and snooze.
   the message is being moved. If the first case was Open only because a
   moved message had reopened it, and nothing was done to it since (a reply
   that stays, a status set by hand or by a junk mark), it goes back to the
-  status it had. So does a case that a junk mark had resolved and that was
-  Open again only for mail taken out of Junk, when no customer message
-  outside Junk stays in it; taking its mail out of Junk later opens it
-  again. The history lines stay where they were written; the first case
-  gets a line that names the new one.
+  status it had. A resolution that a junk mark had made counts only while
+  the customer mail that stays is in Junk: the case is then resolved again,
+  also when it was Open only for mail taken out of Junk, and taking its
+  mail out of Junk later opens it. If that mail has left Junk meanwhile,
+  the case goes back to what it was before the mark. A junk mark on the
+  mail that stays, made while the messages are being moved, refuses the
+  move (`409`). The history lines stay where they were written; the first
+  case gets a line that names the new one.
 - **Received messages that are in no case** get one: how a team brings in
   mail from before cases were turned on. Not for a message in Junk: take it
   out first.

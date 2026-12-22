@@ -13,6 +13,7 @@ import { rules } from "../db/rules.schema";
 import { senderIdentities } from "../db/sender-identities.schema";
 import { userActor } from "../lib/audit/actors";
 import { runWithAudit } from "../lib/audit/context";
+import { startCase } from "../lib/cases/actions";
 import { recordCaseInbound } from "../lib/cases/inbound";
 import { listCases } from "../lib/cases/query";
 import { snoozeConversations } from "../lib/messages/conversation-state";
@@ -1241,6 +1242,97 @@ describe("support cases: the API", () => {
         status: "open",
         messageCount: 1,
       });
+    });
+
+    it("leaves a request to its side of Junk when the reply that reopened its case moves out", async () => {
+      // The request is in Junk when its reply moves: resolved again, until
+      // it leaves Junk.
+      await deliver({ messageId: "request@example.com" });
+      const first = await idOf("request@example.com");
+      await junk("request@example.com", true);
+      await deliver({
+        messageId: "more@example.com",
+        inReplyTo: "request@example.com",
+      });
+      expect(await read(first)).toMatchObject({ status: "open" });
+      const started = await jane("POST", "/api/cases", {
+        messages: [await ref("more@example.com")],
+      });
+      expect(started.status).toBe(201);
+      expect(await read(first)).toMatchObject({ status: "done" });
+      await junk("request@example.com", false);
+      expect(await read(first)).toMatchObject({ status: "open" });
+
+      // The request is out of Junk again when its reply moves: it is still
+      // owed an answer.
+      await deliver({
+        messageId: "other@example.com",
+        from: "bob@example.com",
+      });
+      const second = await idOf("other@example.com");
+      await junk("other@example.com", true);
+      await deliver({
+        messageId: "other-more@example.com",
+        from: "bob@example.com",
+        inReplyTo: "other@example.com",
+      });
+      await junk("other@example.com", false);
+      const moved = await jane("POST", "/api/cases", {
+        messages: [await ref("other-more@example.com")],
+      });
+      expect(moved.status).toBe(201);
+      expect(await read(second)).toMatchObject({
+        status: "open",
+        messageCount: 1,
+      });
+    });
+
+    it("refuses a separation when the mail that stays was filed as junk as it was read", async () => {
+      await deliver({ messageId: "request@example.com" });
+      await deliver({
+        messageId: "more@example.com",
+        inReplyTo: "request@example.com",
+      });
+      const first = await idOf("request@example.com");
+      const both = [
+        await ref("request@example.com"),
+        await ref("more@example.com"),
+      ];
+      for (const spam of [true, false]) {
+        await jane("POST", "/api/messages/mailbox-state", { refs: both, spam });
+      }
+      expect(await read(first)).toMatchObject({ status: "open" });
+
+      // The junk mark lands after the separation read which mail stays
+      // outside Junk. The reply is still outside, so the mark changes
+      // nothing of the case by itself.
+      let marked = false;
+      const db = new Proxy(getDb(), {
+        get(target, prop) {
+          const value = Reflect.get(target, prop, target);
+          if (typeof value !== "function") return value;
+          if (prop !== "all") return value.bind(target);
+          return async (...args: unknown[]) => {
+            const rows = (await value.apply(target, args)) as object[];
+            if (!marked && rows[0] && "outside" in rows[0]) {
+              marked = true;
+              await junk("request@example.com", true);
+            }
+            return rows;
+          };
+        },
+      });
+      const started = runWithAudit(userActor(JANE), () =>
+        startCase(
+          db,
+          { isAdmin: true },
+          [{ kind: "received", id: both[1]!.slice("received:".length) }],
+          nowSeconds(),
+        ),
+      );
+      await expect(started).rejects.toBeInstanceOf(MessageStateConflictError);
+      expect(marked).toBe(true);
+      expect(await idOf("more@example.com")).toBe(first);
     });
 
     it("changes a case only with the batch that writes its message's mark", async () => {
