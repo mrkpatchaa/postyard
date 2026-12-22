@@ -53,6 +53,7 @@ import { itemTitle } from "@/hooks/useMailList";
 import ReplyComposer from "@/components/ReplyComposer";
 import DeliveryProblemBadge from "@/components/DeliveryProblemBadge";
 import InjectionChip from "@/components/InjectionChip";
+import CaseLabel from "@/components/cases/CaseLabel";
 import EmailHtmlModal from "@/components/EmailHtmlModal";
 import ImageAttachments, {
   splitAttachments,
@@ -279,6 +280,10 @@ function MessageCard({
                     <InjectionChip verdict={email.injectionVerdict} />
                   </span>
                 )}
+                <CaseLabel
+                  messageRef={`${email.type}:${email.id}`}
+                  className="ml-1"
+                />
               </div>
               <div className="truncate text-xs text-text-secondary">
                 to {isSent ? to || "—" : `${to ?? "me"}`}

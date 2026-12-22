@@ -28,8 +28,6 @@ export default function CaseLabel({
   className = "",
 }: CaseLabelProps) {
   const found = useCaseOfMessage(messageRef);
-  const navigate = useNavigate();
-  const [starting, setStarting] = useState(false);
 
   if (found) {
     return (
@@ -47,6 +45,19 @@ export default function CaseLabel({
   }
 
   if (found !== null || !offerStart) return null;
+  return <StartCase messageRef={messageRef} className={className} />;
+}
+
+/** Apart, so that a message without a label needs no router around it. */
+function StartCase({
+  messageRef,
+  className,
+}: {
+  messageRef: string;
+  className: string;
+}) {
+  const navigate = useNavigate();
+  const [starting, setStarting] = useState(false);
 
   async function start() {
     setStarting(true);

@@ -23,6 +23,7 @@ import FolderSettingsDialog from "./FolderSettingsDialog";
 import { FOLDER_COLOR_CLASSES } from "./folder-colors";
 import { showToast } from "@/lib/toast";
 import type { SystemFolder } from "@/hooks/useMailMessages";
+import { useCaseInboxes } from "@/hooks/useCaseCounts";
 
 export const SYSTEM_FOLDERS: Array<{
   id: SystemFolder;
@@ -39,6 +40,12 @@ export const SYSTEM_FOLDERS: Array<{
   { id: "junk", label: "Junk", icon: TriangleAlert },
   { id: "trash", label: "Trash", icon: Trash2 },
 ];
+
+/**
+ * In an inbox with support cases, owner and snooze belong to a case: these
+ * two lists are the Cases page's "Mine" and "Snoozed" (docs/cases.md).
+ */
+const CASE_OWNED_FOLDERS = new Set<SystemFolder>(["assigned", "snoozed"]);
 
 interface FolderRow {
   mailbox: Mailbox;
@@ -169,6 +176,8 @@ export default function MailFolderRail({
     }
   }
 
+  const usesCases = useCaseInboxes().has(inbox.trim().toLowerCase());
+
   return (
     <aside
       className={`${visible ? "flex" : "hidden"} w-full shrink-0 flex-col border-r border-border bg-bg-subtle md:flex md:w-56`}
@@ -201,7 +210,9 @@ export default function MailFolderRail({
       </div>
 
       <nav className="min-h-0 flex-1 overflow-y-auto p-2">
-        {SYSTEM_FOLDERS.map((entry) => {
+        {SYSTEM_FOLDERS.filter(
+          (entry) => !usesCases || !CASE_OWNED_FOLDERS.has(entry.id),
+        ).map((entry) => {
           const Icon = entry.icon;
           const active = !mailboxId && systemFolder === entry.id;
           return (
