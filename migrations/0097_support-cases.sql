@@ -33,7 +33,7 @@ CREATE TABLE `case_messages` (
 );
 --> statement-breakpoint
 CREATE UNIQUE INDEX `case_messages_message_unique` ON `case_messages` (`message_kind`,`message_id`);--> statement-breakpoint
-CREATE INDEX `case_messages_case_idx` ON `case_messages` (`case_id`);--> statement-breakpoint
+CREATE INDEX `case_messages_case_idx` ON `case_messages` (`case_id`,`message_at`);--> statement-breakpoint
 CREATE TABLE `case_pending` (
 	`email_id` text PRIMARY KEY NOT NULL,
 	`tries` integer DEFAULT 0 NOT NULL,

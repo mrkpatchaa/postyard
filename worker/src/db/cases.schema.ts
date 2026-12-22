@@ -119,7 +119,7 @@ export const caseMessages = sqliteTable(
       table.messageKind,
       table.messageId,
     ),
-    index("case_messages_case_idx").on(table.caseId),
+    index("case_messages_case_idx").on(table.caseId, table.messageAt),
   ],
 );
 
@@ -162,7 +162,7 @@ export const casePending = sqliteTable("case_pending", {
   emailId: text("email_id")
     .primaryKey()
     .references(() => emails.id, { onDelete: "cascade" }),
-  /** Repair attempts that failed; the repair takes the least tried first. */
+  /** Repair attempts that failed; each moves the message back in the queue. */
   tries: integer("tries").notNull().default(0),
   createdAt: integer("created_at").notNull(),
 });

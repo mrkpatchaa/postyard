@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "0fd0eae8-5185-4854-a4fc-823e47d03704",
+  "id": "a4e6819e-82a0-4f04-b339-c861f6f8774d",
   "prevId": "039bd7a6-f310-43c5-a752-4ca1eab381b6",
   "tables": {
     "accounts": {
@@ -5823,7 +5823,8 @@
         "case_messages_case_idx": {
           "name": "case_messages_case_idx",
           "columns": [
-            "case_id"
+            "case_id",
+            "message_at"
           ],
           "isUnique": false
         }

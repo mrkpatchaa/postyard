@@ -17,6 +17,7 @@ import { senderIdentities } from "../db/sender-identities.schema";
 import { handleEmail, ingestParsedEmail } from "../email-handler";
 import {
   isAutoResponse,
+  oweStoredMessageCase,
   recordCaseInbound,
   repairMissingCases,
 } from "../lib/cases/inbound";
@@ -114,18 +115,21 @@ async function deliver(mail: Mail) {
   await settle();
 }
 
-/** Stores old mail the way a mailbox backfill does. */
-async function deliverHistorical(mail: Mail, receivedAt: number) {
+/** Stores old mail the way a mailbox backfill does. Returns it parsed. */
+async function deliverHistorical(
+  mail: Mail,
+  receivedAt: number,
+  gmailMessageId?: string,
+) {
   const { bytes, from, to } = rawMail(mail);
   const { ctx, settle } = executionContext();
-  await ingestParsedEmail(
-    getDb(),
-    await parseRawEmail(bytes, { from, to }),
-    bindings,
-    ctx,
-    { historical: { receivedAt } },
-  );
+  const parsed = await parseRawEmail(bytes, { from, to });
+  await ingestParsedEmail(getDb(), parsed, bindings, ctx, {
+    historical: { receivedAt },
+    ...(gmailMessageId ? { gmailMessageId } : {}),
+  });
   await settle();
+  return parsed;
 }
 
 /** The case a received message is in, with how it joined. */
@@ -242,7 +246,7 @@ describe("support cases: received mail", () => {
       status: "open",
       assignedUserId: userId,
       snoozedUntil: null,
-      // Once, although the handler records the case before and after the rules.
+      // Once for the one message.
       revision: 2,
     });
     expect(current.statusChangedAt).toBeGreaterThan(100);
@@ -407,7 +411,12 @@ describe("support cases: received mail", () => {
       isAutoResponse({ "Auto-Submitted": "auto-replied (vacation)" }),
     ).toBe(true);
     expect(isAutoResponse({ "Return-Path": "<> (bounce)" })).toBe(true);
+    expect(
+      isAutoResponse({ "Auto-Submitted": "auto-replied (out \\) of office)" }),
+    ).toBe(true);
     expect(isAutoResponse({ "Auto-Submitted": "auto-generated" })).toBe(false);
+    // An empty header says nothing either way.
+    expect(isAutoResponse({ "X-Autoreply": "" })).toBe(false);
   });
 
   it("gives no case to a message that is gone or filed as junk by the time it is recorded", async () => {
@@ -568,6 +577,92 @@ describe("support cases: deleted mail", () => {
   });
 });
 
+describe("support cases: live mail a mailbox import stored first", () => {
+  beforeAll(applyMigrations);
+  beforeEach(cleanDb);
+
+  /** Stores a message as the import does, then meets it as the live sync does. */
+  async function importedThenSeenLive(
+    mail: Mail,
+    options: { receivedAt?: number; seenAs?: string } = {},
+  ) {
+    const gmailId = `g-${mail.messageId}`;
+    const parsed = await deliverHistorical(
+      mail,
+      options.receivedAt ?? nowSeconds() - 60,
+      gmailId,
+    );
+    const seen = () =>
+      emailIdOf(mail.messageId).then((emailId) =>
+        oweStoredMessageCase(getDb(), {
+          emailId,
+          inbox: INBOX,
+          provider: { kind: "gmail", id: options.seenAs ?? gmailId },
+          parsed,
+          now: nowSeconds(),
+        }),
+      );
+    await seen();
+    return seen;
+  }
+
+  it("gets its case, unless it is not owed one or the inbox would file it as junk", async () => {
+    await inbox(INBOX, { casesSince: 1000, spamThreshold: 5 });
+    const one = { cases: 1, messages: 1, events: 1, pending: 0 };
+
+    const seenAgain = await importedThenSeenLive({
+      messageId: "request@example.com",
+    });
+    expect((await caseOf("request@example.com"))!.case).toMatchObject({
+      status: "open",
+      revision: 1,
+    });
+    expect(await counts()).toEqual(one);
+    await seenAgain();
+    expect(await counts()).toEqual(one);
+
+    // Over the inbox's spam threshold, which history is not held to.
+    await importedThenSeenLive({
+      messageId: "spam@example.com",
+      headers: ["X-Spam-Score: 9"],
+    });
+    // Received before cases were turned on.
+    await importedThenSeenLive(
+      { messageId: "old@example.com" },
+      { receivedAt: 500 },
+    );
+    // Stored from elsewhere under the same Message-ID: not the mailbox's.
+    await importedThenSeenLive(
+      { messageId: "elsewhere@example.com" },
+      { seenAs: "g-another-message" },
+    );
+    // A rule would file it as junk.
+    const now = nowSeconds();
+    await getDb()
+      .insert(rules)
+      .values({
+        id: "junk-rule",
+        name: "junk-rule",
+        inbox: INBOX,
+        trigger: "message.received",
+        conditions: [],
+        actions: [{ type: "mark_spam" }],
+        position: 0,
+        stopProcessing: 0,
+        enabled: 1,
+        matchCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+    await importedThenSeenLive({ messageId: "ruled@example.com" });
+
+    expect(await storedMail()).toBe(5);
+    expect(await counts()).toEqual(one);
+    // The case is decided without the rule running: nothing is filed.
+    expect(await getDb().select().from(mailboxMessageState)).toHaveLength(0);
+  });
+});
+
 describe("support cases: hourly repair", () => {
   beforeAll(applyMigrations);
   beforeEach(cleanDb);
@@ -663,5 +758,38 @@ describe("support cases: hourly repair", () => {
     // Ten minutes on, the message that was still in flight has its case.
     expect(await repairMissingCases(getDb(), now + 600)).toBe(1);
     expect(await counts()).toMatchObject({ cases: 2, messages: 3, pending: 0 });
+  });
+
+  it("does not leave a message that failed once behind newer mail", async () => {
+    const now = nowSeconds();
+    await inbox(INBOX);
+    const waiting = async (id: string, createdAt: number, tries = 0) => {
+      await getDb()
+        .insert(emails)
+        .values({
+          id,
+          personId: "p1",
+          recipient: INBOX,
+          subject: id,
+          rawHeaders: "{}",
+          messageId: `<${id}@example.com>`,
+          receivedAt: createdAt,
+          createdAt,
+        });
+      await getDb()
+        .insert(casePending)
+        .values({ emailId: id, createdAt, tries });
+    };
+    await waiting("failed-once", now - 3 * 3600, 1);
+    // A full run's worth of newer mail that has not been tried yet.
+    for (let i = 0; i < 25; i++) await waiting(`newer-${i}`, now - 1200 - i);
+
+    expect(await repairMissingCases(getDb(), now)).toBe(25);
+
+    const members = await getDb()
+      .select({ messageId: caseMessages.messageId })
+      .from(caseMessages);
+    expect(members.map((row) => row.messageId)).toContain("failed-once");
+    expect(await counts()).toMatchObject({ cases: 25, pending: 1 });
   });
 });

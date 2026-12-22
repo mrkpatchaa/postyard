@@ -1,6 +1,6 @@
 {
-  "id": "300971aa-e32f-4a49-b140-7505d5e379e3",
-  "prevId": "0fd0eae8-5185-4854-a4fc-823e47d03704",
+  "id": "c774ce7a-e43a-4f29-b04b-954d774adfc7",
+  "prevId": "a4e6819e-82a0-4f04-b339-c861f6f8774d",
   "version": "6",
   "dialect": "sqlite",
   "tables": {
@@ -5823,7 +5823,8 @@
         "case_messages_case_idx": {
           "name": "case_messages_case_idx",
           "columns": [
-            "case_id"
+            "case_id",
+            "message_at"
           ],
           "isUnique": false
         }

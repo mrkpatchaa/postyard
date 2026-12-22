@@ -1,7 +1,9 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { nanoid } from "nanoid";
+import type { ParsedEmail } from "../email-parser";
 import { citedIdsOf } from "../messages/thread-key";
+import { selectMatchingRules } from "../rules/evaluate";
 import { batchSql } from "./batch";
 import { citedCaseSql } from "./match";
 
@@ -21,7 +23,8 @@ function headerValue(
 /** A header's value in lowercase, without its RFC 5322 comments. */
 function bare(value: string | undefined): string | undefined {
   if (value === undefined) return undefined;
-  let text = value;
+  // A quoted pair (`\(`) is not a parenthesis.
+  let text = value.replace(/\\./g, "");
   // Comments nest; a few passes strip any real one.
   for (let pass = 0; pass < 4; pass++) {
     const next = text.replace(/\([^()]*\)/g, " ");
@@ -31,8 +34,11 @@ function bare(value: string | undefined): string | undefined {
   return text.trim().toLowerCase();
 }
 
-/** Values of `X-Autoreply` and `X-Autorespond` that say "not automatic". */
-const NOT_AUTOMATIC = new Set(["no", "false", "0", "off"]);
+/**
+ * Values of `X-Autoreply` and `X-Autorespond` that do not say "automatic":
+ * an explicit no, or nothing at all.
+ */
+const NOT_AUTOMATIC = new Set(["", "no", "false", "0", "off"]);
 
 /**
  * True for mail a machine sent in answer to another message: an
@@ -259,7 +265,16 @@ type PendingRow = {
   cases_on: number | null;
 };
 
-/** The waiting messages `where` selects, with what deciding one needs. */
+/**
+ * How far back in the queue one failed attempt puts a message. Sorting by
+ * failures first would leave it behind every newer message for ever.
+ */
+const RETRY_DELAY_SECONDS = 60 * 60;
+
+/**
+ * The waiting messages `where` selects, oldest first, with what deciding one
+ * needs.
+ */
 function pendingRows(db: Db, where: SQL, limit: number): Promise<PendingRow[]> {
   return db.all<PendingRow>(sql`
     SELECT e.id, e.recipient AS inbox, e.in_reply_to, e.references_header,
@@ -271,7 +286,7 @@ function pendingRows(db: Db, where: SQL, limit: number): Promise<PendingRow[]> {
     JOIN emails e ON e.id = q.email_id
     LEFT JOIN people p ON p.id = e.person_id
     WHERE ${where}
-    ORDER BY q.tries, q.created_at, q.email_id
+    ORDER BY q.created_at + q.tries * ${RETRY_DELAY_SECONDS}, q.email_id
     LIMIT ${limit}`);
 }
 
@@ -302,37 +317,100 @@ async function decidePending(
   });
 }
 
+/** Live mail a mailbox sync found already stored. */
+export interface StoredLiveMail {
+  /** The stored message, `emails.id`. */
+  emailId: string;
+  /** Canonical (lowercased) inbox address. */
+  inbox: string;
+  /** The mailbox's own id of the message, which the stored row must carry. */
+  provider: { kind: "gmail" | "outlook"; id: string };
+  /** The message as the sync parsed it, for the inbox's rules. */
+  parsed: ParsedEmail;
+  now: number;
+}
+
 /**
  * For a mailbox sync that meets, as live mail, a message the one-year import
  * stored first. The import's window ends when it first runs, which is after
  * live sync began, so both reach the mail from in between; the import stores
- * it as history, without a case, and the sync then skips it as a duplicate.
+ * it as history, without a case, and the sync then drops it as a duplicate.
  * Live mail of an inbox with cases on is owed a case whoever stored it.
  *
- * One statement puts the message on the pending list if a case is owed
- * (cases on, received since, not junk, in no case); it is then decided at
- * once. If deciding fails, the hourly repair does it.
+ * A case is owed when cases are on, the message was received since, is the
+ * mailbox's own message (an unrelated import can share a Message-ID), is in
+ * no case and is not junk. History skips the inbox's junk policy, so it is
+ * applied here for the case alone: the spam threshold, and a rule that would
+ * file the message as junk. Nothing is filed and no rule runs.
+ *
+ * "Received since" is what keeps a mailbox that lists its old mail again
+ * from opening a case for each. Live mail stored by the handler has no such
+ * test: mail that reaches Postyard after cases were turned on gets a case
+ * even if it reached the mailbox a little before.
+ *
+ * The message is put on the pending list and decided at once; if deciding
+ * fails, the hourly repair does it. A message listed again that was decided
+ * "none" (a machine's answer to nothing we know) is decided again, which is
+ * a few queries for the few messages a sync ever lists twice.
  */
 export async function oweStoredMessageCase(
   db: Db,
-  emailId: string,
-  now: number,
+  mail: StoredLiveMail,
 ): Promise<void> {
-  const added = await db.run(sql`
-    INSERT INTO case_pending (email_id, created_at)
-    SELECT e.id, ${now}
+  const { emailId, parsed, now } = mail;
+  const inbox = mail.inbox.trim().toLowerCase();
+  const providerId =
+    mail.provider.kind === "gmail"
+      ? sql`e.gmail_message_id`
+      : sql`e.outlook_message_id`;
+  const owed = sql`
     FROM emails e
     JOIN sender_identities s ON lower(trim(s.email)) = e.recipient
     WHERE e.id = ${emailId}
+      AND e.recipient = ${inbox}
+      AND ${providerId} = ${mail.provider.id}
       AND s.cases_since IS NOT NULL
       AND e.received_at >= s.cases_since
+      AND NOT (s.spam_threshold IS NOT NULL AND e.spam_score IS NOT NULL
+               AND e.spam_score >= s.spam_threshold)
       AND NOT EXISTS (
         SELECT 1 FROM case_messages cm
         WHERE cm.message_kind = 'received' AND cm.message_id = e.id)
       AND NOT EXISTS (
         SELECT 1 FROM mailbox_message_state m
         WHERE m.message_kind = 'received' AND m.message_id = e.id
-          AND m.spam_at IS NOT NULL)
+          AND m.spam_at IS NOT NULL)`;
+  const [candidate] = await db.all<{ found: number }>(
+    sql`SELECT 1 AS found ${owed}`,
+  );
+  if (!candidate) return;
+
+  let junkByRule = false;
+  try {
+    const matched = await selectMatchingRules(db, {
+      inbox,
+      message: {
+        fromAddress: parsed.from.address.trim().toLowerCase(),
+        subject: parsed.subject,
+        bodyText: parsed.bodyText,
+        bodyHtml: parsed.bodyHtml,
+        hasAttachments: parsed.attachments.length > 0,
+        spamScore: parsed.spamScore,
+        headers: parsed.headers,
+      },
+    });
+    junkByRule = matched.some(({ actions }) =>
+      actions.some((action) => action.type === "mark_spam"),
+    );
+  } catch (error) {
+    // As for live mail: rules that cannot be read file nothing.
+    console.warn("Failed to select the rules of a stored message:", error);
+  }
+  if (junkByRule) return;
+
+  const added = await db.run(sql`
+    INSERT INTO case_pending (email_id, created_at)
+    SELECT e.id, ${now} ${owed}
     ON CONFLICT (email_id) DO NOTHING`);
   if ((added.meta?.changes ?? 0) === 0) return;
   try {
@@ -360,9 +438,11 @@ const REPAIR_BATCH = 25;
  * that row with the message and removes it with the decision, so a crash in
  * between (the redelivery is then dropped as a duplicate) leaves one behind.
  *
- * At most 25 a run, the least tried first, so a message that keeps failing
- * goes to the back and never holds up the others. Nothing ages out: a row
- * stays until it is decided or its message is deleted. One query when there
+ * At most 25 a run, oldest first, where each failed attempt counts as an hour
+ * of age less: a message that keeps failing moves back and never holds up
+ * the others, and one that failed once is not left behind newer mail for
+ * ever. Nothing ages out: a row stays until it is decided or its message is
+ * deleted. One query when there
  * is nothing to do, which is every run that follows a healthy hour. Returns
  * how many messages it put in a case; each is logged, because none should be
  * found.
