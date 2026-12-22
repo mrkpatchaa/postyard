@@ -16,6 +16,7 @@ import LoginPage from "@/pages/LoginPage";
 import ConsentPage from "@/pages/ConsentPage";
 import OnboardingPage from "@/pages/OnboardingPage";
 import MailPage from "@/pages/MailPage";
+import CasesPage from "@/pages/CasesPage";
 import DefaultHomeRoute from "@/components/DefaultHomeRoute";
 import { ThemedInbox } from "@/themes";
 import TemplatesPage from "@/pages/TemplatesPage";
@@ -225,6 +226,8 @@ function App() {
                   <Route path="/blocklist" element={<BlocklistPage />} />
                   <Route path="/outbox" element={<OutboxPage />} />
                   <Route path="/" element={<DefaultHomeRoute />} />
+                  <Route path="/cases" element={<CasesPage />} />
+                  <Route path="/cases/:id" element={<CasesPage />} />
                   <Route path="/mail" element={<MailPage />} />
                   <Route
                     path="/mail/:inbox/f/:mailboxId"

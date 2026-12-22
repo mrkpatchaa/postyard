@@ -19,6 +19,7 @@ import { copyMessageLink, messageDomId } from "@/lib/message-link";
 import DeliveryBadge from "@/components/mail/DeliveryBadge";
 import DeliveryProblemBadge from "@/components/DeliveryProblemBadge";
 import InjectionChip from "@/components/InjectionChip";
+import CaseLabel from "@/components/cases/CaseLabel";
 
 interface MessageBubbleProps {
   email: Email;
@@ -170,6 +171,7 @@ export default function MessageBubble({
           </span>
         )}
         {!isSent && <InjectionChip verdict={email.injectionVerdict} />}
+        <CaseLabel messageRef={`${email.type}:${email.id}`} />
         {isSent && (
           <DeliveryBadge status={email.status} sendAt={email.timestamp} />
         )}

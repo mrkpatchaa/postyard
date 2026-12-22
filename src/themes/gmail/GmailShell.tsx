@@ -46,8 +46,8 @@ import { AgentToggleButton } from "@/agent/AgentPanelToggle";
 import {
   FORK_ADMIN_LINKS,
   FORK_PAGE_TITLES,
-  FORK_WORKSPACE_LINKS,
 } from "@/components/shell/fork-nav";
+import { useForkWorkspaceLinks } from "@/components/shell/useWorkspaceLinks";
 import { cn } from "@/lib/utils";
 import "./gmail.css";
 import { GmailNavList, isInboxPath, labelsFrom, NavRow } from "./Nav";
@@ -111,12 +111,13 @@ export function AccountAvatar({ size = 32 }: { size?: number }) {
 function useAppItems() {
   const { data: session } = useSession();
   const isAdmin = session?.user?.role === "admin";
+  const forkLinks = useForkWorkspaceLinks();
   return [
     { to: "/templates", label: "Templates", icon: FileText },
     { to: "/sequences", label: "Sequences", icon: ListOrdered },
     { to: "/outbox", label: "Outbox", icon: Send },
     { to: "/api-keys", label: "API keys", icon: Key },
-    ...FORK_WORKSPACE_LINKS.map((l) => ({ ...l, to: l.path })),
+    ...forkLinks.map((l) => ({ ...l, to: l.path })),
     ...(isAdmin
       ? [
           { to: "/inboxes", label: "Inboxes", icon: InboxIcon },

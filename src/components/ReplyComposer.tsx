@@ -1,3 +1,5 @@
+import { refreshCaseCounts } from "@/hooks/useCaseCounts";
+import { refreshCaseLabels } from "@/hooks/useCaseOfMessage";
 import {
   beginSend,
   finishSend,
@@ -22,6 +24,12 @@ import AttachmentPicker from "@/components/AttachmentPicker";
 import SendingPausedNotice from "@/components/SendingPausedNotice";
 import AttachmentChips from "@/components/AttachmentChips";
 import ReplyToHint from "@/components/ReplyToHint";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   TrayMaximizeButton,
   TrayMetaRow,
@@ -68,7 +76,17 @@ interface ReplyComposerProps {
    * which is the long-standing behaviour; pass false for a plain Reply.
    */
   replyAll?: boolean;
+  /**
+   * Set on a support case's page (docs/cases.md): the send button gets a
+   * menu for what the case becomes once the reply is delivered, and
+   * `revision` is the case's as its reader saw it, so a reply written
+   * before new mail came in leaves the case Open.
+   */
+  caseReply?: { revision: number };
 }
+
+/** What a reply sent from a case's page asks the case to become. */
+type CaseAfterReply = "waiting" | "done" | "open";
 
 type Tab = "freeform" | "template";
 
@@ -82,6 +100,7 @@ export default function ReplyComposer({
   onClose,
   onSent,
   replyAll = true,
+  caseReply,
 }: ReplyComposerProps) {
   const [tab, setTab] = useState<Tab>("freeform");
   const [fromAddress, setFromAddress] = useState(recipients[0] ?? "");
@@ -135,7 +154,18 @@ export default function ReplyComposer({
       if (draft.bodyHtml) setBodyHtml(draft.bodyHtml);
       if (draft.bodyText) setBodyText(draft.bodyText);
       if (draft.cc) setCc(draft.cc);
-      if (draft.fromAddress) setFromAddress(draft.fromAddress);
+      // A reply to a case goes out from the case's inbox only: a draft of
+      // the same message written elsewhere may name another one.
+      const from = draft.fromAddress;
+      if (
+        from &&
+        (!caseReply ||
+          recipients.some(
+            (address) => address.toLowerCase() === from.toLowerCase(),
+          ))
+      ) {
+        setFromAddress(from);
+      }
     },
   });
 
@@ -297,7 +327,7 @@ export default function ReplyComposer({
   const sendContext = `send:reply:${emailId}`;
   useEffect(() => () => forgetSendKey(sendContext), [sendContext]);
 
-  function handleSend() {
+  function handleSend(caseAfter: CaseAfterReply = "waiting") {
     if (sending || held) return;
     if (tab === "template" && !selectedSlug) {
       setError("Select a template");
@@ -331,6 +361,10 @@ export default function ReplyComposer({
             ...filesPayload,
             ...recipientPayload,
           };
+    // From a case's page: what the case becomes, and what its reader saw.
+    const casePayload = caseReply
+      ? { case: { status: caseAfter, revision: caseReply.revision } }
+      : {};
     const from = fromAddress;
     // Pressing Send freezes the reply and claims its key.
     const context = sendContext;
@@ -342,9 +376,11 @@ export default function ReplyComposer({
       seconds: undoSendSeconds,
       label: "Sending reply…",
       send: () =>
-        replyToEmail(emailId, { ...payload, idempotencyKey }).then(
-          () => undefined,
-        ),
+        replyToEmail(emailId, {
+          ...payload,
+          ...casePayload,
+          idempotencyKey,
+        }).then(() => undefined),
       onUndo: () => {
         finishSend(context, idempotencyKey, "undone");
         if (mountedRef.current) {
@@ -373,6 +409,10 @@ export default function ReplyComposer({
           to: personEmail,
           origin: "reply",
         });
+        // The reply may have changed its case: the labels and the counts
+        // follow, also when this composer is gone (Undo Send).
+        refreshCaseLabels();
+        refreshCaseCounts();
         if (!mountedRef.current) return;
         setFiles([]);
         setSending(false);
@@ -699,18 +739,59 @@ export default function ReplyComposer({
               >
                 Cancel
               </button>
-              <button
-                type="button"
-                onClick={handleSend}
-                data-testid="reply-send-button"
-                disabled={
-                  sending || totalAttachmentBytes > ATTACHMENT_CAP_BYTES
-                }
-                className="inline-flex h-9 items-center gap-2 rounded-lg bg-accent px-4 text-[13.5px] font-medium text-accent-foreground shadow-card transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <Send size={14} />
-                {sending ? "Sending…" : "Send reply"}
-              </button>
+              <div className="inline-flex">
+                <button
+                  type="button"
+                  onClick={() => handleSend()}
+                  data-testid="reply-send-button"
+                  disabled={
+                    sending || totalAttachmentBytes > ATTACHMENT_CAP_BYTES
+                  }
+                  title={
+                    caseReply
+                      ? "Send, and set the case to Waiting for the customer"
+                      : undefined
+                  }
+                  className={cn(
+                    "inline-flex h-9 items-center gap-2 bg-accent px-4 text-[13.5px] font-medium text-accent-foreground shadow-card transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50",
+                    caseReply ? "rounded-l-lg" : "rounded-lg",
+                  )}
+                >
+                  <Send size={14} />
+                  {sending ? "Sending…" : "Send reply"}
+                </button>
+                {caseReply && (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label="More ways to send"
+                        data-testid="reply-send-menu"
+                        disabled={
+                          sending || totalAttachmentBytes > ATTACHMENT_CAP_BYTES
+                        }
+                        className="inline-flex h-9 w-8 items-center justify-center rounded-r-lg border-l border-accent-foreground/25 bg-accent text-accent-foreground shadow-card transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <ChevronDown size={14} />
+                      </button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" side="top">
+                      <DropdownMenuItem
+                        data-testid="reply-send-resolve"
+                        onSelect={() => handleSend("done")}
+                      >
+                        Send and resolve
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        data-testid="reply-send-keep-open"
+                        onSelect={() => handleSend("open")}
+                      >
+                        Send and keep open
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                )}
+              </div>
             </div>
           </div>
         </DialogPrimitive.Content>

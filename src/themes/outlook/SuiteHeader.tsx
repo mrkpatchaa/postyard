@@ -38,22 +38,21 @@ import {
 } from "./Menu";
 import { Avatar, IconButton } from "./ui";
 import { AgentToggleButton } from "@/agent/AgentPanelToggle";
-import {
-  FORK_ADMIN_LINKS,
-  FORK_WORKSPACE_LINKS,
-} from "@/components/shell/fork-nav";
+import { FORK_ADMIN_LINKS } from "@/components/shell/fork-nav";
+import { useForkWorkspaceLinks } from "@/components/shell/useWorkspaceLinks";
 
 /** Apps reachable from the waffle (app launcher). */
 export function useAppLinks() {
   const { data: session } = useSession();
   const isAdmin = session?.user?.role === "admin";
+  const forkLinks = useForkWorkspaceLinks();
   return useMemo(
     () => [
       { label: "Templates", path: "/templates", icon: FileText },
       { label: "Sequences", path: "/sequences", icon: ListOrdered },
       { label: "Outbox", path: "/outbox", icon: Send },
       { label: "API keys", path: "/api-keys", icon: Key },
-      ...FORK_WORKSPACE_LINKS,
+      ...forkLinks,
       ...(isAdmin
         ? [
             { label: "Inboxes", path: "/inboxes", icon: InboxIcon },
@@ -65,7 +64,7 @@ export function useAppLinks() {
       { label: "Blocklist", path: "/blocklist", icon: ShieldBan },
       { label: "Settings", path: "/settings", icon: Settings },
     ],
-    [isAdmin],
+    [isAdmin, forkLinks],
   );
 }
 

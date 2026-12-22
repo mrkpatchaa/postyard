@@ -28,6 +28,7 @@ import ImageAttachments, {
 import EmailHtmlModal from "@/components/EmailHtmlModal";
 import DeliveryProblemBadge from "@/components/DeliveryProblemBadge";
 import InjectionChip from "@/components/InjectionChip";
+import CaseLabel from "@/components/cases/CaseLabel";
 import { deleteEmail, type Email, type GroupedItem } from "@/lib/api";
 import { sanitizeEmailHtml } from "@/lib/sanitize-html";
 import {
@@ -460,6 +461,10 @@ function MessageCard({
               <InjectionChip verdict={email.injectionVerdict} />
             </div>
           )}
+          <CaseLabel
+            messageRef={`${email.type}:${email.id}`}
+            className="mt-1"
+          />
         </div>
         <div className="flex shrink-0 flex-col items-end gap-0.5">
           <div className="ol-msg-actions">

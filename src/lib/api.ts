@@ -1162,6 +1162,11 @@ export async function replyToEmail(
      * default follows the Reply-To.
      */
     recipient?: ReplyRecipient;
+    /**
+     * What the reply does to the message's support case once delivered
+     * (docs/cases.md). With `revision`, only if the case has not changed.
+     */
+    case?: { status: "open" | "waiting" | "done"; revision?: number };
     /** The same on every attempt of one reply (see `sendKeyFor`). */
     idempotencyKey?: string;
   },
@@ -1747,6 +1752,8 @@ export interface AdminInbox {
   spamFilter: SpamFilterStatus;
   /** `test`: a test inbox (docs/inboxes.md, "Test inboxes"). */
   purpose: InboxPurpose;
+  /** Whether the inbox works with support cases (docs/cases.md). */
+  casesEnabled: boolean;
   /** Days a test inbox keeps its mail; null = 3. */
   testRetentionDays: number | null;
   /**
@@ -1829,6 +1836,7 @@ export async function updateInboxSettings(
     /** Same, for an Outlook mailbox. */
     outlookAccountId?: string | null;
     purpose?: InboxPurpose;
+    casesEnabled?: boolean;
     testRetentionDays?: number | null;
     plusAddresses?: boolean;
   },
@@ -1847,6 +1855,7 @@ export async function updateInboxSettings(
   gmailAccountId: string | null;
   outlookAccountId: string | null;
   purpose: InboxPurpose;
+  casesEnabled: boolean;
   testRetentionDays: number | null;
   plusAddresses: boolean;
 }> {
@@ -3105,4 +3114,162 @@ export interface DoctorReport {
 
 export async function fetchDoctorReport(): Promise<DoctorReport> {
   return apiFetch("/api/admin/doctor");
+}
+
+/* ── Support cases (docs/cases.md) ─────────────────────────────────── */
+
+export type CaseStatus = "open" | "waiting" | "done";
+
+export type CaseView =
+  | "open"
+  | "mine"
+  | "unassigned"
+  | "waiting"
+  | "snoozed"
+  | "done";
+
+export interface SupportCase {
+  id: string;
+  inbox: string;
+  status: CaseStatus;
+  /** Unix seconds. For an open case: since when the team owes the next step. */
+  statusChangedAt: number;
+  /** Sent back with a status change, so nobody resolves past unseen mail. */
+  revision: number;
+  /** Null: nobody, or a user who can no longer open the inbox. */
+  assignedUserId: string | null;
+  /** Unix seconds, or null when the case is not snoozed now. */
+  snoozedUntil: number | null;
+  lastMessageAt: number;
+  createdAt: number;
+  subject: string | null;
+  customer: { personId: string; email: string; name: string | null } | null;
+  messageCount: number;
+}
+
+export type CaseEventType =
+  | "created"
+  | "customer_replied"
+  | "replied"
+  | "status_changed"
+  | "assigned"
+  | "snoozed"
+  | "unsnoozed"
+  | "separated";
+
+export interface CaseEvent {
+  id: number;
+  type: CaseEventType;
+  /** `from` and `to` are statuses, user ids, case ids or unix seconds, by `type`. */
+  from: string | null;
+  to: string | null;
+  /** Who did it: the customer, a rule, the system, or a teammate's channel. */
+  origin: string;
+  /** The teammate, while their account exists. */
+  actor: { id: string; name: string } | null;
+  messageRef: string | null;
+  at: number;
+}
+
+export interface CaseCounts {
+  inbox: string;
+  open: number;
+  mine: number;
+  unassigned: number;
+  waiting: number;
+  snoozed: number;
+}
+
+export interface CaseDetail {
+  case: SupportCase;
+  /** Oldest first, wherever each message is filed. */
+  messages: MailMessage[];
+  events: CaseEvent[];
+  /** The customer's other unresolved cases. */
+  otherCases: SupportCase[];
+}
+
+export interface CaseOfMessage {
+  ref: string;
+  caseId: string;
+  status: CaseStatus;
+  assignedUserId: string | null;
+}
+
+export async function fetchCases(params: {
+  inbox?: string;
+  view?: CaseView;
+  cursor?: string;
+}): Promise<{ cases: SupportCase[]; nextCursor: string | null }> {
+  const qs = new URLSearchParams();
+  if (params.inbox) qs.set("inbox", params.inbox);
+  if (params.view) qs.set("view", params.view);
+  if (params.cursor) qs.set("cursor", params.cursor);
+  return apiFetch(`/api/cases?${qs}`);
+}
+
+/**
+ * The counts of each view, per inbox with cases on that the user can open.
+ * An inbox without a case yet is listed with zeros, so the list also says
+ * which inboxes use cases.
+ */
+export async function fetchCaseCounts(): Promise<{ inboxes: CaseCounts[] }> {
+  return apiFetch("/api/cases/counts");
+}
+
+export async function fetchCase(id: string): Promise<CaseDetail> {
+  return apiFetch(`/api/cases/${encodeURIComponent(id)}`);
+}
+
+/**
+ * Resolve or reopen, assign, snooze or wake a case. With `revision`, a status
+ * change is refused (409 `CASE_CHANGED`) when the case moved on meanwhile.
+ */
+export async function updateCase(
+  id: string,
+  patch: {
+    status?: "open" | "done";
+    assignedUserId?: string | null;
+    snoozedUntil?: number | null;
+    revision?: number;
+  },
+): Promise<{ case: SupportCase }> {
+  return apiFetch(`/api/cases/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+}
+
+/**
+ * Move messages of one case to a new case, or open a case for received
+ * mail that has none.
+ */
+export async function startCase(
+  messages: string[],
+  /** True: take them out of their case. False: they are in none. */
+  separate: boolean,
+): Promise<{ case: SupportCase; separatedFrom: string | null }> {
+  return apiFetch("/api/cases", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages, separate }),
+  });
+}
+
+/** The case of each of these messages (at most 100); others are left out. */
+export async function fetchCasesByMessage(
+  refs: string[],
+): Promise<{ cases: CaseOfMessage[] }> {
+  const qs = new URLSearchParams({ refs: refs.join(",") });
+  return apiFetch(`/api/cases/by-message?${qs}`);
+}
+
+/** What turning support cases on would clear in this inbox. */
+export async function fetchInboxConversationState(
+  email: string,
+): Promise<{ assigned: number; snoozed: number }> {
+  return apiFetch(
+    `/api/admin/inboxes/${encodeURIComponent(email)}/conversation-state`,
+  );
 }

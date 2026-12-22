@@ -42,6 +42,8 @@ import { showToast } from "@/lib/toast";
 import DeliveryBadge from "./DeliveryBadge";
 import DeliveryProblemBadge from "@/components/DeliveryProblemBadge";
 import InjectionChip from "@/components/InjectionChip";
+import CaseLabel from "@/components/cases/CaseLabel";
+import { useCaseInboxes } from "@/hooks/useCaseCounts";
 
 function addressLabel(
   address: { email: string; name?: string | null } | null,
@@ -134,6 +136,7 @@ export default function MailReadingPane({
   onRefresh,
   aiFile,
 }: MailReadingPaneProps) {
+  const caseInboxes = useCaseInboxes();
   const [replyOpen, setReplyOpen] = useState(false);
   const [replyComposerKey, setReplyComposerKey] = useState(0);
   const [customSnoozeOpen, setCustomSnoozeOpen] = useState(false);
@@ -511,6 +514,17 @@ export default function MailReadingPane({
                     <div className="mt-3 flex flex-wrap items-center gap-1">
                       <InjectionChip
                         verdict={selectedMessage.injectionVerdict}
+                      />
+                      <CaseLabel
+                        messageRef={selectedMessage.ref}
+                        offerStart={
+                          selectedMessage.direction === "inbound" &&
+                          caseInboxes.has(
+                            selectedMessage.inbox.toLowerCase(),
+                          ) &&
+                          selectedMessage.state.spamAt === null &&
+                          selectedMessage.state.trashedAt === null
+                        }
                       />
                       <DeliveryBadge
                         status={selectedMessage.delivery?.status}

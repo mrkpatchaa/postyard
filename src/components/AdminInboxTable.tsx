@@ -1,4 +1,5 @@
 import ConversationModeControl from "@/components/ConversationModeControl";
+import CasesControl from "@/components/cases/CasesControl";
 import SpamFilterControls from "@/components/SpamFilterControls";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
@@ -892,6 +893,20 @@ export default function AdminInboxTable({
                             )
                           }
                         />
+                        {inbox.purpose !== "test" && (
+                          <CasesControl
+                            inbox={inbox}
+                            onChange={(next) =>
+                              setInboxes((rows) =>
+                                rows.map((row) =>
+                                  row.email === inbox.email
+                                    ? { ...row, ...next }
+                                    : row,
+                                ),
+                              )
+                            }
+                          />
+                        )}
                       </td>
 
                       {/* Source — Cloudflare, or a connected Google mailbox */}

@@ -478,6 +478,10 @@ const startRoute = createRoute({
         "application/json": {
           schema: z.object({
             messages: z.array(z.string()).min(1).max(MAX_CASE_MESSAGES),
+            separate: z.boolean().optional().openapi({
+              description:
+                "What the caller means, so that a change made meanwhile is refused (`409 CASE_CHANGED`) and not acted on: `true` only takes messages out of a case, `false` only opens a case for messages that are in none. Without it, whichever fits.",
+            }),
           }),
         },
       },
@@ -513,7 +517,13 @@ casesRouter.openapi(startRoute, async (c) => {
   const body = c.req.valid("json");
   const now = Math.floor(Date.now() / 1000);
   try {
-    const started = await startCase(db, allowed, parseRefs(body.messages), now);
+    const started = await startCase(
+      db,
+      allowed,
+      parseRefs(body.messages),
+      now,
+      body.separate,
+    );
     const created = await getCase(db, allowed, started.caseId, now);
     if (!created) return c.json({ error: NOT_FOUND }, 404);
     return c.json({ case: created, separatedFrom: started.separatedFrom }, 201);
