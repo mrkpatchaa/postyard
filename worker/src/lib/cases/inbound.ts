@@ -135,19 +135,20 @@ export interface CaseInboundResult {
  * earlier call) has that one decided first, then is matched again. In any
  * other order each would open a case, and nothing joins two cases.
  *
- * `attempt` is for the calls this function makes to itself.
+ * That goes `MAX_WAITING_CHAIN` messages deep. A message at the end of a
+ * longer chain is not decided: this throws, every message of the chain
+ * keeps its `case_pending` row, and the hourly repair comes to them oldest
+ * first. Messages that cite each other in a loop wait for each other once.
+ *
+ * `attempt` is for the calls this function makes to itself, and for
+ * `decidePending`.
  */
 export async function recordCaseInbound(
   db: Db,
   input: CaseInboundInput,
-  attempt: {
-    /** The match was made again after the cited message moved. */
-    again?: boolean;
-    /** How many messages are waiting on this decision, each citing the next. */
-    depth?: number;
-  } = {},
+  attempt: CaseAttempt = {},
 ): Promise<CaseInboundResult | null> {
-  const { again = false, depth = 0 } = attempt;
+  const { again = false, ahead = [], alone = false } = attempt;
   const { emailId, receivedAt, now } = input;
   const inbox = input.inbox.trim().toLowerCase();
   const membership = sql`
@@ -193,10 +194,9 @@ export async function recordCaseInbound(
   // A cited message whose own case is still to be decided.
   let waits: string | null = null;
   if (input.citedIds.length > 0) {
-    const pending =
-      depth < MAX_WAITING_CHAIN
-        ? citedPendingSql(inbox, input.citedIds, emailId)
-        : sql`NULL`;
+    const pending = alone
+      ? sql`NULL`
+      : citedPendingSql(inbox, input.citedIds, [emailId, ...ahead]);
     const [found] = await db.all<{
       joined: string | null;
       matched: string | null;
@@ -277,15 +277,25 @@ export async function recordCaseInbound(
     // No case: the message is gone or junk by now, or the cited message was
     // moved. Matching again tells which, and finds the case it moved to.
     if (settled || again) return settled;
-    return recordCaseInbound(db, input, { again: true, depth });
+    return recordCaseInbound(db, input, { ...attempt, again: true });
   }
 
   if (waits) {
+    if (ahead.length >= MAX_WAITING_CHAIN) {
+      throw new Error(
+        `message ${emailId} answers ${waits}, which still waits for its case: too long a chain to decide at once`,
+      );
+    }
     // What it answers comes first. Then this message is matched again,
     // without waiting a second time: whatever that decision was, it stands.
     const [first] = await pendingRows(db, sql`q.email_id = ${waits}`, 1);
-    if (first) await decidePending(db, first, now, depth + 1);
-    return recordCaseInbound(db, input, { again, depth: MAX_WAITING_CHAIN });
+    if (first) {
+      await decidePending(db, first, now, {
+        ahead: [...ahead, emailId],
+        placed: attempt.placed,
+      });
+    }
+    return recordCaseInbound(db, input, { ...attempt, alone: true });
   }
 
   if (input.autoResponse) {
@@ -315,12 +325,35 @@ export async function recordCaseInbound(
   ]);
 }
 
+/** How one decision was reached, for the decisions it leads to. */
+interface CaseAttempt {
+  /** The match was made again after the cited message moved. */
+  again?: boolean;
+  /**
+   * The messages waiting on this decision, each citing the next. None of
+   * them is waited for in turn, which ends a loop of messages that cite
+   * each other.
+   */
+  ahead?: string[];
+  /** Decided without waiting for a cited message: it has waited already. */
+  alone?: boolean;
+  /** Collects the waiting messages put in a case (`decidePending`). */
+  placed?: PlacedMessage[];
+}
+
+type PlacedMessage = { id: string; inbox: string; caseId: string };
+
 /**
  * How many waiting messages, each citing the next, are decided ahead of the
- * one that cites them. It bounds the queries of one decision, and ends a
- * loop of messages that cite each other.
+ * one that cites them. It bounds the queries of one decision.
  */
 const MAX_WAITING_CHAIN = 3;
+/**
+ * After this many failed attempts a waiting message is decided without
+ * waiting for the one it cites. A chain or a loop that cannot be decided in
+ * order then ends in cases apart, not in mail that never gets one.
+ */
+const MAX_WAITING_TRIES = 3;
 
 /** Ends a message's wait for a case when none is owed. */
 async function dropCasePending(db: Db, emailId: string): Promise<void> {
@@ -336,6 +369,7 @@ type PendingRow = {
   received_at: number;
   sender: string | null;
   cases_on: number | null;
+  tries: number;
 };
 
 /**
@@ -361,7 +395,7 @@ function pendingRows(
     : sql`q.created_at + q.tries * ${RETRY_DELAY_SECONDS},`;
   return db.all<PendingRow>(sql`
     SELECT e.id, e.recipient AS inbox, e.in_reply_to, e.references_header,
-           e.raw_headers, e.received_at, p.email AS sender,
+           e.raw_headers, e.received_at, p.email AS sender, q.tries,
            (SELECT 1 FROM sender_identities s
             WHERE lower(trim(s.email)) = e.recipient
               AND s.cases_since IS NOT NULL) AS cases_on
@@ -379,12 +413,15 @@ function pendingRows(
  * through, read from the whole message when it came in (the inbound handler,
  * `oweStoredMessageCase`). So a rule added since, or a filter trained since,
  * takes no case away. Junk by its state still gets none (`recordCaseInbound`).
+ *
+ * A message this puts in a case is added to `attempt.placed`, whether it is
+ * the one asked for or one decided ahead of it.
  */
 async function decidePending(
   db: Db,
   row: PendingRow,
   now: number,
-  depth = 0,
+  attempt: CaseAttempt = {},
 ): Promise<CaseInboundResult | null> {
   if (!row.cases_on) {
     // Cases were turned off for the inbox since.
@@ -397,7 +434,7 @@ async function decidePending(
   } catch {
     // Unreadable headers: treated as a person's mail.
   }
-  return recordCaseInbound(
+  const result = await recordCaseInbound(
     db,
     {
       inbox: row.inbox,
@@ -407,8 +444,16 @@ async function decidePending(
       now,
       autoResponse: isAutoResponse(headers, row.sender ?? undefined),
     },
-    { depth },
+    { ...attempt, alone: row.tries >= MAX_WAITING_TRIES },
   );
+  if (result?.joined) {
+    attempt.placed?.push({
+      id: row.id,
+      inbox: row.inbox,
+      caseId: result.caseId,
+    });
+  }
+  return result;
 }
 
 /**
@@ -569,8 +614,10 @@ export async function decidePendingNow(
 /** Mail this recent may still be in the inbound handler. */
 const REPAIR_GRACE_SECONDS = 10 * 60;
 /**
- * Messages decided per run, at most three statements each: a Worker
- * invocation may run 1,000 D1 queries, shared by the whole cron chain.
+ * Messages decided per run. Each takes three or four queries, and as many
+ * again for each waiting message decided ahead of it (`MAX_WAITING_CHAIN` at
+ * most): a Worker invocation may run 1,000 D1 queries, shared by the whole
+ * cron chain.
  */
 const REPAIR_BATCH = 25;
 
@@ -587,8 +634,9 @@ const REPAIR_BATCH = 25;
  * the others, and one that failed once is not left behind newer mail for
  * ever. Nothing ages out: a row stays until it is decided or its message is
  * deleted. One query when there is nothing to do, which is every run that
- * follows a healthy hour. Returns how many messages it put in a case; each
- * is logged, because none should be found.
+ * follows a healthy hour. Returns how many messages it put in a case, those
+ * decided ahead of the message that answers them included; each is logged,
+ * because none should be found.
  */
 export async function repairMissingCases(db: Db, now: number): Promise<number> {
   const rows = await pendingRows(
@@ -597,16 +645,11 @@ export async function repairMissingCases(db: Db, now: number): Promise<number> {
     REPAIR_BATCH,
   );
 
-  let repaired = 0;
+  const placed: PlacedMessage[] = [];
+  let logged = 0;
   for (const row of rows) {
     try {
-      const result = await decidePending(db, row, now);
-      if (result?.joined) {
-        repaired++;
-        console.warn(
-          `[cases] repaired: message ${row.id} of ${row.inbox} had no case, now in ${result.caseId}`,
-        );
-      }
+      await decidePending(db, row, now, { placed });
     } catch (error) {
       console.error(`[cases] repair failed for message ${row.id}:`, error);
       try {
@@ -618,6 +661,13 @@ export async function repairMissingCases(db: Db, now: number): Promise<number> {
         // Tried again first at the next run, which is no worse.
       }
     }
+    // A message decided ahead of this one stays decided if this one failed.
+    for (; logged < placed.length; logged++) {
+      const message = placed[logged]!;
+      console.warn(
+        `[cases] repaired: message ${message.id} of ${message.inbox} had no case, now in ${message.caseId}`,
+      );
+    }
   }
-  return repaired;
+  return placed.length;
 }

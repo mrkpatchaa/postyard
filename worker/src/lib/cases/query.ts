@@ -92,7 +92,11 @@ const asleepSql = (now: number) => sql`COALESCE(c.snoozed_until > ${now}, 0)`;
 const readableSql = (allowed: AllowedInboxes) =>
   sql`${casesOnSql(sql`c.inbox`)} ${inboxScopeSql(allowed, sql`c.inbox`)}`;
 
-function summarySelect(now: number): SQL {
+/**
+ * `from` is what the cases are read from, as `c`: the table, or the table
+ * joined to the ids to read.
+ */
+function summarySelect(now: number, from: SQL = sql`cases c`): SQL {
   return sql`
     SELECT c.id, c.inbox, c.status, c.status_changed_at, c.revision,
       ${ownerSql} AS owner,
@@ -111,7 +115,7 @@ function summarySelect(now: number): SQL {
       (SELECT COUNT(*) FROM case_messages cm WHERE cm.case_id = c.id)
         AS message_count,
       c.rowid AS seq
-    FROM cases c
+    FROM ${from}
     LEFT JOIN people p ON p.id = (
       SELECT e.person_id FROM case_messages cm
       JOIN emails e ON e.id = cm.message_id
@@ -218,13 +222,14 @@ const INBOXES_READ_APART = 20;
  * Null for an inbox the reader cannot open or that has cases off.
  *
  * Read in index order (`cases_inbox_status_idx`), one inbox at a time: a
- * list over several inboxes takes the head of each, in one batch, and keeps
- * the first page of them all. So a page of a view of one status costs about
- * a page per inbox, however many cases the other inboxes hold. Reading them
- * together by time would step over every case of that status in the
- * inboxes the reader cannot open, and resolved cases only grow. `snoozed`
- * spans two statuses: it reads the inbox's unresolved cases and sorts the
- * snoozed ones, which is what the counts read too.
+ * list over several inboxes takes the head of each, in one batch, keeps
+ * the first page of them all and reads those cases by id. So a page of a
+ * view of one status costs about a page per inbox, however many cases the
+ * other inboxes hold. Reading them together by time would step over every
+ * case of that status in the inboxes the reader cannot open, and resolved
+ * cases only grow. `snoozed` spans two statuses: it reads the inbox's
+ * unresolved cases and sorts the snoozed ones, which is what the counts
+ * read too.
  *
  * A reader with more inboxes than `INBOXES_READ_APART` gets the one pass by
  * time after all, with the inboxes as a filter. The `+` keeps SQLite off
@@ -310,13 +315,18 @@ export async function listCases(
     const last = kept[kept.length - 1];
     end = last ? { at: last.at, seq: last.seq } : null;
     // A case that left the view since the heads were read is left out.
+    // Read by id, one lookup a case (CROSS JOIN fixes that order): left to
+    // itself SQLite reads every case of the view's status and keeps these.
+    const ids = JSON.stringify(kept.map((item) => item.id));
     const found =
       kept.length === 0
         ? []
         : await db.all<SummaryRow>(sql`
-            ${summarySelect(now)}
-            WHERE c.id IN ${jsonList(kept.map((item) => item.id))}
-              AND ${inView}`);
+            ${summarySelect(
+              now,
+              sql`json_each(${ids}) k CROSS JOIN cases c ON c.id = k.value`,
+            )}
+            WHERE ${inView}`);
     const byId = new Map(found.map((row) => [row.id, row]));
     rows = kept.flatMap((item) => byId.get(item.id) ?? []);
   }

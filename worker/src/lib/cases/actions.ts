@@ -663,7 +663,9 @@ async function separate(
   // back when mail left Junk, if no customer message outside Junk stays.
   // The mail it spoke for is then all leaving, and what stays is the case
   // the junk mark had resolved. The restore then depends on that still
-  // being so when it is written (`restorable`).
+  // being so when it is written (`restorable`), and its line names the
+  // newest customer message that stays, as a junk mark's does: taking that
+  // mail out of Junk later puts the case back (`junkCaseStatements`).
   const recent = await db.all<{
     id: number;
     type: string;
@@ -766,12 +768,23 @@ async function separate(
       WHERE ${made}`,
   ];
   if (restoreTo) {
+    // Read before the messages move: the moved ones are still in the case.
+    const leftInJunk = onlyJunkStays
+      ? sql`(SELECT cm.message_id FROM case_messages cm
+             WHERE cm.case_id = c.id AND cm.message_kind = 'received'
+               AND cm.origin = 'customer'
+               AND cm.message_kind || ':' || cm.message_id
+                   NOT IN ${jsonList(moved)}
+             ORDER BY cm.id DESC LIMIT 1)`
+      : sql`NULL`;
     statements.push(sql`
       INSERT INTO case_events
         (case_id, type, from_value, to_value, origin, actor_user_id,
-         created_at)
+         message_kind, message_id, created_at)
       SELECT c.id, 'status_changed', c.status, ${restoreTo}, ${who.origin},
-             ${who.userSql}, ${now}
+             ${who.userSql},
+             CASE WHEN ${leftInJunk} IS NOT NULL THEN 'received' END,
+             ${leftInJunk}, ${now}
       FROM cases c
       WHERE c.id = ${from} AND ${restorable} AND ${made}`);
   }

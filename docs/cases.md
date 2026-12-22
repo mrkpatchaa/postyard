@@ -109,8 +109,14 @@ them in lots; each lot changes its messages and their cases together.
 **A failure never loses a request.** A message of an inbox with cases is
 stored with a note that its case is still to be decided, removed with the
 decision. The hourly job decides what a crash left behind, 25 messages a run,
-and logs each one. A message that answers one still waiting for its case is
-never decided first: the waiting one gets its case, then the answer joins it.
+oldest first, and logs each message it puts in a case.
+
+A message that answers one still waiting for its case is not decided first:
+the waiting one gets its case, then the answer joins it. That goes three
+messages back. An answer at the end of a longer chain of waiting mail waits
+with it for the hourly job. A message the hourly job has failed to decide
+three times stops waiting for the one it answers and is decided alone, so
+mail that cannot be decided never keeps other mail without a case.
 
 ## Replies
 
@@ -188,8 +194,9 @@ In an inbox with cases, the case holds the only owner and snooze.
   that stays, a status set by hand or by a junk mark), it goes back to the
   status it had. So does a case that a junk mark had resolved and that was
   Open again only for mail taken out of Junk, when no customer message
-  outside Junk stays in it. The history lines stay where they were written;
-  the first case gets a line that names the new one.
+  outside Junk stays in it; taking its mail out of Junk later opens it
+  again. The history lines stay where they were written; the first case
+  gets a line that names the new one.
 - **Received messages that are in no case** get one: how a team brings in
   mail from before cases were turned on. Not for a message in Junk: take it
   out first.

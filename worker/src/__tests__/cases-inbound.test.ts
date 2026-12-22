@@ -794,6 +794,67 @@ describe("support cases: hourly repair", () => {
     expect(await counts()).toMatchObject({ cases: 2, messages: 3, pending: 0 });
   });
 
+  it("decides waiting mail in the order it answers itself, and counts every message", async () => {
+    const now = nowSeconds();
+    await inbox(INBOX);
+    const waiting = async (
+      id: string,
+      receivedAt: number,
+      cites?: string,
+      tries = 0,
+    ) => {
+      await getDb()
+        .insert(emails)
+        .values({
+          id,
+          personId: "p1",
+          recipient: INBOX,
+          subject: id,
+          rawHeaders: "{}",
+          messageId: `<${id}@example.com>`,
+          inReplyTo: cites ? `<${cites}@example.com>` : null,
+          receivedAt,
+          createdAt: receivedAt,
+        });
+      await getDb()
+        .insert(casePending)
+        .values({ emailId: id, createdAt: now - 60, tries });
+    };
+    // A request and three follow-ups, each answering the one before, taken
+    // out of Junk a minute ago with more mail than is decided at once.
+    await waiting("request", now - 500);
+    await waiting("more-1", now - 400, "request");
+    await waiting("more-2", now - 300, "more-1");
+    await waiting("more-3", now - 200, "more-2");
+    // Then the customer writes again.
+    await deliver({
+      messageId: "latest@example.com",
+      inReplyTo: "more-3@example.com",
+    });
+    // Too long a chain to decide at once: nothing is decided out of order.
+    expect(await counts()).toMatchObject({ cases: 0, pending: 5 });
+
+    // Two messages that cite each other, and an answer the queue puts
+    // ahead of its request, which failed once.
+    await waiting("loop-a", now - 150, "loop-b");
+    await waiting("loop-b", now - 140, "loop-a");
+    await waiting("late-request", now - 120, undefined, 1);
+    await waiting("early-answer", now - 110, "late-request");
+
+    expect(await repairMissingCases(getDb(), now + 3600)).toBe(9);
+    expect(await counts()).toMatchObject({ cases: 3, messages: 9, pending: 0 });
+    const thread = (await caseOf("request@example.com"))!.case.id;
+    for (const id of ["more-1", "more-2", "more-3", "latest"]) {
+      expect((await caseOf(`${id}@example.com`))!.case.id).toBe(thread);
+    }
+    expect((await caseOf("loop-a@example.com"))!.case.id).toBe(
+      (await caseOf("loop-b@example.com"))!.case.id,
+    );
+    expect((await caseOf("early-answer@example.com"))!.case.id).toBe(
+      (await caseOf("late-request@example.com"))!.case.id,
+    );
+  });
+
   it("does not leave a message that failed once behind newer mail", async () => {
     const now = nowSeconds();
     await inbox(INBOX);

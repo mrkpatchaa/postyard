@@ -14,7 +14,8 @@
 // with every message) changes no case.
 //
 // A status change made by a junk mark carries the message; one made by hand
-// carries none. That is how the second point tells them apart.
+// carries none. That is how the second point tells them apart. A separation
+// that leaves a case with only junk mail resolves it with such a line too.
 //
 // The statements go in the batch that writes the junk state, before that
 // write: they read the state as it was, and they apply with it or not at

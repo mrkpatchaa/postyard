@@ -2,7 +2,7 @@
 // resolve, reopen, start a separate one), through the cases API and through
 // the routes that existed before it, and the inbox setting.
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { auditEvents } from "../db/audit-events.schema";
 import { caseMessages, cases } from "../db/cases.schema";
@@ -14,6 +14,7 @@ import { senderIdentities } from "../db/sender-identities.schema";
 import { userActor } from "../lib/audit/actors";
 import { runWithAudit } from "../lib/audit/context";
 import { recordCaseInbound } from "../lib/cases/inbound";
+import { listCases } from "../lib/cases/query";
 import { snoozeConversations } from "../lib/messages/conversation-state";
 import { MessageStateConflictError } from "../lib/messages/state";
 import type { EmailSender } from "../lib/email-sender";
@@ -416,6 +417,53 @@ describe("support cases: the API", () => {
     expect(done.cases.map((item) => item.id)).toEqual(
       [...his].reverse().slice(0, 50),
     );
+  });
+
+  it("reads the cases of a page over several inboxes by their ids", async () => {
+    await getDb()
+      .insert(cases)
+      .values(
+        [INBOX, OTHER_INBOX].map((address, n) => ({
+          id: `case-${n}`,
+          inbox: address,
+          status: "done" as const,
+          statusChangedAt: 1000 + n,
+          lastMessageAt: 1000,
+          createdAt: 1000,
+          updatedAt: 1000,
+        })),
+      );
+    const read: SQL[] = [];
+    const db = new Proxy(getDb(), {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (typeof value !== "function") return value;
+        if (prop !== "all") return value.bind(target);
+        return (query: SQL) => {
+          read.push(query);
+          return value.call(target, query);
+        };
+      },
+    });
+    const page = await listCases(
+      db,
+      { isAdmin: false, inboxes: [INBOX, OTHER_INBOX] },
+      { view: "done", userId: BOB.id, now: nowSeconds() },
+    );
+    expect(page!.cases.map((item) => item.id)).toEqual(["case-1", "case-0"]);
+
+    // Resolved cases only grow, and most are in inboxes the reader cannot
+    // open: no read may step over the cases of a status to find its own.
+    const steps: string[] = [];
+    for (const query of read) {
+      const plan = await getDb().all<{ detail: string }>(
+        sql`EXPLAIN QUERY PLAN ${query}`,
+      );
+      steps.push(...plan.map((row) => row.detail));
+    }
+    const ofCases = steps.filter((step) => /^(SEARCH|SCAN) c /.test(step));
+    expect(ofCases).toHaveLength(1);
+    expect(ofCases[0]).toContain("(id=?)");
   });
 
   it("assigning changes the owner and nothing else, by the case and by its messages", async () => {
@@ -1185,6 +1233,14 @@ describe("support cases: the API", () => {
         `separated >${second} api`,
         "status_changed open>done api",
       ]);
+
+      // Resolved because of Junk, not by hand: the request taken out of
+      // Junk is owed an answer again.
+      await junk("request@example.com", false);
+      expect(await read(first)).toMatchObject({
+        status: "open",
+        messageCount: 1,
+      });
     });
 
     it("changes a case only with the batch that writes its message's mark", async () => {
