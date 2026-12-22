@@ -144,7 +144,7 @@ async function setAllCounted(
   apiKey: string,
   userId: string,
   ids: string[],
-  mailboxIds: Record<string, true>,
+  mailboxIds: Record<string, boolean>,
 ): Promise<number> {
   const counted = countingD1();
   const response = await worker.fetch!(
