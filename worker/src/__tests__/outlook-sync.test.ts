@@ -294,11 +294,19 @@ describe("Outlook live sync", () => {
     expect(await getDb().select().from(emails)).toHaveLength(1);
   });
 
-  it("stops between messages when queries run out, and resumes there", async () => {
+  it("when queries run out, leaves Sent Items its share and `lastSyncedAt` where it was", async () => {
     const ids = ["m1", "m2", "m3", "m4", "m5", "m6"];
     stubGraph({
       inbox: [ids.map((id) => ({ id }))],
-      mimes: Object.fromEntries(ids.map((id) => [id, inbound(id)])),
+      sent: [[{ id: "s1" }]],
+      mimes: {
+        ...Object.fromEntries(ids.map((id) => [id, inbound(id)])),
+        s1: mime({
+          from: MAILBOX,
+          to: "someone@example.com",
+          messageId: "<s1@contoso.com>",
+        }),
+      },
     });
     const sync = async (e: CloudflareBindings) =>
       syncOutlookAccount(createDb(e), await account(), e, fakeCtx(), CFG);
@@ -313,9 +321,14 @@ describe("Outlook live sync", () => {
     expect(first.length).toBeGreaterThan(0);
     expect(first.length).toBeLessThan(ids.length);
     expect((await account()).inboxCursorOffset).toBe(first.length);
+    // The Inbox did not take it all.
+    expect(await getDb().select().from(sentEmails)).toHaveLength(1);
+    // An expired delta link is read again from here: not past what is left.
+    expect((await account()).lastSyncedAt).toBeNull();
 
     await withQueryBudget(900, sync);
     expect(await stored()).toEqual(ids);
+    expect((await account()).lastSyncedAt).not.toBeNull();
   });
 
   it("skips drafts and removals, and mirrors Sent Items as sent mail", async () => {

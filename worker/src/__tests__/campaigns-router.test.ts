@@ -7,7 +7,9 @@ import {
   cleanDb,
   createTestUser,
   getDb,
+  withQueryBudget,
 } from "./helpers";
+import { createDb } from "../db/client";
 import { asyncJobs } from "../db/async-jobs.schema";
 import { auditEvents } from "../db/audit-events.schema";
 import { campaignEvents } from "../db/campaign-events.schema";
@@ -20,6 +22,7 @@ import { emailTemplates } from "../db/email-templates.schema";
 import { inboxPermissions } from "../db/inbox-permissions.schema";
 import { listMembers } from "../db/list-members.schema";
 import { lists } from "../db/lists.schema";
+import { outboxEmails } from "../db/outbox-emails.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import {
   ALLOWED_TRANSITIONS,
@@ -761,6 +764,43 @@ describe("hourly campaign pass", () => {
       await getDb().select().from(campaigns).where(eq(campaigns.id, "camp-x"))
     )[0];
     expect(c.status).toBe("stalled");
+  });
+
+  it("does not call a campaign stalled while held sends wait for their bookkeeping", async () => {
+    await seedListAndTemplate(1);
+    await seedCampaign("sending", { updatedAt: ts() - 25 * 3600 });
+    for (let i = 0; i < 5; i++) {
+      await getDb()
+        .insert(outboxEmails)
+        .values({
+          id: `held-${i}`,
+          sentEmailId: `se-${i}`,
+          campaignRecipientId: `gone-${i}`,
+          fromAddress: FROM,
+          toAddress: "u0@example.com",
+          subject: "S",
+          transactional: 0,
+          status: "bookkeeping_pending",
+          attempts: 1,
+          nextRetryAt: ts(),
+          createdAt: ts(),
+          updatedAt: ts(),
+        });
+    }
+    const pass = (e: CloudflareBindings) =>
+      runCampaignPass(createDb(e), e, ts());
+    const status = async () =>
+      (await getDb().select().from(campaigns))[0].status;
+
+    // Too few queries for all five: the campaign may be waiting on the rest.
+    await withQueryBudget(57, pass);
+    expect((await getDb().select().from(outboxEmails)).length).toBeGreaterThan(
+      0,
+    );
+    expect(await status()).toBe("sending");
+
+    await withQueryBudget(150, pass);
+    expect(await status()).toBe("stalled");
   });
 
   it("leaves a recently active campaign alone", async () => {

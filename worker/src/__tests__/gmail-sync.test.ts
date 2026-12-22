@@ -1261,55 +1261,46 @@ describe("syncAllGmailAccounts", () => {
     expect(await getDb().select().from(emails)).toHaveLength(0);
   });
 
-  it("stops between messages when queries run out, and resumes there, the longest waiting mailbox first", async () => {
-    for (const n of [1, 2]) {
-      await seedAccount("9000", {
-        id: `acct-${n}`,
-        emailAddress: `box${n}@acme.dev`,
-        refreshToken: `rt-${n}`,
-      });
-      await seedInbox(`box${n}@acme.dev`, null, `acct-${n}`);
-    }
-    const ids = ["m1", "m2", "m3", "m4", "m5", "m6"];
+  it("stops between history records when queries run out, and gets on at every run", async () => {
+    await seedAccount("9000");
+    await seedInbox("support@acme.dev", null);
+    // Three records of three messages: more than one budget below covers.
+    const records = [1, 2, 3].map((r) => ({
+      id: String(9000 + r),
+      messageIds: [1, 2, 3].map((m) => `m${r}-${m}`),
+    }));
+    const ids = records.flatMap((r) => r.messageIds);
     stubGmail({
-      historyIds: ids,
+      records,
       messages: Object.fromEntries(
         ids.map((id) => [
           id,
           {
             raw: rawEmail({
               from: "jane@example.com",
-              deliveredTo: "box1@acme.dev, box2@acme.dev",
+              deliveredTo: "support@acme.dev",
               messageId: `<${id}@example.com>`,
             }),
           },
         ]),
       ),
     });
-    const sync = (e: CloudflareBindings) =>
-      syncAllGmailAccounts(createDb(e), e, fakeCtx());
-    const stored = async (box: string) =>
-      (await getDb().select().from(emails))
-        .filter((row) => row.recipient === box)
-        .map((row) => row.gmailMessageId)
-        .sort();
+    const run = async () => {
+      await withQueryBudget(80, (e) =>
+        syncAllGmailAccounts(createDb(e), e, fakeCtx()),
+      );
+      const [row] = await getDb().select().from(gmailAccounts);
+      return {
+        cursor: row.historyId,
+        stored: (await getDb().select().from(emails))
+          .map((email) => email.gmailMessageId)
+          .sort(),
+      };
+    };
 
-    const first = await withQueryBudget(110, sync);
-    expect(first.used).toBeLessThanOrEqual(110);
-    const before = await stored("box1@acme.dev");
-    expect(before.length).toBeGreaterThan(0);
-    expect(before.length).toBeLessThan(ids.length);
-    // The other mailbox was not started.
-    expect(await stored("box2@acme.dev")).toEqual([]);
-
-    // Not reached last time, so it goes first now.
-    await withQueryBudget(110, sync);
-    expect((await stored("box2@acme.dev")).length).toBeGreaterThan(0);
-    expect(await stored("box1@acme.dev")).toEqual(before);
-
-    await withQueryBudget(900, sync);
-    expect(await stored("box1@acme.dev")).toEqual(ids);
-    expect(await stored("box2@acme.dev")).toEqual(ids);
+    // The same small budget each time: one whole record, never part of one.
+    expect(await run()).toEqual({ cursor: "9001", stored: ids.slice(0, 3) });
+    expect(await run()).toEqual({ cursor: "9002", stored: ids.slice(0, 6) });
   });
 
   it("keeps syncing other accounts when one has a revoked grant", async () => {

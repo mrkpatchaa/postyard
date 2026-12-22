@@ -602,6 +602,8 @@ export async function completeCampaignBookkeeping(
   await checkCampaignCompletion(db, campaign.id);
 }
 
+/** Held sends one run looks at, at most. */
+const RECONCILE_LIMIT = 200;
 /** The D1 queries one held send can take, the completion check included. */
 const RECONCILE_QUERIES = 12;
 /**
@@ -616,11 +618,13 @@ const CAMPAIGN_PASS_RESERVE = 40;
  * Never calls the provider — the message is already delivered, so re-sending
  * would duplicate it. This is the "reconcile, don't resend" half of the
  * `bookkeeping_pending` design.
+ *
+ * `finished` is false when it stopped with held sends it had not looked at.
  */
 export async function reconcileCampaignBookkeeping(
   db: Db,
   env: CloudflareBindings,
-): Promise<number> {
+): Promise<{ reconciled: number; finished: boolean }> {
   const held = await db
     .select()
     .from(outboxEmails)
@@ -630,11 +634,16 @@ export async function reconcileCampaignBookkeeping(
         sql`${outboxEmails.campaignRecipientId} IS NOT NULL`,
       ),
     )
-    .limit(200);
+    .limit(RECONCILE_LIMIT);
 
   let reconciled = 0;
+  // A full page may have more behind it.
+  let finished = held.length < RECONCILE_LIMIT;
   for (const row of held) {
-    if (queryBudgetLeft() < RECONCILE_QUERIES + CAMPAIGN_PASS_RESERVE) break;
+    if (queryBudgetLeft() < RECONCILE_QUERIES + CAMPAIGN_PASS_RESERVE) {
+      finished = false;
+      break;
+    }
     try {
       const recipients = await db
         .select()
@@ -691,7 +700,7 @@ export async function reconcileCampaignBookkeeping(
       console.error(`[campaign] reconcile failed for outbox ${row.id}:`, err);
     }
   }
-  return reconciled;
+  return { reconciled, finished };
 }
 
 // --- Completion ---

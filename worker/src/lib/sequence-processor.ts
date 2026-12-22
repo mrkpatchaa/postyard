@@ -26,12 +26,14 @@ export interface SequenceEmailMessage {
 }
 
 /** Due emails one run queues at most; the next run takes the rest. */
-const DISPATCH_LIMIT = 2700;
+const DISPATCH_LIMIT = 1100;
 /**
- * Emails marked by one statement and pushed by one queue call: D1 binds at
- * most 100 parameters, a queue batch holds at most 100 messages.
+ * Emails marked by one statement and pushed by one queue call. D1 (100
+ * parameters) and a queue batch (100 messages) would allow more, but a crash
+ * between the mark and the push strands the whole chunk in `queued`, as it
+ * stranded one email when they were pushed one by one: so keep it small.
  */
-const DISPATCH_CHUNK = 90;
+const DISPATCH_CHUNK = 25;
 
 /**
  * Cron handler: find due pending emails, those due longest first, and push
@@ -62,7 +64,7 @@ export async function handleScheduled(env: CloudflareBindings): Promise<void> {
 
   if (dueEmails.length === 0) return;
 
-  // Mark as queued first (prevents re-pickup on crash), then push to queue
+  // Mark as queued first (prevents re-pickup on crash), then push to queue.
   let queued = 0;
   for (let start = 0; start < dueEmails.length; start += DISPATCH_CHUNK) {
     // One query to mark a chunk, and one to give it back if the push fails.
@@ -92,6 +94,7 @@ export async function handleScheduled(env: CloudflareBindings): Promise<void> {
       );
     } catch (err) {
       // Nobody else looks at a queued email, so a whole chunk would be lost.
+      // Only those this call marked: another run may have queued the others.
       // If some messages did go out, the consumer drops them (the email is
       // not queued) and the next run queues it again.
       await db
@@ -99,7 +102,10 @@ export async function handleScheduled(env: CloudflareBindings): Promise<void> {
         .set({ status: "pending" })
         .where(
           and(
-            inArray(sequenceEmails.id, ids),
+            inArray(
+              sequenceEmails.id,
+              marked.map(({ id }) => id),
+            ),
             eq(sequenceEmails.status, "queued"),
           ),
         );

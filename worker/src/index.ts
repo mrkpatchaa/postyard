@@ -76,7 +76,11 @@ import { syncAllGmailAccounts } from "./lib/gmail/sync";
 import { ensureBackfillJobs } from "./lib/gmail/backfill-job";
 import { syncAllOutlookAccounts } from "./lib/outlook/sync";
 import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
-import { createQueryBudget, type QueryBudget } from "./lib/query-budget";
+import {
+  createQueryBudget,
+  rotateByHour,
+  type QueryBudget,
+} from "./lib/query-budget";
 import { outlookAccounts } from "./db/outlook-accounts.schema";
 import { schema } from "./db/schema";
 import { notificationsRouter } from "./routers/notifications-router";
@@ -488,7 +492,7 @@ export default {
     // which the Outlook sync needs). They log them themselves
     // instead: a distinct line for an account that synced but failed to
     // ingest a message, and another for an account whose history cursor
-    // expired and had to be re-seeded (see its `results.forEach` for both).
+    // expired and had to be re-seeded (see its loop for both).
     // The `.catch()` below only covers a hard failure of the whole call
     // (e.g. thrown before/outside its own per-account isolation) — per
     // -account failures never reach it, by design.
@@ -578,40 +582,57 @@ interface CronStep {
   ) => Promise<unknown>;
 }
 
-/** Mail that is due, and work people wait on. */
+/**
+ * Mail that is due, and work people wait on. The ceilings add up to
+ * `DELIVERY_QUERIES`, so that a busy step never takes the share of a later one.
+ */
 const DELIVERY_STEPS: CronStep[] = [
-  // One query per 90 emails.
+  // One query per 25 emails, at most 1,100 emails.
   {
     name: "sequence dispatch",
-    max: 35,
+    max: 46,
     min: 3,
     run: (env) => handleScheduled(env),
   },
-  // About 30 retries, at 9 to 16 queries each.
-  { name: "outbox", max: 350, min: 20, run: (env) => processOutbox(env) },
+  // About 25 retries, at 9 to 16 queries each.
+  { name: "outbox", max: 274, min: 20, run: (env) => processOutbox(env) },
   // Before the content cleanup below, which depends on it: an interrupted
   // send's content must be settled before it can be collected.
   {
     name: "JMAP submission maintenance",
-    max: 150,
+    max: 130,
     min: 35,
     run: (env) => runJmapSubmissionMaintenance(env),
   },
   {
-    name: "case repair",
-    max: 100,
-    min: 21,
-    run: (_env, db, now) => repairMissingCases(db, now),
-  },
-  {
     name: "newsletter maintenance",
-    max: 150,
+    max: 120,
     min: 10,
     run: (env) => runNewsletterMaintenance(env),
   },
+  {
+    name: "case repair",
+    max: 50,
+    min: 21,
+    run: (_env, db, now) => repairMissingCases(db, now),
+  },
 ];
 
-/** The prunes, one or a few queries each, then the longer cleanups. */
+/**
+ * First of the housekeeping, every hour: a few queries when no backup is due,
+ * and one that is due must not wait for a quiet hour.
+ */
+const BACKUP_STEP: CronStep = {
+  name: "backups",
+  max: 100,
+  min: 20,
+  run: (env, db, now) => runBackupSchedule(db, env, now),
+};
+
+/**
+ * The prunes and cleanups. Another one goes first each hour, so that a run of
+ * busy hours does not always cut the same ones; none needs another before it.
+ */
 const HOUSEKEEPING_STEPS: CronStep[] = [
   {
     name: "JMAP pruning",
@@ -675,12 +696,6 @@ const HOUSEKEEPING_STEPS: CronStep[] = [
     min: 7,
     run: (env, db, now) => reapThreadBackfills(db, env, now),
   },
-  {
-    name: "backups",
-    max: 100,
-    min: 20,
-    run: (env, db, now) => runBackupSchedule(db, env, now),
-  },
   // At most 500 files, at one query per 90.
   {
     name: "sent attachment reaping",
@@ -728,7 +743,7 @@ async function scheduledChain(budget: QueryBudget): Promise<void> {
   await budget.runStep("delivery", { max: DELIVERY_QUERIES, min: 0 }, () =>
     runSteps(DELIVERY_STEPS),
   );
-  await runSteps(HOUSEKEEPING_STEPS);
+  await runSteps([BACKUP_STEP, ...rotateByHour(HOUSEKEEPING_STEPS, now())]);
   // Last, and whatever the budget says: the doctor's proof that the chain
   // ran (docs/doctor.md).
   await recordCronTick(createDb(env), now()).catch((err) =>

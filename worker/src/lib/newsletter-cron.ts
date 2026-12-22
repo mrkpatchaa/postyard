@@ -56,14 +56,15 @@ const STATS_QUERIES = 4;
  *
  * Reconciliation runs *before* the sweeps: a campaign whose last recipient is
  * only waiting on bookkeeping is finished, and would otherwise be marked
- * `stalled` for a problem that had already resolved itself.
+ * `stalled` for a problem that had already resolved itself. When it could not
+ * get through them all, the stall sweep waits for a run that does.
  */
 export async function runCampaignPass(
   db: ReturnType<typeof drizzle>,
   env: CloudflareBindings,
   now: number,
 ): Promise<void> {
-  await reconcileCampaignBookkeeping(db, env);
+  const { finished } = await reconcileCampaignBookkeeping(db, env);
 
   // Fire what is due. Anything under the overdue threshold still goes out —
   // being late is not a reason to drop a send.
@@ -100,6 +101,11 @@ export async function runCampaignPass(
         sql`${campaigns.scheduledAt} <= ${now - OVERDUE_SECONDS}`,
       ),
     );
+
+  // The rest waits for a run that got through the held sends: a campaign may
+  // look stuck only because of them, and the statistics move `updatedAt`,
+  // which would hide one that is.
+  if (!finished) return;
 
   // Stuck mid-flight: surfaced with a Retry action rather than left looking
   // like it is still working.

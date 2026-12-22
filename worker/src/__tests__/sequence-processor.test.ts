@@ -167,15 +167,15 @@ describe("sequence processor - handleScheduled", () => {
 
     const queue = captureQueue();
     try {
-      // The read, and one chunk of 90.
+      // The read, and one chunk of 25.
       const { used } = await withQueryBudget(3, handleScheduled);
       expect(used).toBe(2);
-      expect(queue.sent).toHaveLength(90);
+      expect(queue.sent).toHaveLength(25);
       const left = await pending();
-      expect(left).toHaveLength(110);
+      expect(left).toHaveLength(175);
       // Those due longest went first.
       expect(Math.min(...left.map((row) => row.scheduledAt))).toBe(
-        now - 1000 + 90,
+        now - 1000 + 25,
       );
 
       await withQueryBudget(100, handleScheduled);

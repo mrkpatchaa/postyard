@@ -639,8 +639,8 @@ describe("reconcileCampaignBookkeeping", () => {
         updatedAt: ts,
       });
 
-    const n = await reconcileCampaignBookkeeping(getDb(), cfEnv());
-    expect(n).toBe(1);
+    const { reconciled } = await reconcileCampaignBookkeeping(getDb(), cfEnv());
+    expect(reconciled).toBe(1);
 
     const r = (
       await getDb()

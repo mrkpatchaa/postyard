@@ -36,6 +36,17 @@ export const SYNCED_MESSAGE_QUERIES = 60;
 /** The same before it starts on a mailbox: its token, inboxes and cursor. */
 export const SYNCED_MAILBOX_QUERIES = SYNCED_MESSAGE_QUERIES + 10;
 
+/**
+ * `items`, starting at another one each hour. When the queries run out before
+ * the end of a list, the ones cut are then not the same every time, and one
+ * that keeps failing does not hold up those behind it.
+ */
+export function rotateByHour<T>(items: T[], nowSeconds: number): T[] {
+  if (items.length === 0) return [];
+  const start = Math.floor(nowSeconds / 3600) % items.length;
+  return [...items.slice(start), ...items.slice(0, start)];
+}
+
 /** What the current step has left. */
 const storage = new AsyncLocalStorage<() => number>();
 

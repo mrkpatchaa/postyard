@@ -41,6 +41,7 @@ import {
   SYNCED_MAILBOX_QUERIES,
   SYNCED_MESSAGE_QUERIES,
   queryBudgetLeft,
+  rotateByHour,
 } from "../query-budget";
 
 /**
@@ -293,7 +294,10 @@ const FOLDER_COLUMNS = {
 
 /**
  * Walk one folder's delta round from its saved place, handling at most
- * `budget` messages. Saves the place after every page and on stopping.
+ * `budget` messages and leaving `keepQueries` of the run's D1 queries (it
+ * always handles one message, or it might never get on). Saves the place
+ * after every page and on stopping, in the row and in `account`, so that a
+ * second call goes on from there. `done` is false when it left mail behind.
  *
  * A delta link Graph has expired is re-seeded from the last successful sync
  * (or the connection), not from now: Graph can filter a fresh round by
@@ -306,8 +310,14 @@ async function syncFolder(
   accessToken: string,
   folder: SyncFolder,
   budget: number,
+  keepQueries: number,
   handle: HandleOutlookMessage,
-): Promise<{ handled: number; counts: MessageOutcome; failed: boolean }> {
+): Promise<{
+  handled: number;
+  counts: MessageOutcome;
+  failed: boolean;
+  done: boolean;
+}> {
   const cols = FOLDER_COLUMNS[folder];
   const state: FolderState = {
     cursor: account[cols.cursor],
@@ -320,6 +330,9 @@ async function syncFolder(
   let handled = 0;
   const counts: MessageOutcome = { ingested: 0, mirrored: 0, skipped: 0 };
   let reseeded = false;
+  const short = () =>
+    queryBudgetLeft() <
+    SYNCED_MESSAGE_QUERIES + (handled > 0 ? keepQueries : 0);
 
   const save = async (
     patch: Partial<typeof outlookAccounts.$inferInsert> = {},
@@ -333,6 +346,8 @@ async function syncFolder(
         ...patch,
       })
       .where(eq(outlookAccounts.id, account.id));
+    account[cols.cursor] = url;
+    account[cols.offset] = offset;
   };
 
   for (;;) {
@@ -357,9 +372,9 @@ async function syncFolder(
     }
 
     while (offset < page.items.length) {
-      if (handled >= budget || queryBudgetLeft() < SYNCED_MESSAGE_QUERIES) {
+      if (handled >= budget || short()) {
         await save();
-        return { handled, counts, failed: false };
+        return { handled, counts, failed: false, done: false };
       }
       const item = page.items[offset];
       if (!item.removed && !item.isDraft) {
@@ -379,7 +394,7 @@ async function syncFolder(
             `Outlook sync failed on message ${item.id} for ${account.emailAddress}: ${reason}`,
           );
           await save({ lastError: `${MESSAGE_FAILED_PREFIX}${item.id}` });
-          return { handled, counts, failed: true };
+          return { handled, counts, failed: true, done: false };
         }
         handled++;
       }
@@ -391,17 +406,18 @@ async function syncFolder(
       offset = 0;
       await save();
       // The place is saved: the next run reads on from this page.
-      if (queryBudgetLeft() < SYNCED_MESSAGE_QUERIES) {
-        return { handled, counts, failed: false };
-      }
+      if (short()) return { handled, counts, failed: false, done: false };
       continue;
     }
     url = page.deltaLink!;
     offset = 0;
     await save();
-    return { handled, counts, failed: false };
+    return { handled, counts, failed: false, done: true };
   }
 }
+
+/** Messages of a run that a busy Inbox leaves to Sent Items. */
+const SENT_MESSAGES = 10;
 
 /** Whether this deployment binds the import Workflow. */
 function hasImportJob(env: CloudflareBindings): boolean {
@@ -410,7 +426,8 @@ function hasImportJob(env: CloudflareBindings): boolean {
 
 /**
  * Poll one connected Outlook mailbox: Inbox, then Sent Items, sharing the
- * per-run budget. Where the import Workflow is not bound, the one-year
+ * per-run budget. A busy Inbox leaves Sent Items a share, then goes on with
+ * what that did not use. Where the import Workflow is not bound, the one-year
  * import runs here in what is left, on the mailbox whose turn it is.
  *
  * Throws on an unrecoverable per-account failure; see `syncAllOutlookAccounts`.
@@ -436,15 +453,26 @@ export async function syncOutlookAccount(
   const { accessToken, handle } = prepared;
 
   let budget = MAX_MESSAGES_PER_RUN;
-  for (const folder of ["inbox", "sentitems"] as const) {
+  // The queries for one message at least, however few this run has.
+  const sentQueries = Math.max(SYNCED_MESSAGE_QUERIES, queryBudgetLeft() / 5);
+  const done = { inbox: false, sentitems: false };
+  const place = { ...account };
+  for (const [folder, keepMessages, keepQueries] of [
+    ["inbox", SENT_MESSAGES, sentQueries],
+    ["sentitems", 0, 0],
+    ["inbox", 0, 0],
+  ] as const) {
+    if (done[folder] || budget <= 0) continue;
     const r = await syncFolder(
       db,
-      account,
+      place,
       accessToken,
       folder,
-      budget,
+      budget - keepMessages,
+      keepQueries,
       handle,
     );
+    done[folder] = r.done;
     budget -= r.handled;
     result.ingested += r.counts.ingested;
     result.mirrored += r.counts.mirrored;
@@ -458,7 +486,9 @@ export async function syncOutlookAccount(
   await db
     .update(outlookAccounts)
     .set({
-      lastSyncedAt: nowSeconds(),
+      // Only when both folders were read to the end: an expired delta link is
+      // read again from this time on, so it must not pass mail left behind.
+      ...(done.inbox && done.sentitems ? { lastSyncedAt: nowSeconds() } : {}),
       lastError: null,
       updatedAt: nowSeconds(),
     })
@@ -512,7 +542,10 @@ export async function syncAllOutlookAccounts(
 ): Promise<void> {
   const cfg = await outlookAuthConfig(db, env);
   if (!cfg) return;
-  const accounts = await db.select().from(outlookAccounts);
+  const accounts = await db
+    .select()
+    .from(outlookAccounts)
+    .orderBy(outlookAccounts.createdAt, outlookAccounts.id);
   if (accounts.length === 0) return;
 
   const importTurn = opts.importTaken
@@ -525,30 +558,25 @@ export async function syncAllOutlookAccounts(
             a.createdAt - b.createdAt,
         )[0]?.id;
 
-  // One after another, longest without a sync first: see
-  // `syncAllGmailAccounts`.
-  accounts.sort((a, b) => (a.lastSyncedAt ?? 0) - (b.lastSyncedAt ?? 0));
-  const results: PromiseSettledResult<SyncResult>[] = [];
-  for (const account of accounts) {
+  // One after another, another one first each hour, each failure recorded
+  // before the next starts: see `syncAllGmailAccounts`.
+  const turns = rotateByHour(accounts, nowSeconds());
+  for (const [i, account] of turns.entries()) {
     if (queryBudgetLeft() < SYNCED_MAILBOX_QUERIES) {
       console.warn(
-        `Outlook sync left ${accounts.length - results.length} mailbox(es) for the next run: query budget.`,
+        `Outlook sync left ${turns.length - i} mailbox(es) for a later run: query budget.`,
       );
       break;
     }
-    results.push(
-      ...(await Promise.allSettled([
-        syncOutlookAccount(db, account, env, ctx, cfg, {
-          importTurn: account.id === importTurn,
-        }),
-      ])),
-    );
-  }
-  for (const [i, r] of results.entries()) {
+    const [r] = await Promise.allSettled([
+      syncOutlookAccount(db, account, env, ctx, cfg, {
+        importTurn: account.id === importTurn,
+      }),
+    ]);
     if (r.status === "fulfilled") {
       if (r.value.failed > 0) {
         console.error(
-          `Outlook sync failed to ingest ${r.value.failed} message(s) for ${accounts[i].emailAddress}`,
+          `Outlook sync failed to ingest ${r.value.failed} message(s) for ${account.emailAddress}`,
         );
       }
       continue;
@@ -556,14 +584,12 @@ export async function syncAllOutlookAccounts(
     // The message only: D1 errors carry bound parameters, tokens included.
     const reason =
       r.reason instanceof Error ? r.reason.message : "unknown error";
-    console.error(
-      `Outlook sync failed for ${accounts[i].emailAddress}: ${reason}`,
-    );
+    console.error(`Outlook sync failed for ${account.emailAddress}: ${reason}`);
     try {
       await db
         .update(outlookAccounts)
         .set({ lastError: failureCode(r.reason), updatedAt: nowSeconds() })
-        .where(eq(outlookAccounts.id, accounts[i].id));
+        .where(eq(outlookAccounts.id, account.id));
     } catch {
       // Already failing; do not stop the others being reported.
     }
