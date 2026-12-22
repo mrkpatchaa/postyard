@@ -4,6 +4,7 @@ import { nanoid } from "nanoid";
 import type { ParsedEmail } from "../email-parser";
 import { jsonList } from "../inbox-permissions";
 import { citedIdsOf } from "../messages/thread-key";
+import { queryBudgetLeft } from "../query-budget";
 import { filesAsJunk, loadInboundRules, matchRules } from "../rules/evaluate";
 import { scoreInbound } from "../spam/filter";
 import { batchSql } from "./batch";
@@ -698,6 +699,11 @@ const REPAIR_GRACE_SECONDS = 10 * 60;
  * 1,000 D1 queries, shared by the whole cron chain.
  */
 const REPAIR_BATCH = 25;
+/**
+ * The most queries one message takes: itself and `MAX_WAITING_CHAIN` more
+ * ahead of it, each read, matched and written.
+ */
+const REPAIR_QUERIES = 20;
 
 /**
  * Decides the case of every message the inbound handler stored and did not
@@ -707,7 +713,8 @@ const REPAIR_BATCH = 25;
  * It writes none for a message the inbox's junk policy files as junk, so
  * every row here is a message that policy let through (`decidePending`).
  *
- * At most 25 a run, oldest first, where each failed attempt counts as an hour
+ * At most 25 a run (fewer when the hourly job is short of queries), oldest
+ * first, where each failed attempt counts as an hour
  * of age less: a message that keeps failing moves back and never holds up
  * the others, and one that failed once is not left behind newer mail for
  * ever. Nothing ages out: a row stays until it is decided or its message is
@@ -728,6 +735,7 @@ export async function repairMissingCases(db: Db, now: number): Promise<number> {
   for (const row of rows) {
     // Messages decided ahead of their turn count: the rest waits a run.
     if (placed.length >= REPAIR_BATCH) break;
+    if (queryBudgetLeft() < REPAIR_QUERIES) break;
     try {
       await decidePending(db, row, now, { placed });
     } catch (error) {

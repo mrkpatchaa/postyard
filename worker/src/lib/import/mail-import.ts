@@ -16,6 +16,7 @@ import { stopSequencesAnsweredBy } from "../cancel-sequence";
 import { isDemoMode } from "../is-dev";
 import {
   IDLE_SECONDS,
+  RECOVER_QUERIES,
   SliceBusyError,
   changesOf,
   claimSlice,
@@ -34,6 +35,7 @@ import {
 import type { MessageRef } from "../messages/types";
 import { rethreadAfterImport } from "../messages/thread-backfill";
 import { notifyMailRefresh } from "../notify-mail-refresh";
+import { queryBudgetLeft } from "../query-budget";
 import { mboxStart, readMessages } from "./mbox-reader";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1245,7 +1247,9 @@ export async function reapMailImports(
       ),
     )
     .limit(100);
+  let sourcesDeleted = 0;
   for (const job of ended) {
+    if (queryBudgetLeft() < 1) break;
     const params = importParams(job);
     if (params.uploadId) {
       await env.R2.resumeMultipartUpload(job.storageKey!, params.uploadId)
@@ -1259,6 +1263,7 @@ export async function reapMailImports(
         params: JSON.stringify({ ...params, sourceDeleted: true }),
       })
       .where(eq(asyncJobs.id, job.id));
+    sourcesDeleted++;
   }
 
   const abandoned = await db
@@ -1272,8 +1277,11 @@ export async function reapMailImports(
       ),
     )
     .limit(100);
+  let failed = 0;
   for (const job of abandoned) {
+    if (queryBudgetLeft() < RECOVER_QUERIES) break;
     await failMailImport(db, job.id, "the upload was not finished");
+    failed++;
   }
 
   const idle = await db
@@ -1288,8 +1296,8 @@ export async function reapMailImports(
     )
     .limit(100);
   let resumed = 0;
-  let failed = abandoned.length;
   for (const job of idle) {
+    if (queryBudgetLeft() < RECOVER_QUERIES) break;
     const recovery = await recoverIdleJob<ImportParams>(db, job, nowSeconds);
     if (recovery.action === "fail") {
       await failMailImport(db, job.id, "stalled");
@@ -1299,7 +1307,7 @@ export async function reapMailImports(
       resumed++;
     }
   }
-  return { sourcesDeleted: ended.length, resumed, failed };
+  return { sourcesDeleted, resumed, failed };
 }
 
 /** Tells the admin the import is done: open tabs and Web Push. */

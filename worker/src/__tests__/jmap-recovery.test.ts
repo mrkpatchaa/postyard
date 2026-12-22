@@ -7,7 +7,9 @@ import {
   createTestEmail,
   createTestPerson,
   getDb,
+  withQueryBudget,
 } from "./helpers";
+import { createDb } from "../db/client";
 import { attachments } from "../db/attachments.schema";
 import { caseEvents, caseMessages, cases } from "../db/cases.schema";
 import { emails } from "../db/emails.schema";
@@ -835,5 +837,50 @@ describe("JMAP submission recovery", () => {
     expect(
       (await one(getDb().select().from(jmapSubmissions)))?.attemptState,
     ).toBe("accepted");
+  });
+});
+
+describe("JMAP maintenance on a query budget", () => {
+  beforeAll(applyMigrations);
+  beforeEach(cleanDb);
+
+  it("settles the interrupted submissions that fit, and the rest at the next run", async () => {
+    const { authorId } = await seedAccount();
+    await insertTestContent({ id: "c1", userId: authorId });
+    for (const n of [1, 2, 3, 4]) {
+      await insertTestSubmission({
+        id: `e${n}`,
+        userId: authorId,
+        draftId: `d${n}`,
+        contentId: "c1",
+        sentEmailId: `s${n}`,
+        attemptState: "claimed",
+        createdAt: OLD,
+      });
+    }
+    const recover = (e: CloudflareBindings) =>
+      recoverClaimedSubmissions(createDb(e), e, NOW);
+    const first = await withQueryBudget(25, recover);
+    expect(first.used).toBeLessThanOrEqual(25);
+    expect(first.result).toBeGreaterThan(0);
+    expect(await getDb().select().from(jmapSubmissions)).toHaveLength(
+      4 - first.result,
+    );
+    expect(first.result).toBeLessThan(4);
+    await withQueryBudget(150, recover);
+    expect(await getDb().select().from(jmapSubmissions)).toHaveLength(0);
+  });
+
+  it("collects the unreferenced content that fits, and the rest at the next run", async () => {
+    const { authorId } = await seedAccount();
+    for (const n of [1, 2, 3, 4]) {
+      await insertTestContent({ id: `c${n}`, userId: authorId });
+    }
+    const collect = (e: CloudflareBindings) =>
+      collectUnreferencedContent(createDb(e), e, NOW + 7200);
+    expect(await withQueryBudget(6, collect)).toEqual({ result: 2, used: 5 });
+    expect(await getDb().select().from(jmapMessageContent)).toHaveLength(2);
+    expect(await withQueryBudget(100, collect)).toEqual({ result: 2, used: 5 });
+    expect(await getDb().select().from(jmapMessageContent)).toHaveLength(0);
   });
 });

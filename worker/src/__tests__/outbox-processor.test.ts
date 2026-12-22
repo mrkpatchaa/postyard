@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
 import {
@@ -7,6 +7,7 @@ import {
   createTestUser,
   createTestPerson,
   getDb,
+  withQueryBudget,
 } from "./helpers";
 import { outboxEmails } from "../db/outbox-emails.schema";
 import { sentEmails } from "../db/sent-emails.schema";
@@ -14,7 +15,11 @@ import { sequenceEmails } from "../db/sequence-emails.schema";
 import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
 import { sequences } from "../db/sequences.schema";
 import { suppressions } from "../db/suppressions.schema";
-import { attemptOutboxRow, MAX_OUTBOX_ATTEMPTS } from "../lib/outbox";
+import {
+  attemptOutboxRow,
+  MAX_OUTBOX_ATTEMPTS,
+  processOutbox,
+} from "../lib/outbox";
 import type {
   EmailSender,
   SendEmailParams,
@@ -272,5 +277,54 @@ describe("attemptOutboxRow", () => {
       .from(sequenceEnrollments)
       .where(eq(sequenceEnrollments.id, "enr-1"));
     expect(enr[0].status).toBe("completed");
+  });
+});
+
+describe("processOutbox", () => {
+  beforeAll(applyMigrations);
+  beforeEach(cleanDb);
+
+  it("retries what the query budget allows, and the rest at the next run", async () => {
+    const db = getDb();
+    const now = Math.floor(Date.now() / 1000);
+    for (let i = 0; i < 6; i++) {
+      await db.insert(outboxEmails).values({
+        id: `ob-${i}`,
+        sentEmailId: `se-${i}`,
+        fromAddress: "me@postyard.test",
+        toAddress: `to-${i}@example.com`,
+        subject: "Hi",
+        bodyHtml: "<p>Hi</p>",
+        transactional: 1,
+        status: "pending",
+        attempts: 1,
+        // The last one inserted has been due longest.
+        nextRetryAt: now - 100 - i,
+        createdAt: now - 1000,
+        updatedAt: now - 1000,
+      });
+    }
+    const fetchMock = vi.fn(async () => Response.json({ id: "prov-1" }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { used } = await withQueryBudget(30, processOutbox);
+      expect(used).toBeLessThanOrEqual(30);
+      const left = await db.select().from(outboxEmails);
+      const sent = 6 - left.length;
+      expect(sent).toBeGreaterThan(0);
+      expect(sent).toBeLessThan(6);
+      expect(fetchMock).toHaveBeenCalledTimes(sent);
+      // Those due longest went first; the others were not claimed.
+      expect(left.map((row) => row.id).sort()).toEqual(
+        Array.from({ length: 6 - sent }, (_, i) => `ob-${i}`),
+      );
+      expect(left.every((row) => row.attempts === 1)).toBe(true);
+
+      await withQueryBudget(200, processOutbox);
+      expect(await db.select().from(outboxEmails)).toHaveLength(0);
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -75,7 +75,13 @@ import { reapExpiredUploads } from "./jmap/upload";
 import { syncAllGmailAccounts } from "./lib/gmail/sync";
 import { ensureBackfillJobs } from "./lib/gmail/backfill-job";
 import { syncAllOutlookAccounts } from "./lib/outlook/sync";
-import { drizzle } from "drizzle-orm/d1";
+import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
+import {
+  createQueryBudget,
+  rotateByHour,
+  type QueryBudget,
+} from "./lib/query-budget";
+import { outlookAccounts } from "./db/outlook-accounts.schema";
 import { schema } from "./db/schema";
 import { notificationsRouter } from "./routers/notifications-router";
 import { blocklistRouter } from "./routers/blocklist-router";
@@ -486,33 +492,48 @@ export default {
     // which the Outlook sync needs). They log them themselves
     // instead: a distinct line for an account that synced but failed to
     // ingest a message, and another for an account whose history cursor
-    // expired and had to be re-seeded (see its `results.forEach` for both).
+    // expired and had to be re-seeded (see its loop for both).
     // The `.catch()` below only covers a hard failure of the whole call
     // (e.g. thrown before/outside its own per-account isolation) — per
     // -account failures never reach it, by design.
     ctx.waitUntil(
       runWithAudit(systemActor("cron"), async () => {
-        await scheduledChain(env);
-        const db = drizzle(env.DB, { schema });
+        // Everything below shares one invocation's D1 queries.
+        const budget = createQueryBudget(env, CRON_QUERIES);
+        await budget.runStep("chain", { max: CHAIN_QUERIES, min: 0 }, () =>
+          scheduledChain(budget),
+        );
+        const db = drizzle(budget.env.DB, { schema });
+        const syncQueries = () => budget.remaining() - IMPORT_START_QUERIES;
         // Each provider isolated from the other: a hard Gmail failure must
         // not stop Outlook mailboxes syncing, or the reverse.
         let importTaken = false;
         try {
-          importTaken = (await syncAllGmailAccounts(db, env, ctx)).importTaken;
+          const max = await gmailSyncQueries(db, syncQueries());
+          const synced = await budget.runStep(
+            "gmail sync",
+            { max, min: 1 },
+            () => syncAllGmailAccounts(db, budget.env, ctx),
+          );
+          importTaken = synced?.importTaken ?? false;
         } catch (err) {
           console.error(
             `[cron] gmail sync failed: ${err instanceof Error ? err.message : "unknown error"}`,
           );
         }
         try {
-          await syncAllOutlookAccounts(db, env, ctx, { importTaken });
+          await budget.runStep(
+            "outlook sync",
+            { max: syncQueries(), min: 1 },
+            () => syncAllOutlookAccounts(db, budget.env, ctx, { importTaken }),
+          );
         } catch (err) {
           console.error(
             `[cron] outlook sync failed: ${err instanceof Error ? err.message : "unknown error"}`,
           );
         }
         // After the sync, so an account it just found unmapped is skipped.
-        await ensureBackfillJobs(db, env);
+        await ensureBackfillJobs(db, budget.env);
       }).catch((err) =>
         // The message only, never the error object. This frame begins with
         // `getAccessToken`, whose last act is a D1 UPDATE binding the
@@ -533,143 +554,214 @@ export default {
 };
 
 /**
+ * D1 queries one hourly run may use. D1 allows 1,000 per invocation; the rest
+ * is for a row that takes more than its loop reckoned.
+ */
+const CRON_QUERIES = 950;
+/** Of those, what the chain may use: the mailbox syncs always have the rest. */
+const CHAIN_QUERIES = 700;
+/** Of those, what the steps people wait on may use: housekeeping has the rest. */
+const DELIVERY_QUERIES = 620;
+/** Kept by the mailbox syncs for starting the next one-year import. */
+const IMPORT_START_QUERIES = 15;
+
+/**
+ * One step of the hourly chain. It uses at most `max` D1 queries and stops
+ * early, cleanly, when they run out; with fewer than `min` left it is skipped
+ * and logged. Either way the next run goes on with the work.
+ */
+interface CronStep {
+  /** As in the log: "[cron] <name> failed", "[cron] <name> skipped". */
+  name: string;
+  max: number;
+  min: number;
+  run: (
+    env: CloudflareBindings,
+    db: ReturnType<typeof createDb>,
+    now: number,
+  ) => Promise<unknown>;
+}
+
+/**
+ * Mail that is due, and work people wait on. The ceilings add up to
+ * `DELIVERY_QUERIES`, so that a busy step never takes the share of a later one.
+ */
+const DELIVERY_STEPS: CronStep[] = [
+  // One query per 25 emails, at most 1,100 emails.
+  {
+    name: "sequence dispatch",
+    max: 46,
+    min: 3,
+    run: (env) => handleScheduled(env),
+  },
+  // About 25 retries, at 9 to 16 queries each.
+  { name: "outbox", max: 274, min: 20, run: (env) => processOutbox(env) },
+  // Before the content cleanup below, which depends on it: an interrupted
+  // send's content must be settled before it can be collected.
+  {
+    name: "JMAP submission maintenance",
+    max: 130,
+    min: 35,
+    run: (env) => runJmapSubmissionMaintenance(env),
+  },
+  {
+    name: "newsletter maintenance",
+    max: 120,
+    min: 10,
+    run: (env) => runNewsletterMaintenance(env),
+  },
+  {
+    name: "case repair",
+    max: 50,
+    min: 21,
+    run: (_env, db, now) => repairMissingCases(db, now),
+  },
+];
+
+/**
+ * First of the housekeeping, every hour: a few queries when no backup is due,
+ * and one that is due must not wait for a quiet hour.
+ */
+const BACKUP_STEP: CronStep = {
+  name: "backups",
+  max: 100,
+  min: 20,
+  run: (env, db, now) => runBackupSchedule(db, env, now),
+};
+
+/**
+ * The prunes and cleanups. Another one goes first each hour, so that a run of
+ * busy hours does not always cut the same ones; none needs another before it.
+ */
+const HOUSEKEEPING_STEPS: CronStep[] = [
+  {
+    name: "JMAP pruning",
+    max: 1,
+    min: 1,
+    run: (_env, db, now) => pruneJmapChanges(db, now),
+  },
+  // This one and the next: at most 10 batches.
+  {
+    name: "audit log pruning",
+    max: 10,
+    min: 10,
+    run: (env, db, now) => pruneAuditEvents(db, now, auditRetentionDays(env)),
+  },
+  {
+    name: "idempotency key pruning",
+    max: 10,
+    min: 10,
+    run: (_env, db, now) => pruneSendIdempotency(db, now),
+  },
+  {
+    name: "webhook delivery sweep",
+    max: 100,
+    min: 3,
+    run: (env, db, now) => sweepWebhookDeliveries(env, db, now),
+  },
+  {
+    name: "send counter pruning",
+    max: 1,
+    min: 1,
+    run: (_env, db, now) => pruneSendCounters(db, now),
+  },
+  // At most 20 batches.
+  {
+    name: "auth rate limit pruning",
+    max: 20,
+    min: 20,
+    run: (_env, db) => pruneAuthRateLimits(db, Date.now()),
+  },
+  {
+    name: "spam token pruning",
+    max: 100,
+    min: 3,
+    run: (_env, db) => pruneSpamTokens(db),
+  },
+  {
+    name: "export reaping",
+    max: 100,
+    min: 8,
+    run: (env, db, now) => reapMailExports(db, env, now),
+  },
+  {
+    name: "import reaping",
+    max: 100,
+    min: 9,
+    run: (env, db, now) => reapMailImports(db, env, now),
+  },
+  {
+    name: "thread backfill recovery",
+    max: 100,
+    min: 7,
+    run: (env, db, now) => reapThreadBackfills(db, env, now),
+  },
+  // At most 500 files, at one query per 90.
+  {
+    name: "sent attachment reaping",
+    max: 100,
+    min: 2,
+    run: (env, db, now) => reapOrphanSentAttachments(db, env, now),
+  },
+  {
+    name: "JMAP upload reaping",
+    max: 100,
+    min: 7,
+    run: (env, db, now) => reapExpiredUploads(db, env, now),
+  },
+  // Two queries per message, and every saved draft leaves one behind: more
+  // than the other cleanups, for what a busy hour of drafting produces.
+  {
+    name: "JMAP content GC",
+    max: 250,
+    min: 3,
+    run: (env, db, now) => collectUnreferencedContent(db, env, now),
+  },
+  // One batch, then a query for each sender (at most 40).
+  {
+    name: "test mail pruning",
+    max: 100,
+    min: 45,
+    run: (env, db, now) => pruneTestMail(db, env, now),
+  },
+];
+
+/**
  * Every scheduled job, in order, on every cron tick. Each step catches its
  * own failure so a later one still runs.
  */
-function scheduledChain(env: CloudflareBindings): Promise<unknown> {
-  return (
-    handleScheduled(env)
-      .catch((err) => console.error("[cron] sequence dispatch failed:", err))
-      .then(() => processOutbox(env))
-      // Newsletter retention sweep. Chained after the delivery work and
-      // separately caught so a cleanup failure can never stop mail going out.
-      .then(() => runNewsletterMaintenance(env))
-      .catch((err) =>
-        console.error("[cron] outbox/newsletter maintenance failed:", err),
-      )
-      .then(() =>
-        pruneJmapChanges(createDb(env), Math.floor(Date.now() / 1000)).catch(
-          (err) => console.error("[cron] JMAP pruning failed:", err),
-        ),
-      )
-      .then(() =>
-        pruneAuditEvents(
-          createDb(env),
-          Math.floor(Date.now() / 1000),
-          auditRetentionDays(env),
-        ).catch((err) =>
-          console.error("[cron] audit log pruning failed:", err),
-        ),
-      )
-      .then(() =>
-        pruneSendIdempotency(
-          createDb(env),
-          Math.floor(Date.now() / 1000),
-        ).catch((err) =>
-          console.error("[cron] idempotency key pruning failed:", err),
-        ),
-      )
-      .then(() =>
-        sweepWebhookDeliveries(
-          env,
-          createDb(env),
-          Math.floor(Date.now() / 1000),
-        ).catch((err) =>
-          console.error("[cron] webhook delivery sweep failed:", err),
-        ),
-      )
-      .then(() =>
-        pruneSendCounters(createDb(env), Math.floor(Date.now() / 1000)).catch(
-          (err) => console.error("[cron] send counter pruning failed:", err),
-        ),
-      )
-      .then(() =>
-        pruneAuthRateLimits(createDb(env), Date.now()).catch((err) =>
-          console.error("[cron] auth rate limit pruning failed:", err),
-        ),
-      )
-      .then(() =>
-        pruneSpamTokens(createDb(env)).catch((err) =>
-          console.error("[cron] spam token pruning failed:", err),
-        ),
-      )
-      .then(() =>
-        reapMailExports(
-          createDb(env),
-          env,
-          Math.floor(Date.now() / 1000),
-        ).catch((err) => console.error("[cron] export reaping failed:", err)),
-      )
-      .then(() =>
-        reapMailImports(
-          createDb(env),
-          env,
-          Math.floor(Date.now() / 1000),
-        ).catch((err) => console.error("[cron] import reaping failed:", err)),
-      )
-      .then(() =>
-        reapThreadBackfills(
-          createDb(env),
-          env,
-          Math.floor(Date.now() / 1000),
-        ).catch((err) =>
-          console.error("[cron] thread backfill recovery failed:", err),
-        ),
-      )
-      .then(() =>
-        repairMissingCases(createDb(env), Math.floor(Date.now() / 1000)).catch(
-          (err) => console.error("[cron] case repair failed:", err),
-        ),
-      )
-      .then(() =>
-        runBackupSchedule(
-          createDb(env),
-          env,
-          Math.floor(Date.now() / 1000),
-        ).catch((err) => console.error("[cron] backups failed:", err)),
-      )
-      .then(() =>
-        reapOrphanSentAttachments(
-          createDb(env),
-          env,
-          Math.floor(Date.now() / 1000),
-        ).catch((err) =>
-          console.error("[cron] sent attachment reaping failed:", err),
-        ),
-      )
-      .then(() =>
-        reapExpiredUploads(
-          createDb(env),
-          env,
-          Math.floor(Date.now() / 1000),
-        ).catch((err) =>
-          console.error("[cron] JMAP upload reaping failed:", err),
-        ),
-      )
-      // JMAP submission recovery, before the content GC it depends on: an
-      // interrupted send's content must be settled before it can be collected.
-      .then(() =>
-        runJmapSubmissionMaintenance(env).catch((err) =>
-          console.error("[cron] JMAP submission maintenance failed:", err),
-        ),
-      )
-      .then(() =>
-        collectUnreferencedContent(
-          createDb(env),
-          env,
-          Math.floor(Date.now() / 1000),
-        ).catch((err) => console.error("[cron] JMAP content GC failed:", err)),
-      )
-      .then(() =>
-        pruneTestMail(createDb(env), env, Math.floor(Date.now() / 1000)).catch(
-          (err) => console.error("[cron] test mail pruning failed:", err),
-        ),
-      )
-      // Last: the doctor's proof that the chain ran (docs/doctor.md).
-      .then(() =>
-        recordCronTick(createDb(env), Math.floor(Date.now() / 1000)).catch(
-          (err) => console.error("[cron] cron tick record failed:", err),
-        ),
-      )
+async function scheduledChain(budget: QueryBudget): Promise<void> {
+  const { env } = budget;
+  const now = () => Math.floor(Date.now() / 1000);
+  const runSteps = async (steps: CronStep[]) => {
+    for (const { name, max, min, run } of steps) {
+      await budget
+        .runStep(name, { max, min }, () => run(env, createDb(env), now()))
+        .catch((err) => console.error(`[cron] ${name} failed:`, err));
+    }
+  };
+  await budget.runStep("delivery", { max: DELIVERY_QUERIES, min: 0 }, () =>
+    runSteps(DELIVERY_STEPS),
   );
+  await runSteps([BACKUP_STEP, ...rotateByHour(HOUSEKEEPING_STEPS, now())]);
+  // Last, and whatever the budget says: the doctor's proof that the chain
+  // ran (docs/doctor.md).
+  await recordCronTick(createDb(env), now()).catch((err) =>
+    console.error("[cron] cron tick record failed:", err),
+  );
+}
+
+/**
+ * The most the Gmail sync may use: half of what is left when an Outlook
+ * mailbox is connected too, so that neither provider starves the other.
+ */
+async function gmailSyncQueries(
+  db: DrizzleD1Database<typeof schema>,
+  left: number,
+): Promise<number> {
+  const outlook = await db
+    .select({ id: outlookAccounts.id })
+    .from(outlookAccounts)
+    .limit(1);
+  return outlook.length > 0 ? Math.floor(left / 2) : left;
 }

@@ -25,6 +25,7 @@ import {
 import { resolveAllowedInboxes } from "../lib/inbox-permissions";
 import { bracketedMessageId, deliveredMessageId } from "../lib/message-id";
 import type { OutboxSendResult } from "../lib/outbox";
+import { queryBudgetLeft } from "../lib/query-budget";
 import { discardSentAttachments } from "../lib/sent-attachments";
 import {
   buildSubmissionMessage,
@@ -55,6 +56,12 @@ const OVERDUE_GRACE_SECONDS = 60;
 const SWEEP_BATCH = 50;
 /** Overdue batches one hourly sweep works through before leaving the rest. */
 const SWEEP_MAX_BATCHES = 10;
+/** The D1 queries one release can take, from its claim to its audit event. */
+const RELEASE_QUERIES = 25;
+/** The D1 queries of settling one interrupted release. */
+const RECOVER_RELEASE_QUERIES = 8;
+/** The D1 queries of moving one canceled send back to Drafts. */
+const RESTORE_QUERIES = 8;
 
 export async function enqueueRelease(
   env: CloudflareBindings,
@@ -486,6 +493,7 @@ export async function releaseOverdueSubmissions(
     ).filter(({ id }) => !tried.has(id));
     if (due.length === 0) break;
     for (const { id } of due.slice(0, SWEEP_BATCH)) {
+      if (queryBudgetLeft() < RELEASE_QUERIES) return released;
       tried.add(id);
       try {
         const outcome = await releaseScheduledSubmission(env, id, {
@@ -524,6 +532,7 @@ export async function recoverReleasingSubmissions(
     .limit(SWEEP_BATCH);
   let settled = 0;
   for (const row of stuck) {
+    if (queryBudgetLeft() < RECOVER_RELEASE_QUERIES) break;
     try {
       const [outbox] = await db
         .select({
@@ -750,6 +759,7 @@ export async function restoreOwedDrafts(
     .limit(SWEEP_BATCH);
   let restored = 0;
   for (const submission of owed) {
+    if (queryBudgetLeft() < RESTORE_QUERIES) break;
     try {
       const target = await webRestoreTarget(db, submission.id);
       const moved = target

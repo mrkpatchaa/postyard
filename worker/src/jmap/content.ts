@@ -4,6 +4,7 @@ import { jmapDrafts } from "../db/jmap-drafts.schema";
 import { jmapMessageContent } from "../db/jmap-message-content.schema";
 import { htmlToText } from "../lib/html-to-text";
 import { isInboxAllowed, type AllowedInboxes } from "../lib/inbox-permissions";
+import { queryBudgetLeft } from "../lib/query-budget";
 import {
   publicBodyPartBlobId,
   publicRawBlobId,
@@ -423,6 +424,8 @@ export async function collectUnreferencedContent(
   `);
   let removed = 0;
   for (const row of rows) {
+    // One query to check the row again, one to delete it.
+    if (queryBudgetLeft() < 2) break;
     if (await deleteContentIfUnreferenced(db, env, row.id)) removed += 1;
   }
   return removed;

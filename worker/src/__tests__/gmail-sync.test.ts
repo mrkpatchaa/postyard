@@ -25,7 +25,8 @@ import {
 } from "../lib/gmail/sync";
 import { ensureBackfillJobs, runBackfillJob } from "../lib/gmail/backfill-job";
 import { BACKFILL_WINDOW_SECONDS } from "../lib/gmail/backfill";
-import { getDb, applyMigrations, cleanDb } from "./helpers";
+import { createDb } from "../db/client";
+import { getDb, applyMigrations, cleanDb, withQueryBudget } from "./helpers";
 import { armLiveSteps } from "./mailbox-ingest-fixture";
 
 const KEY = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
@@ -1258,6 +1259,48 @@ describe("syncAllGmailAccounts", () => {
     // an error, on every hourly cron tick.
     expect(fetchMock).not.toHaveBeenCalled();
     expect(await getDb().select().from(emails)).toHaveLength(0);
+  });
+
+  it("stops between history records when queries run out, and gets on at every run", async () => {
+    await seedAccount("9000");
+    await seedInbox("support@acme.dev", null);
+    // Three records of three messages: more than one budget below covers.
+    const records = [1, 2, 3].map((r) => ({
+      id: String(9000 + r),
+      messageIds: [1, 2, 3].map((m) => `m${r}-${m}`),
+    }));
+    const ids = records.flatMap((r) => r.messageIds);
+    stubGmail({
+      records,
+      messages: Object.fromEntries(
+        ids.map((id) => [
+          id,
+          {
+            raw: rawEmail({
+              from: "jane@example.com",
+              deliveredTo: "support@acme.dev",
+              messageId: `<${id}@example.com>`,
+            }),
+          },
+        ]),
+      ),
+    });
+    const run = async () => {
+      await withQueryBudget(80, (e) =>
+        syncAllGmailAccounts(createDb(e), e, fakeCtx()),
+      );
+      const [row] = await getDb().select().from(gmailAccounts);
+      return {
+        cursor: row.historyId,
+        stored: (await getDb().select().from(emails))
+          .map((email) => email.gmailMessageId)
+          .sort(),
+      };
+    };
+
+    // The same small budget each time: one whole record, never part of one.
+    expect(await run()).toEqual({ cursor: "9001", stored: ids.slice(0, 3) });
+    expect(await run()).toEqual({ cursor: "9002", stored: ids.slice(0, 6) });
   });
 
   it("keeps syncing other accounts when one has a revoked grant", async () => {

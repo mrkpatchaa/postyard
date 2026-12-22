@@ -100,6 +100,9 @@ export async function releaseClaim<T extends SliceState>(
     .catch(() => {});
 }
 
+/** The most D1 queries one idle job takes: recovered, or failed and audited. */
+export const RECOVER_QUERIES = 6;
+
 /**
  * For the hourly run: whether a running job that stopped moving should be
  * queued again (`resume`, its params already updated), has failed (`fail`),

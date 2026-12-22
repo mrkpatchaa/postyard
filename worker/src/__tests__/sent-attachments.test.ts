@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
-import { applyMigrations, cleanDb, getDb } from "./helpers";
+import { applyMigrations, cleanDb, getDb, withQueryBudget } from "./helpers";
 import { attachments } from "../db/attachments.schema";
+import { createDb } from "../db/client";
 import { sentEmails } from "../db/sent-emails.schema";
 import { outboxEmails } from "../db/outbox-emails.schema";
 import {
@@ -233,6 +234,47 @@ describe("sent attachment lifecycle", () => {
     expect(await rowsFor("se-has-sent")).toHaveLength(1);
     expect(await rowsFor("se-has-outbox")).toHaveLength(1);
     expect(await rowsFor("no-such-email")).toHaveLength(1);
+  });
+});
+
+describe("reapOrphanSentAttachments on a query budget", () => {
+  beforeAll(applyMigrations);
+  beforeEach(cleanDb);
+
+  it("removes what the budget allows, and the rest at the next run", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const files = Array.from({ length: 100 }, (_, i) =>
+      getDb()
+        .insert(attachments)
+        .values({
+          id: `o-${i}`,
+          emailId: "se-many",
+          kind: "sent" as const,
+          filename: "a.txt",
+          contentType: "text/plain",
+          size: 1,
+          r2Key: `attachments/sent/se-many/${i}/a.txt`,
+          contentId: null,
+          createdAt: now - 7200,
+        }),
+    );
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await getDb().batch(files as any);
+    for (const key of ["0", "99"]) {
+      await env.R2.put(`attachments/sent/se-many/${key}/a.txt`, "x");
+    }
+    const reap = (e: CloudflareBindings) =>
+      reapOrphanSentAttachments(createDb(e), e, now);
+
+    // The read, and one statement for 90 files.
+    const first = await withQueryBudget(2, reap);
+    expect(first).toEqual({ result: 90, used: 2 });
+    expect(await rowsFor("se-many")).toHaveLength(10);
+
+    const second = await withQueryBudget(100, reap);
+    expect(second).toEqual({ result: 10, used: 2 });
+    expect(await rowsFor("se-many")).toHaveLength(0);
+    expect(await objectsUnder("attachments/sent/se-many/")).toEqual([]);
   });
 });
 

@@ -3,6 +3,7 @@ import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { schema } from "../../db/schema";
 import { gmailAccounts } from "../../db/gmail-accounts.schema";
 import { listMessages } from "./api";
+import { SYNCED_MESSAGE_QUERIES, queryBudgetLeft } from "../query-budget";
 import { MESSAGE_FAILED_PREFIX } from "./error-codes";
 import type { GmailAccountRow, HandleMessage } from "./sync";
 
@@ -90,7 +91,7 @@ export async function backfillAccount(
     });
 
     while (offset < page.ids.length) {
-      if (handled >= budget) {
+      if (handled >= budget || queryBudgetLeft() < SYNCED_MESSAGE_QUERIES) {
         await save({});
         return { handled, failed: 0, done: false };
       }

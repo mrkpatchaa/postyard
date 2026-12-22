@@ -7,6 +7,7 @@ import {
   refreshCampaignStats,
 } from "./campaign-sender";
 import { purgeFinishedImports } from "./list-import";
+import { queryBudgetLeft } from "./query-budget";
 import {
   backfillContactPersonIds,
   purgeExpiredCampaignEvents,
@@ -45,19 +46,25 @@ export const STALL_SECONDS = 24 * 3600;
 /** A scheduled campaign this far past its time is not fired silently. */
 export const OVERDUE_SECONDS = 24 * 3600;
 
+/** The D1 queries that starting one campaign can take. */
+const BEGIN_SEND_QUERIES = 15;
+/** The D1 queries of one `refreshCampaignStats`. */
+const STATS_QUERIES = 4;
+
 /**
  * The hourly campaign pass, in order.
  *
  * Reconciliation runs *before* the sweeps: a campaign whose last recipient is
  * only waiting on bookkeeping is finished, and would otherwise be marked
- * `stalled` for a problem that had already resolved itself.
+ * `stalled` for a problem that had already resolved itself. When it could not
+ * get through them all, the stall sweep waits for a run that does.
  */
 export async function runCampaignPass(
   db: ReturnType<typeof drizzle>,
   env: CloudflareBindings,
   now: number,
 ): Promise<void> {
-  await reconcileCampaignBookkeeping(db, env);
+  const { finished } = await reconcileCampaignBookkeeping(db, env);
 
   // Fire what is due. Anything under the overdue threshold still goes out —
   // being late is not a reason to drop a send.
@@ -72,8 +79,10 @@ export async function runCampaignPass(
         sql`${campaigns.scheduledAt} > ${now - OVERDUE_SECONDS}`,
       ),
     )
+    .orderBy(campaigns.scheduledAt)
     .limit(50);
   for (const c of due) {
+    if (queryBudgetLeft() < BEGIN_SEND_QUERIES) break;
     const failure = await beginCampaignSend(db, env, c.id);
     if (failure !== null) {
       console.error(`[cron] scheduled send failed for ${c.id}:`, failure.error);
@@ -93,6 +102,11 @@ export async function runCampaignPass(
       ),
     );
 
+  // The rest waits for a run that got through the held sends: a campaign may
+  // look stuck only because of them, and the statistics move `updatedAt`,
+  // which would hide one that is.
+  if (!finished) return;
+
   // Stuck mid-flight: surfaced with a Retry action rather than left looking
   // like it is still working.
   await db
@@ -105,13 +119,16 @@ export async function runCampaignPass(
       ),
     );
 
-  // Advisory cache only; nothing reads it for a correctness decision.
+  // Advisory cache only; nothing reads it for a correctness decision. A
+  // refresh moves `updatedAt`, so the ones a short run leaves come first next.
   const recent = await db
     .select({ id: campaigns.id })
     .from(campaigns)
     .where(sql`${campaigns.updatedAt} >= ${now - 48 * 3600}`)
+    .orderBy(campaigns.updatedAt)
     .limit(100);
   for (const c of recent) {
+    if (queryBudgetLeft() < STATS_QUERIES) break;
     await refreshCampaignStats(db, c.id);
   }
 }

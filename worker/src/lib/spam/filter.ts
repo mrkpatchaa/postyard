@@ -6,6 +6,7 @@ import {
   spamTraining,
 } from "../../db/spam-filter.schema";
 import type { MessageRef } from "../messages/types";
+import { queryBudgetLeft } from "../query-budget";
 import { modelReady, score, type TokenCounts } from "./score";
 import { MAX_TOKENS, tokenize, type TokenizableMessage } from "./tokenize";
 
@@ -343,6 +344,7 @@ export async function pruneSpamTokens(
   `);
   let deleted = 0;
   for (const { inbox } of candidates) {
+    if (queryBudgetLeft() < 2) break;
     const [row] = await db.all<{ n: number }>(
       sql`SELECT COUNT(*) AS n FROM spam_tokens WHERE inbox = ${inbox}`,
     );

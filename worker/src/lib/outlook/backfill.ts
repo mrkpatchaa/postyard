@@ -4,6 +4,7 @@ import { schema } from "../../db/schema";
 import { outlookAccounts } from "../../db/outlook-accounts.schema";
 import { MESSAGE_FAILED_PREFIX } from "../gmail/error-codes";
 import { BACKFILL_WINDOW_SECONDS } from "../gmail/backfill";
+import { SYNCED_MESSAGE_QUERIES, queryBudgetLeft } from "../query-budget";
 import {
   backfillListUrl,
   listPage,
@@ -87,7 +88,7 @@ export async function backfillOutlookAccount(
     const page = await listPage(accessToken, link);
 
     while (offset < page.items.length) {
-      if (handled >= budget) {
+      if (handled >= budget || queryBudgetLeft() < SYNCED_MESSAGE_QUERIES) {
         await save({});
         return { handled, failed: 0, done: false };
       }
