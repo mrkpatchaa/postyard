@@ -327,43 +327,36 @@ async function decidePending(
 /**
  * Whether one of the inbox's rules would file the message as junk, read as
  * the inbound handler reads them: from the whole parsed message, with the
- * learning filter's score. Nothing is filed and no rule runs. As for live
- * mail, a filter that cannot be read gives no score, and rules that cannot
- * be read file nothing.
+ * learning filter's score. Nothing is filed and no rule runs.
+ *
+ * Throws when the rules or the filter cannot be read. The inbound handler
+ * goes on without them, because it must not lose the mail; here the mail is
+ * stored already, and a sync stops at a message that throws and meets it
+ * again at its next run. Deciding without the policy would give junk a case
+ * for good.
  */
 async function ruleFilesAsJunk(
   db: Db,
   inbox: string,
   parsed: ParsedEmail,
 ): Promise<boolean> {
-  try {
-    const candidates = await loadInboundRules(db, inbox);
-    if (candidates.length === 0) return false;
-    const message = {
-      fromAddress: parsed.from.address.trim().toLowerCase(),
-      subject: parsed.subject,
-      bodyText: parsed.bodyText,
-      bodyHtml: parsed.bodyHtml,
-      hasAttachments: parsed.attachments.length > 0,
-    };
-    let spamProbability: number | null = null;
-    try {
-      spamProbability = await scoreInbound(db, inbox, message);
-    } catch (error) {
-      console.warn("Failed to score a stored message:", error);
-    }
-    return filesAsJunk(
-      matchRules(candidates, {
-        ...message,
-        spamScore: parsed.spamScore,
-        spamProbability,
-        headers: parsed.headers,
-      }),
-    );
-  } catch (error) {
-    console.warn("Failed to select the rules of a stored message:", error);
-    return false;
-  }
+  const candidates = await loadInboundRules(db, inbox);
+  if (candidates.length === 0) return false;
+  const message = {
+    fromAddress: parsed.from.address.trim().toLowerCase(),
+    subject: parsed.subject,
+    bodyText: parsed.bodyText,
+    bodyHtml: parsed.bodyHtml,
+    hasAttachments: parsed.attachments.length > 0,
+  };
+  return filesAsJunk(
+    matchRules(candidates, {
+      ...message,
+      spamScore: parsed.spamScore,
+      spamProbability: await scoreInbound(db, inbox, message),
+      headers: parsed.headers,
+    }),
+  );
 }
 
 /** Live mail a mailbox sync found already stored. */
@@ -401,10 +394,11 @@ export interface StoredLiveMail {
  * even if it reached the mailbox a little before.
  *
  * The message is put on the pending list and decided at once; if deciding
- * fails, the hourly repair does it. A message listed again that was decided
- * "none" (junk by the policy, or a machine's answer to nothing we know) is
- * decided again, which is a few queries for the few messages a sync ever
- * lists twice.
+ * fails, the hourly repair does it. If the policy itself cannot be read,
+ * this throws and the sync comes back to the message. A message listed again
+ * that was decided "none" (junk by the policy, or a machine's answer to
+ * nothing we know) is decided again, which is a few queries for the few
+ * messages a sync ever lists twice.
  */
 export async function oweStoredMessageCase(
   db: Db,
