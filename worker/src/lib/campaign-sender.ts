@@ -697,6 +697,8 @@ export async function reconcileCampaignBookkeeping(
       });
       reconciled++;
     } catch (err) {
+      // Still held: the campaign is not to be judged stuck on this run.
+      finished = false;
       console.error(`[campaign] reconcile failed for outbox ${row.id}:`, err);
     }
   }

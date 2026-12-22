@@ -416,7 +416,7 @@ async function syncFolder(
   }
 }
 
-/** Messages of a run that a busy Inbox leaves to Sent Items. */
+/** Messages a run reads from Sent Items even after a full Inbox. */
 const SENT_MESSAGES = 10;
 
 /** Whether this deployment binds the import Workflow. */
@@ -426,8 +426,7 @@ function hasImportJob(env: CloudflareBindings): boolean {
 
 /**
  * Poll one connected Outlook mailbox: Inbox, then Sent Items, sharing the
- * per-run budget. A busy Inbox leaves Sent Items a share, then goes on with
- * what that did not use. Where the import Workflow is not bound, the one-year
+ * per-run budget. A busy Inbox leaves Sent Items a share. Where the import Workflow is not bound, the one-year
  * import runs here in what is left, on the mailbox whose turn it is.
  *
  * Throws on an unrecoverable per-account failure; see `syncAllOutlookAccounts`.
@@ -452,16 +451,29 @@ export async function syncOutlookAccount(
   if (!prepared) return result;
   const { accessToken, handle } = prepared;
 
-  let budget = MAX_MESSAGES_PER_RUN;
+  // The Inbox may take a full run's messages; Sent Items has some on top.
+  let budget = MAX_MESSAGES_PER_RUN + SENT_MESSAGES;
   // The queries for one message at least, however few this run has.
   const sentQueries = Math.max(SYNCED_MESSAGE_QUERIES, queryBudgetLeft() / 5);
   const done = { inbox: false, sentitems: false };
   const place = { ...account };
-  for (const [folder, keepMessages, keepQueries] of [
-    ["inbox", SENT_MESSAGES, sentQueries],
-    ["sentitems", 0, 0],
-    ["inbox", 0, 0],
-  ] as const) {
+  // Each folder once: a second look at the Inbox would read its page again
+  // and count from a saved offset that mail moved in between no longer
+  // matches. With queries for fewer than two messages the Inbox's one would
+  // leave Sent Items none, run after run, so the two take turns by the hour.
+  const sentFirst =
+    queryBudgetLeft() < 2 * SYNCED_MESSAGE_QUERIES &&
+    Math.floor(nowSeconds() / 3600) % 2 === 1;
+  const passes = sentFirst
+    ? ([
+        ["sentitems", 0, 0],
+        ["inbox", 0, 0],
+      ] as const)
+    : ([
+        ["inbox", SENT_MESSAGES, sentQueries],
+        ["sentitems", 0, 0],
+      ] as const);
+  for (const [folder, keepMessages, keepQueries] of passes) {
     if (done[folder] || budget <= 0) continue;
     const r = await syncFolder(
       db,
