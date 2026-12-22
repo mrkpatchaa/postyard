@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "4f78b9b1-5da1-45e3-a3bf-9714346855e4",
+  "id": "0fd0eae8-5185-4854-a4fc-823e47d03704",
   "prevId": "039bd7a6-f310-43c5-a752-4ca1eab381b6",
   "tables": {
     "accounts": {
@@ -5768,6 +5768,13 @@
           "notNull": true,
           "autoincrement": false
         },
+        "message_at": {
+          "name": "message_at",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
         "actor_user_id": {
           "name": "actor_user_id",
           "type": "text",
@@ -5846,6 +5853,52 @@
             "id"
           ],
           "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "checkConstraints": {}
+    },
+    "case_pending": {
+      "name": "case_pending",
+      "columns": {
+        "email_id": {
+          "name": "email_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "tries": {
+          "name": "tries",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "default": 0
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "case_pending_email_id_emails_id_fk": {
+          "name": "case_pending_email_id_emails_id_fk",
+          "tableFrom": "case_pending",
+          "tableTo": "emails",
+          "columnsFrom": [
+            "email_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },

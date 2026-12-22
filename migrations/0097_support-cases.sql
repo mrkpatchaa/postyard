@@ -22,6 +22,7 @@ CREATE TABLE `case_messages` (
 	`message_kind` text NOT NULL,
 	`message_id` text NOT NULL,
 	`origin` text NOT NULL,
+	`message_at` integer NOT NULL,
 	`actor_user_id` text,
 	`status_after_send` text,
 	`revision_seen` integer,
@@ -33,6 +34,13 @@ CREATE TABLE `case_messages` (
 --> statement-breakpoint
 CREATE UNIQUE INDEX `case_messages_message_unique` ON `case_messages` (`message_kind`,`message_id`);--> statement-breakpoint
 CREATE INDEX `case_messages_case_idx` ON `case_messages` (`case_id`);--> statement-breakpoint
+CREATE TABLE `case_pending` (
+	`email_id` text PRIMARY KEY NOT NULL,
+	`tries` integer DEFAULT 0 NOT NULL,
+	`created_at` integer NOT NULL,
+	FOREIGN KEY (`email_id`) REFERENCES `emails`(`id`) ON UPDATE no action ON DELETE cascade
+);
+--> statement-breakpoint
 CREATE TABLE `cases` (
 	`id` text PRIMARY KEY NOT NULL,
 	`inbox` text NOT NULL,

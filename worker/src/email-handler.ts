@@ -28,7 +28,11 @@ import {
 import { forwardInbound } from "./lib/inbound-forward";
 import { wakeConversation } from "./lib/messages/conversation-state";
 import { citedIdsOf } from "./lib/messages/thread-key";
-import { isAutoResponse, recordCaseInbound } from "./lib/cases/inbound";
+import {
+  dropCasePending,
+  isAutoResponse,
+  recordCaseInbound,
+} from "./lib/cases/inbound";
 import { setSystemSpamState } from "./lib/messages/state";
 import { selectModel } from "./lib/agent/provider";
 import { isAutomatedInbound } from "./lib/automated-inbound";
@@ -343,8 +347,13 @@ export async function ingestParsedEmail(
     return { status: "rejected", reason: rejection.reason };
   }
 
+  const casesOn =
+    inboxIdentity?.casesSince !== null &&
+    inboxIdentity?.casesSince !== undefined;
+
   // Stored exactly as the importer stores history, but as live mail: unread,
-  // counted as unread for its person, with the filter's score.
+  // counted as unread for its person, with the filter's score. In an inbox
+  // with cases on, its pending case is stored with it.
   const {
     emailId,
     personId: actualPersonId,
@@ -362,6 +371,7 @@ export async function ingestParsedEmail(
     spamProbability,
     threadingMode: inboxIdentity?.threadingMode ?? "relationship",
     recipientDetail,
+    caseOwed: casesOn,
     ...providerIds,
   });
   // The webhook and the forward describe the first 50 attachments, as they
@@ -387,6 +397,7 @@ export async function ingestParsedEmail(
   // opens one, unless it is junk (docs/cases.md). Before the rules, so that
   // what they do next finds the case. A message a rule is about to file as
   // junk waits for the second call, after the rules.
+  let caseDecided = false;
   const recordCase = async () => {
     try {
       await recordCaseInbound(db, {
@@ -400,14 +411,12 @@ export async function ingestParsedEmail(
         now,
         autoResponse: isAutoResponse(parsed.headers, fromAddressCanonical),
       });
+      caseDecided = true;
     } catch (error) {
-      // The hourly repair opens a case this could not (repairMissingCases).
+      // The message stays in `case_pending`: the hourly repair decides it.
       console.warn("Failed to record the message's case:", error);
     }
   };
-  const casesOn =
-    inboxIdentity?.casesSince !== null &&
-    inboxIdentity?.casesSince !== undefined;
   const ruleFilesJunk = matchedRules.some(({ actions }) =>
     actions.some((action) => action.type === "mark_spam"),
   );
@@ -435,10 +444,19 @@ export async function ingestParsedEmail(
     }
   }
 
-  // Again once the rules ran: for a message a rule was to file as junk and
-  // did not, and for a first call that failed. A message already in its case
-  // is left as it is.
-  if (casesOn && !autoFiledSpam) await recordCase();
+  // Once the rules ran, what is still undecided: a message a rule was to
+  // file as junk and did not, or a first call that failed, gets its case;
+  // junk gets none.
+  if (casesOn && !caseDecided) {
+    if (!autoFiledSpam) await recordCase();
+    else {
+      try {
+        await dropCasePending(db, emailId);
+      } catch (error) {
+        console.warn("Failed to clear a junk message's pending case:", error);
+      }
+    }
+  }
 
   if (
     shouldEnqueueSuggestedReply({

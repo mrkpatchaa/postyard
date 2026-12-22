@@ -35,6 +35,7 @@ import {
   type OutlookAuthConfig,
 } from "./token";
 import { backfillOutlookAccount } from "./backfill";
+import { oweStoredMessageCase } from "../cases/inbound";
 
 /**
  * The Outlook mail sync: the same engine as Gmail's (`lib/gmail/sync.ts`) on
@@ -167,7 +168,14 @@ async function processOutlookMessage(
         ),
       )
       .limit(1);
-    if (already.length > 0) continue;
+    if (already.length > 0) {
+      // Live mail the import stored first, as history: it is owed its case
+      // all the same (docs/cases.md).
+      if (!historical) {
+        await oweStoredMessageCase(db, already[0].id, nowSeconds());
+      }
+      continue;
+    }
 
     parsed.to = inbox;
     // Graph's id goes into the row's own insert, as Gmail's does.

@@ -2,6 +2,7 @@ import { eq, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { nanoid } from "nanoid";
 import { attachments } from "../../db/attachments.schema";
+import { casePending } from "../../db/cases.schema";
 import { emails } from "../../db/emails.schema";
 import { people } from "../../db/people.schema";
 import { computeConversationId, externalsOnly } from "../conversation-id";
@@ -175,6 +176,11 @@ export interface StoreReceivedInput {
   outlookMessageId?: string | null;
   /** The `+detail` of a test inbox's subaddress the mail was sent to. */
   recipientDetail?: string | null;
+  /**
+   * Live mail of an inbox with cases on: its `case_pending` row is written
+   * with the message, so its case is owed from the moment it is stored.
+   */
+  caseOwed?: boolean;
 }
 
 export interface StoredReceived {
@@ -358,6 +364,9 @@ export async function storeReceivedMessage(
               },
         )
         .where(eq(people.id, personId)),
+      ...(input.caseOwed && !imported
+        ? [db.insert(casePending).values({ emailId, createdAt: now })]
+        : []),
     ]);
   } catch (error) {
     // Nothing of a message that was not stored stays behind.

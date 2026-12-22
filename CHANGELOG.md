@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Support cases, first part (nothing to see yet).** Groundwork for turning an inbox into a queue of customer requests, each with its own status, owner and history. Migrations `0097` and `0098` add the `cases`, `case_messages` and `case_events` tables, a nullable `sender_identities.cases_since` column and three triggers that remove a case's rows with its mail. Apply them with `yarn db:migrate:prod` **before** deploying: the inbound handler reads the new column, so a Worker deployed ahead of `0097` fails every received message. No inbox has cases until the setting ships in a later change, and until then the new code does nothing.
+- **Support cases, first part (nothing to see yet).** Groundwork for turning an inbox into a queue of customer requests, each with its own status, owner and history. Migrations `0097` and `0098` add the `cases`, `case_messages`, `case_events` and `case_pending` tables, a nullable `sender_identities.cases_since` column and three triggers that remove a case's rows with its mail. Apply them with `yarn db:migrate:prod` **before** deploying: the inbound handler reads the new column, so a Worker deployed ahead of `0097` fails every received message. No inbox has cases until the setting ships in a later change, and until then the new code does nothing.
 
 ### Changed
 

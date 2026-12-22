@@ -26,6 +26,7 @@ import {
   resolveSentInbox,
 } from "./route-inbox";
 import { backfillAccount } from "./backfill";
+import { oweStoredMessageCase } from "../cases/inbound";
 import {
   HISTORY_GAP_ERROR,
   MESSAGE_FAILED_PREFIX,
@@ -764,7 +765,14 @@ async function processMessage(
         and(eq(emails.gmailMessageId, messageId), eq(emails.recipient, inbox)),
       )
       .limit(1);
-    if (already.length > 0) continue;
+    if (already.length > 0) {
+      // Live mail the import stored first, as history: it is owed its case
+      // all the same (docs/cases.md).
+      if (!historical) {
+        await oweStoredMessageCase(db, already[0].id, nowSeconds());
+      }
+      continue;
+    }
 
     parsed.to = inbox;
     // Gmail's ids go into the row's own insert: a later UPDATE of `emails`

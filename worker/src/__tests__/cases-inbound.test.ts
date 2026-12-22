@@ -2,15 +2,25 @@
 // What received mail does to cases, and what deleting mail leaves behind.
 import { env } from "cloudflare:workers";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { blocklist } from "../db/blocklist.schema";
-import { caseEvents, caseMessages, cases } from "../db/cases.schema";
+import {
+  caseEvents,
+  caseMessages,
+  casePending,
+  cases,
+} from "../db/cases.schema";
 import { emails } from "../db/emails.schema";
 import { mailboxMessageState } from "../db/mailbox-message-state.schema";
 import { rules } from "../db/rules.schema";
 import { senderIdentities } from "../db/sender-identities.schema";
 import { handleEmail, ingestParsedEmail } from "../email-handler";
-import { repairMissingCases } from "../lib/cases/inbound";
+import {
+  isAutoResponse,
+  recordCaseInbound,
+  repairMissingCases,
+} from "../lib/cases/inbound";
+import { citedCaseSql } from "../lib/cases/match";
 import { deleteEmailWithAttachments } from "../lib/delete-email";
 import { parseRawEmail } from "../lib/email-parser";
 import { purgeBlockedMail } from "../lib/purge-blocked";
@@ -151,16 +161,20 @@ async function emailIdOf(messageId: string): Promise<string> {
   return row!.id;
 }
 
+/** `pending`: stored messages whose case is still to be decided. */
 async function counts() {
   const db = getDb();
   return {
     cases: (await db.select().from(cases)).length,
     messages: (await db.select().from(caseMessages)).length,
     events: (await db.select().from(caseEvents)).length,
+    pending: (await db.select().from(casePending)).length,
   };
 }
 
-const NOTHING = { cases: 0, messages: 0, events: 0 };
+const NOTHING = { cases: 0, messages: 0, events: 0, pending: 0 };
+
+const storedMail = async () => (await getDb().select().from(emails)).length;
 
 describe("support cases: received mail", () => {
   beforeAll(applyMigrations);
@@ -191,7 +205,12 @@ describe("support cases: received mail", () => {
         messageKind: "received",
       }),
     ]);
-    expect(await counts()).toEqual({ cases: 1, messages: 1, events: 1 });
+    expect(await counts()).toEqual({
+      cases: 1,
+      messages: 1,
+      events: 1,
+      pending: 0,
+    });
   });
 
   it("a customer reply reopens its case, keeps the owner and clears the snooze", async () => {
@@ -290,6 +309,7 @@ describe("support cases: received mail", () => {
       messageId: "junk-score@example.com",
       headers: ["X-Spam-Score: 9"],
     });
+    expect(await storedMail()).toBe(1);
     expect(await counts()).toEqual(NOTHING);
 
     const now = nowSeconds();
@@ -310,6 +330,7 @@ describe("support cases: received mail", () => {
         updatedAt: now,
       });
     await deliver({ messageId: "junk-rule@example.com" });
+    expect(await storedMail()).toBe(2);
     expect(await counts()).toEqual(NOTHING);
   });
 
@@ -326,7 +347,13 @@ describe("support cases: received mail", () => {
     expect(await caseOf("old-reply@example.com")).toBeNull();
     expect(await caseOf("old-new@example.com")).toBeNull();
     expect((await caseOf("first@example.com"))!.case.revision).toBe(1);
-    expect(await counts()).toEqual({ cases: 1, messages: 1, events: 1 });
+    expect(await storedMail()).toBe(3);
+    expect(await counts()).toEqual({
+      cases: 1,
+      messages: 1,
+      events: 1,
+      pending: 0,
+    });
   });
 
   it("an automatic answer joins the case it cites without changing it, and opens none", async () => {
@@ -361,7 +388,91 @@ describe("support cases: received mail", () => {
       from: "Mail Delivery <MAILER-DAEMON@mx.example>",
     });
     expect(await caseOf("bounce@mx.example")).toBeNull();
-    expect(await counts()).toEqual({ cases: 1, messages: 2, events: 1 });
+    expect(await storedMail()).toBe(3);
+    expect(await counts()).toEqual({
+      cases: 1,
+      messages: 2,
+      events: 1,
+      pending: 0,
+    });
+  });
+
+  it("reads an automatic-answer header that says no, or carries a comment", () => {
+    // A contact form or a mail client stating that it is not an auto-reply.
+    expect(isAutoResponse({ "X-Autoreply": "no" })).toBe(false);
+    expect(isAutoResponse({ "x-autorespond": "False" })).toBe(false);
+    expect(isAutoResponse({ "X-Autoreply": "yes" })).toBe(true);
+    // RFC 5322 comments are allowed in both.
+    expect(
+      isAutoResponse({ "Auto-Submitted": "auto-replied (vacation)" }),
+    ).toBe(true);
+    expect(isAutoResponse({ "Return-Path": "<> (bounce)" })).toBe(true);
+    expect(isAutoResponse({ "Auto-Submitted": "auto-generated" })).toBe(false);
+  });
+
+  it("gives no case to a message that is gone or filed as junk by the time it is recorded", async () => {
+    await inbox(INBOX);
+    await deliver({ messageId: "first@example.com" });
+    const first = (await caseOf("first@example.com"))!.case;
+    const now = nowSeconds();
+    const record = (emailId: string, citedIds: string[]) =>
+      recordCaseInbound(getDb(), {
+        inbox: INBOX,
+        emailId,
+        citedIds,
+        receivedAt: now,
+        now,
+        autoResponse: false,
+      });
+
+    // Deleted between being read and being recorded: nothing is written,
+    // as new mail or as an answer in an existing case.
+    expect(await record("deleted-meanwhile", [])).toBeNull();
+    expect(await record("deleted-meanwhile", ["first@example.com"])).toBeNull();
+
+    // Filed as junk in between.
+    await getDb().insert(emails).values({
+      id: "junk-meanwhile",
+      personId: "p1",
+      recipient: INBOX,
+      subject: "junk",
+      messageId: "<junk-meanwhile@example.com>",
+      receivedAt: now,
+      createdAt: now,
+    });
+    await getDb().insert(mailboxMessageState).values({
+      inbox: INBOX,
+      messageKind: "received",
+      messageId: "junk-meanwhile",
+      spamAt: now,
+      updatedAt: now,
+    });
+    expect(await record("junk-meanwhile", ["first@example.com"])).toBeNull();
+
+    expect((await caseOf("first@example.com"))!.case).toEqual(first);
+    expect(await counts()).toEqual({
+      cases: 1,
+      messages: 1,
+      events: 1,
+      pending: 0,
+    });
+  });
+
+  it("finds the cited case by index lookups, starting from the cited ids", async () => {
+    const plan = await getDb().all<{ detail: string }>(
+      sql`EXPLAIN QUERY PLAN
+          SELECT ${citedCaseSql(INBOX, ["first@example.com"])} AS case_id`,
+    );
+    const steps = plan.map((row) => row.detail);
+    // A case message is looked up by the message it belongs to. Read by its
+    // kind alone, every reply would walk every message of every case.
+    const memberships = steps.filter((step) => / cm /.test(step));
+    expect(memberships).toHaveLength(3);
+    for (const step of memberships) expect(step).toContain("message_id=?");
+    // Mail is found by its Message-ID, never by reading an inbox's mail.
+    for (const step of steps.filter((step) => / (e|se|jc) /.test(step))) {
+      expect(step).toMatch(/\((message_id|jmap_content_id)=\?/);
+    }
   });
 
   it("opens a case for list mail and for a no-reply sender", async () => {
@@ -404,21 +515,24 @@ describe("support cases: deleted mail", () => {
       inReplyTo: "first@example.com",
     });
     const admin = { isAdmin: true } as const;
+    const firstId = await emailIdOf("first@example.com");
+    const secondId = await emailIdOf("second@example.com");
+    // Both arrived within the test's second: give them times a day apart.
+    const at = (emailId: string, messageAt: number) =>
+      getDb()
+        .update(caseMessages)
+        .set({ messageAt })
+        .where(eq(caseMessages.messageId, emailId));
+    await at(firstId, 1000);
+    await at(secondId, 90_000);
+    await getDb().update(cases).set({ lastMessageAt: 90_000 });
 
-    await deleteEmailWithAttachments(
-      getDb(),
-      bindings.R2,
-      await emailIdOf("first@example.com"),
-      admin,
-    );
+    // The newest goes: the case shows the time of the one it still has.
+    await deleteEmailWithAttachments(getDb(), bindings.R2, secondId, admin);
     expect(await counts()).toMatchObject({ cases: 1, messages: 1 });
+    expect((await getDb().select().from(cases))[0]!.lastMessageAt).toBe(1000);
 
-    await deleteEmailWithAttachments(
-      getDb(),
-      bindings.R2,
-      await emailIdOf("second@example.com"),
-      admin,
-    );
+    await deleteEmailWithAttachments(getDb(), bindings.R2, firstId, admin);
     expect(await counts()).toEqual(NOTHING);
   });
 
@@ -458,17 +572,35 @@ describe("support cases: hourly repair", () => {
   beforeAll(applyMigrations);
   beforeEach(cleanDb);
 
-  it("opens the case of a live message that has none, once", async () => {
+  it("decides the messages the handler stored and did not finish, once", async () => {
     const now = nowSeconds();
     const minutes = (n: number) => now - n * 60;
-    await inbox(INBOX, { casesSince: minutes(300) });
+    await inbox(INBOX);
     await inbox(PLAIN_INBOX, { casesSince: null });
+
+    // The handler stores a message and cannot record its case.
+    await bindings.DB.exec(
+      "CREATE TRIGGER cases_down BEFORE INSERT ON cases BEGIN SELECT RAISE(ABORT, 'cases are down'); END",
+    );
+    try {
+      await deliver({ messageId: "crashed@example.com" });
+    } finally {
+      await bindings.DB.exec("DROP TRIGGER cases_down");
+    }
+    expect(await storedMail()).toBe(1);
+    expect(await counts()).toEqual({ ...NOTHING, pending: 1 });
+    // Still within the handler's time: left alone.
+    expect(await repairMissingCases(getDb(), nowSeconds() + 60)).toBe(0);
+    expect(await counts()).toEqual({ ...NOTHING, pending: 1 });
+    await getDb().delete(emails);
+
+    // The same state, older, in every variant.
     const stored = async (
       id: string,
       receivedAt: number,
       extra: Partial<typeof emails.$inferInsert> = {},
-    ) =>
-      getDb()
+    ) => {
+      await getDb()
         .insert(emails)
         .values({
           id,
@@ -482,19 +614,20 @@ describe("support cases: hourly repair", () => {
           createdAt: receivedAt,
           ...extra,
         });
+      await getDb()
+        .insert(casePending)
+        .values({ emailId: id, createdAt: receivedAt });
+    };
     await stored("missed", minutes(20));
     await stored("missed-reply", minutes(15), {
       inReplyTo: "<missed@example.com>",
     });
-    // None of these is owed a case.
     await stored("in-flight", minutes(1));
-    await stored("before-cases", minutes(400));
-    await stored("imported", minutes(20), { importJobId: "job-1" });
-    await stored("history", minutes(20), { createdAt: minutes(12) });
+    // None of these is owed a case: they only stop waiting for one.
     await stored("vacation", minutes(20), {
       rawHeaders: JSON.stringify({ "auto-submitted": "auto-replied" }),
     });
-    await stored("other-inbox", minutes(20), { recipient: PLAIN_INBOX });
+    await stored("cases-off", minutes(20), { recipient: PLAIN_INBOX });
     await stored("junk", minutes(20));
     await getDb().insert(mailboxMessageState).values({
       inbox: INBOX,
@@ -522,13 +655,13 @@ describe("support cases: hourly repair", () => {
       lastMessageAt: minutes(15),
       revision: 2,
     });
-    expect(await counts()).toMatchObject({ cases: 1, messages: 2 });
+    expect(await counts()).toMatchObject({ cases: 1, messages: 2, pending: 1 });
 
     expect(await repairMissingCases(getDb(), now)).toBe(0);
     expect((await getDb().select().from(cases))[0]!.revision).toBe(2);
 
-    // An hour on, the message that was still in flight has no case either.
-    expect(await repairMissingCases(getDb(), now + 3600)).toBe(1);
-    expect(await counts()).toMatchObject({ cases: 2, messages: 3 });
+    // Ten minutes on, the message that was still in flight has its case.
+    expect(await repairMissingCases(getDb(), now + 600)).toBe(1);
+    expect(await counts()).toMatchObject({ cases: 2, messages: 3, pending: 0 });
   });
 });

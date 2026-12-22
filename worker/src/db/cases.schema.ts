@@ -6,6 +6,7 @@ import {
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 import { users } from "./auth.schema";
+import { emails } from "./emails.schema";
 
 export const CASE_STATUSES = ["open", "waiting", "done"] as const;
 export type CaseStatus = (typeof CASE_STATUSES)[number];
@@ -68,6 +69,7 @@ export const cases = sqliteTable(
      * accepted before that one never sets it, however late it is delivered.
      */
     statusReplyId: integer("status_reply_id"),
+    /** The newest `case_messages.message_at`; a trigger keeps it on deletes. */
     lastMessageAt: integer("last_message_at").notNull(),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
@@ -99,6 +101,8 @@ export const caseMessages = sqliteTable(
     /** `emails.id` or `sent_emails.id`. */
     messageId: text("message_id").notNull(),
     origin: text("origin", { enum: CASE_ORIGINS }).notNull(),
+    /** When the message was received or sent. */
+    messageAt: integer("message_at").notNull(),
     actorUserId: text("actor_user_id").references(() => users.id, {
       onDelete: "set null",
     }),
@@ -146,3 +150,19 @@ export const caseEvents = sqliteTable(
     uniqueIndex("case_events_dedupe_unique").on(table.dedupeKey),
   ],
 );
+
+/**
+ * Received mail whose case is still to be decided. The row is written with
+ * the message, in an inbox that has cases on, and removed with the decision:
+ * a case, or none (junk, a machine's answer to nothing we know). One that
+ * stays is a message the inbound handler did not finish, which the hourly
+ * repair decides (`repairMissingCases`). No API reads it.
+ */
+export const casePending = sqliteTable("case_pending", {
+  emailId: text("email_id")
+    .primaryKey()
+    .references(() => emails.id, { onDelete: "cascade" }),
+  /** Repair attempts that failed; the repair takes the least tried first. */
+  tries: integer("tries").notNull().default(0),
+  createdAt: integer("created_at").notNull(),
+});
