@@ -1,15 +1,38 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { nanoid } from "nanoid";
 import { attachments } from "../db/attachments.schema";
 import { outboxEmails } from "../db/outbox-emails.schema";
 import type { ParsedFile } from "./multipart-send";
+import { queryBudgetLeft } from "./query-budget";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Db = DrizzleD1Database<any>;
 
 /** Staged attachments older than this with no send behind them are orphans. */
 export const SENT_ATTACHMENT_ORPHAN_GRACE_SECONDS = 3600;
+
+/** Attachments removed per statement: D1 binds at most 100 parameters. */
+const DELETE_CHUNK = 90;
+
+/**
+ * Removes up to `DELETE_CHUNK` staged attachments in one query. R2 before
+ * D1: if the Worker dies in between, the surviving rows still name the keys,
+ * so the reaper retries the delete instead of leaking untracked objects.
+ */
+async function deleteStagedChunk(
+  db: Db,
+  env: CloudflareBindings,
+  rows: { id: string; r2Key: string }[],
+): Promise<void> {
+  await env.R2.delete(rows.map((row) => row.r2Key));
+  await db.delete(attachments).where(
+    inArray(
+      attachments.id,
+      rows.map((row) => row.id),
+    ),
+  );
+}
 
 /**
  * Persist a send's attachments BEFORE the provider call, so the outbox retry
@@ -65,11 +88,7 @@ export async function stageSentAttachments(
   return rows.map((row) => row.id);
 }
 
-/**
- * Remove a send's staged attachments. R2 before D1 for each object: if the
- * Worker dies in between, the surviving row still names the key, so the
- * reaper retries the delete instead of leaking an untracked object.
- */
+/** Remove a send's staged attachments. */
 export async function discardSentAttachments(
   db: Db,
   env: CloudflareBindings,
@@ -81,9 +100,8 @@ export async function discardSentAttachments(
     .where(
       and(eq(attachments.emailId, sentEmailId), eq(attachments.kind, "sent")),
     );
-  for (const row of rows) {
-    await env.R2.delete(row.r2Key);
-    await db.delete(attachments).where(eq(attachments.id, row.id));
+  for (let start = 0; start < rows.length; start += DELETE_CHUNK) {
+    await deleteStagedChunk(db, env, rows.slice(start, start + DELETE_CHUNK));
   }
 }
 
@@ -129,8 +147,8 @@ export async function reapOrphanSentAttachments(
   graceSeconds = SENT_ATTACHMENT_ORPHAN_GRACE_SECONDS,
 ): Promise<number> {
   const cutoff = now - graceSeconds;
-  const orphans = await db.all<{ id: string; r2_key: string }>(sql`
-    SELECT a.id, a.r2_key
+  const orphans = await db.all<{ id: string; r2Key: string }>(sql`
+    SELECT a.id, a.r2_key AS r2Key
       FROM attachments a
      WHERE a.kind = 'sent'
        AND a.created_at < ${cutoff}
@@ -138,9 +156,11 @@ export async function reapOrphanSentAttachments(
        AND NOT EXISTS (SELECT 1 FROM outbox_emails o WHERE o.sent_email_id = a.email_id)
      LIMIT 500
   `);
-  for (const orphan of orphans) {
-    await env.R2.delete(orphan.r2_key);
-    await db.delete(attachments).where(eq(attachments.id, orphan.id));
+  let reaped = 0;
+  while (reaped < orphans.length && queryBudgetLeft() >= 1) {
+    const chunk = orphans.slice(reaped, reaped + DELETE_CHUNK);
+    await deleteStagedChunk(db, env, chunk);
+    reaped += chunk.length;
   }
-  return orphans.length;
+  return reaped;
 }

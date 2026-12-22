@@ -9,6 +9,7 @@ import { recordAudit } from "../audit/record";
 import { isDemoMode } from "../is-dev";
 import {
   IDLE_SECONDS,
+  RECOVER_QUERIES,
   SliceBusyError,
   changesOf,
   claimSlice,
@@ -19,6 +20,7 @@ import {
   type SliceState,
 } from "../jobs/slices";
 import { notifyMailRefresh } from "../notify-mail-refresh";
+import { queryBudgetLeft } from "../query-budget";
 import { queryMessages } from "./query";
 import {
   citedIdsOf,
@@ -626,6 +628,7 @@ export async function reapThreadBackfills(
   let resumed = 0;
   let failed = 0;
   for (const job of idle) {
+    if (queryBudgetLeft() < RECOVER_QUERIES) break;
     const recovery = await recoverIdleJob<BackfillParams>(db, job, nowSeconds);
     if (recovery.action === "fail") {
       await failThreadBackfill(db, job.id, "stalled");

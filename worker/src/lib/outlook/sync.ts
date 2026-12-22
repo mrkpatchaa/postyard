@@ -37,6 +37,11 @@ import {
 } from "./token";
 import { backfillOutlookAccount } from "./backfill";
 import { oweStoredMessageCase } from "../cases/inbound";
+import {
+  SYNCED_MAILBOX_QUERIES,
+  SYNCED_MESSAGE_QUERIES,
+  queryBudgetLeft,
+} from "../query-budget";
 
 /**
  * The Outlook mail sync: the same engine as Gmail's (`lib/gmail/sync.ts`) on
@@ -352,7 +357,7 @@ async function syncFolder(
     }
 
     while (offset < page.items.length) {
-      if (handled >= budget) {
+      if (handled >= budget || queryBudgetLeft() < SYNCED_MESSAGE_QUERIES) {
         await save();
         return { handled, counts, failed: false };
       }
@@ -385,6 +390,10 @@ async function syncFolder(
       url = page.nextLink;
       offset = 0;
       await save();
+      // The place is saved: the next run reads on from this page.
+      if (queryBudgetLeft() < SYNCED_MESSAGE_QUERIES) {
+        return { handled, counts, failed: false };
+      }
       continue;
     }
     url = page.deltaLink!;
@@ -516,13 +525,25 @@ export async function syncAllOutlookAccounts(
             a.createdAt - b.createdAt,
         )[0]?.id;
 
-  const results = await Promise.allSettled(
-    accounts.map((account) =>
-      syncOutlookAccount(db, account, env, ctx, cfg, {
-        importTurn: account.id === importTurn,
-      }),
-    ),
-  );
+  // One after another, longest without a sync first: see
+  // `syncAllGmailAccounts`.
+  accounts.sort((a, b) => (a.lastSyncedAt ?? 0) - (b.lastSyncedAt ?? 0));
+  const results: PromiseSettledResult<SyncResult>[] = [];
+  for (const account of accounts) {
+    if (queryBudgetLeft() < SYNCED_MAILBOX_QUERIES) {
+      console.warn(
+        `Outlook sync left ${accounts.length - results.length} mailbox(es) for the next run: query budget.`,
+      );
+      break;
+    }
+    results.push(
+      ...(await Promise.allSettled([
+        syncOutlookAccount(db, account, env, ctx, cfg, {
+          importTurn: account.id === importTurn,
+        }),
+      ])),
+    );
+  }
   for (const [i, r] of results.entries()) {
     if (r.status === "fulfilled") {
       if (r.value.failed > 0) {

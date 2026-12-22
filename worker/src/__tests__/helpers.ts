@@ -25,6 +25,7 @@ import {
   oauthRefreshTokens,
 } from "../db/auth.schema";
 import { hashKey } from "../lib/crypto";
+import { createQueryBudget } from "../lib/query-budget";
 
 export function getDb() {
   return createDb(env);
@@ -367,4 +368,16 @@ export async function withImportJobs<T>(fn: () => Promise<T>): Promise<T> {
   } finally {
     await introspector.dispose();
   }
+}
+
+/** Runs `fn` as one step of a run that has `total` D1 queries (docs/architecture.md). */
+export async function withQueryBudget<T>(
+  total: number,
+  fn: (env: CloudflareBindings) => Promise<T>,
+): Promise<{ result: T; used: number }> {
+  const budget = createQueryBudget(env as unknown as CloudflareBindings, total);
+  const result = await budget.runStep("test", { max: total, min: 0 }, () =>
+    fn(budget.env),
+  );
+  return { result: result as T, used: budget.used() };
 }

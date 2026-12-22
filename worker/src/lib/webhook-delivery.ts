@@ -6,6 +6,7 @@ import { sentEmails } from "../db/sent-emails.schema";
 import { webhookDeliveries } from "../db/webhook-deliveries.schema";
 import { isDemoMode } from "./is-dev";
 import { bracketedMessageId } from "./message-id";
+import { queryBudgetLeft } from "./query-budget";
 import {
   auditAutoDisable,
   failureStatement,
@@ -938,6 +939,8 @@ export async function sweepWebhookDeliveries(
     .orderBy(webhookDeliveries.nextAttemptAt)
     .limit(SWEEP_LIMIT);
   for (const row of overdue) {
+    // At most the failure, and its audit event when it pauses the webhook.
+    if (queryBudgetLeft() < 2) break;
     if (row.attempts >= WEBHOOK_MAX_ATTEMPTS) {
       // A D1 error leaves the row pending for the next sweep.
       const failed = await failDelivery(
@@ -968,6 +971,7 @@ export async function sweepWebhookDeliveries(
 
   const cutoff = now - RETENTION_SECONDS;
   for (let batch = 0; batch < PRUNE_MAX_BATCHES; batch += 1) {
+    if (queryBudgetLeft() < 1) break;
     const result = await db.run(sql`
       DELETE FROM webhook_deliveries
       WHERE rowid IN (

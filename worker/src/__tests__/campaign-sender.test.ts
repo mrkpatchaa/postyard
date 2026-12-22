@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
-import { applyMigrations, cleanDb, getDb } from "./helpers";
+import { createDb } from "../db/client";
+import { applyMigrations, cleanDb, getDb, withQueryBudget } from "./helpers";
 import { asyncJobs } from "../db/async-jobs.schema";
 import { campaignLinks } from "../db/campaign-links.schema";
 import { campaignRecipients } from "../db/campaign-recipients.schema";
@@ -1000,5 +1001,37 @@ describe("multi-page fan-out", () => {
 
     // The first page's recipients stand; nothing further is enumerated.
     expect(await getDb().select().from(campaignRecipients)).toHaveLength(100);
+  });
+});
+
+describe("reconcileCampaignBookkeeping on a query budget", () => {
+  it("leaves the rest of the campaign pass its queries, and finishes at the next run", async () => {
+    const ts = now();
+    for (let i = 0; i < 5; i++) {
+      // Its recipient is gone: two queries each.
+      await getDb()
+        .insert(outboxEmails)
+        .values({
+          id: `held-${i}`,
+          sentEmailId: `se-${i}`,
+          campaignRecipientId: `gone-${i}`,
+          fromAddress: "news@postyard.test",
+          toAddress: "u0@example.com",
+          subject: "This week",
+          transactional: 0,
+          status: "bookkeeping_pending",
+          attempts: 1,
+          nextRetryAt: ts,
+          createdAt: ts,
+          updatedAt: ts,
+        });
+    }
+    const reconcile = (e: CloudflareBindings) =>
+      reconcileCampaignBookkeeping(createDb(e), e);
+    const { used } = await withQueryBudget(57, reconcile);
+    expect(used).toBe(7);
+    expect(await getDb().select().from(outboxEmails)).toHaveLength(2);
+    await withQueryBudget(150, reconcile);
+    expect(await getDb().select().from(outboxEmails)).toHaveLength(0);
   });
 });

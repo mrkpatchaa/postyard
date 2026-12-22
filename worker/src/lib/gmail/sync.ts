@@ -34,6 +34,11 @@ import { caseReplyJoinSql, statusAfterSend } from "../cases/reply";
 import { isGeneratedMessageId } from "../message-id";
 import { citedIdsOf } from "../messages/thread-key";
 import {
+  SYNCED_MAILBOX_QUERIES,
+  SYNCED_MESSAGE_QUERIES,
+  queryBudgetLeft,
+} from "../query-budget";
+import {
   HISTORY_GAP_ERROR,
   MESSAGE_FAILED_PREFIX,
   NO_PERSONAL_INBOX_ERROR,
@@ -1197,7 +1202,7 @@ async function syncHistory(
    * only safe place to leave the cursor after a full drain.
    */
   let firstPageHistoryId: string | null = null;
-  /** True once we stopped early at MAX_MESSAGES_PER_RUN, mid-history. */
+  /** True once we stopped early, mid-history: the message cap or the query budget. */
   let truncated = false;
   /** True once Gmail has no further history pages for this cursor. */
   let exhausted = false;
@@ -1263,6 +1268,14 @@ async function syncHistory(
       let recordComplete = true;
 
       for (const messageId of record.messageIds) {
+        // The invocation is short of D1 queries. Unlike the cap this can stop
+        // inside a record: the cursor stays before it, and the next run finds
+        // the messages already stored and goes on from there.
+        if (queryBudgetLeft() < SYNCED_MESSAGE_QUERIES) {
+          truncated = true;
+          recordComplete = false;
+          break;
+        }
         try {
           // Inside the try deliberately: a message that throws — fetch,
           // parse, ingest or mirror — is handled by the catch below, which
@@ -1327,7 +1340,7 @@ async function syncHistory(
   // while we paginated, so the last page's value can sit above records we
   // were never shown; the first page's cannot.
   //
-  // A run cut short by the cap advances only to the last record it processed
+  // A run cut short by the cap or the query budget advances only to the last record it processed
   // IN FULL. `startHistoryId` is exclusive ("returns history records AFTER
   // the specified startHistoryId"), so the next run resumes at the very next
   // record. Using the page-level historyId here would jump past everything
@@ -1346,7 +1359,7 @@ async function syncHistory(
   } else if (truncated && lastCompleteRecordId) {
     patch.historyId = lastCompleteRecordId;
     console.warn(
-      `Gmail sync for ${account.emailAddress} hit the ${MAX_MESSAGES_PER_RUN}-message cap; resuming after history record ${lastCompleteRecordId} on the next run.`,
+      `Gmail sync for ${account.emailAddress} hit the ${queryBudgetLeft() < SYNCED_MESSAGE_QUERIES ? "query budget" : `${MAX_MESSAGES_PER_RUN}-message cap`}; resuming after history record ${lastCompleteRecordId} on the next run.`,
     );
   }
 
@@ -1360,8 +1373,8 @@ async function syncHistory(
 
 /**
  * Cron entry point. Isolates each account: one failing mailbox must never
- * stop the others, so every account runs under Promise.allSettled and its
- * rejection is logged rather than propagated.
+ * stop the others, so every account runs under its own Promise.allSettled and
+ * its rejection is logged rather than propagated.
  */
 /**
  * The Google OAuth app and encryption secrets, or null when Gmail is not
@@ -1404,13 +1417,26 @@ export async function syncAllGmailAccounts(
         a.createdAt - b.createdAt,
     )[0]?.id;
 
-  const results = await Promise.allSettled(
-    accounts.map((account) =>
-      syncAccount(db, account, env, ctx, cfg, {
-        importTurn: account.id === importTurn,
-      }),
-    ),
-  );
+  // One after another, longest without a sync first. Side by side they would
+  // each see the same queries left and overrun them together; and a mailbox
+  // the budget did not reach comes first at the next run.
+  accounts.sort((a, b) => (a.lastSyncedAt ?? 0) - (b.lastSyncedAt ?? 0));
+  const results: PromiseSettledResult<SyncResult>[] = [];
+  for (const account of accounts) {
+    if (queryBudgetLeft() < SYNCED_MAILBOX_QUERIES) {
+      console.warn(
+        `Gmail sync left ${accounts.length - results.length} mailbox(es) for the next run: query budget.`,
+      );
+      break;
+    }
+    results.push(
+      ...(await Promise.allSettled([
+        syncAccount(db, account, env, ctx, cfg, {
+          importTurn: account.id === importTurn,
+        }),
+      ])),
+    );
+  }
 
   for (const [i, result] of results.entries()) {
     if (result.status === "rejected") {

@@ -27,6 +27,7 @@ import {
   generateMessageId,
 } from "./message-id";
 import { finalizeOutboxRow, sendViaOutbox } from "./outbox";
+import { queryBudgetLeft } from "./query-budget";
 import { signPayload } from "./signed-token";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -601,6 +602,14 @@ export async function completeCampaignBookkeeping(
   await checkCampaignCompletion(db, campaign.id);
 }
 
+/** The D1 queries one held send can take, the completion check included. */
+const RECONCILE_QUERIES = 12;
+/**
+ * Queries the reconciliation leaves to the rest of the hourly campaign pass:
+ * a backlog here must not hold up a campaign that is due.
+ */
+const CAMPAIGN_PASS_RESERVE = 40;
+
 /**
  * Finish any send the provider accepted but whose bookkeeping did not commit.
  *
@@ -625,6 +634,7 @@ export async function reconcileCampaignBookkeeping(
 
   let reconciled = 0;
   for (const row of held) {
+    if (queryBudgetLeft() < RECONCILE_QUERIES + CAMPAIGN_PASS_RESERVE) break;
     try {
       const recipients = await db
         .select()

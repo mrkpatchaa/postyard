@@ -24,7 +24,8 @@ import { getOutlookAccessToken } from "../lib/outlook/token";
 import { ensureBackfillJobs } from "../lib/gmail/backfill-job";
 import { saveProviderConfig } from "../lib/oauth-providers";
 import { MAX_MESSAGES_PER_RUN } from "../lib/gmail/sync";
-import { getDb, applyMigrations, cleanDb } from "./helpers";
+import { createDb } from "../db/client";
+import { getDb, applyMigrations, cleanDb, withQueryBudget } from "./helpers";
 import { armLiveSteps } from "./mailbox-ingest-fixture";
 
 const KEY = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
@@ -291,6 +292,30 @@ describe("Outlook live sync", () => {
       .set({ inboxCursor: null, inboxCursorOffset: 0 });
     await run();
     expect(await getDb().select().from(emails)).toHaveLength(1);
+  });
+
+  it("stops between messages when queries run out, and resumes there", async () => {
+    const ids = ["m1", "m2", "m3", "m4", "m5", "m6"];
+    stubGraph({
+      inbox: [ids.map((id) => ({ id }))],
+      mimes: Object.fromEntries(ids.map((id) => [id, inbound(id)])),
+    });
+    const sync = async (e: CloudflareBindings) =>
+      syncOutlookAccount(createDb(e), await account(), e, fakeCtx(), CFG);
+    const stored = async () =>
+      (await getDb().select().from(emails))
+        .map((row) => row.outlookMessageId)
+        .sort();
+
+    const { used } = await withQueryBudget(110, sync);
+    expect(used).toBeLessThanOrEqual(110);
+    const first = await stored();
+    expect(first.length).toBeGreaterThan(0);
+    expect(first.length).toBeLessThan(ids.length);
+    expect((await account()).inboxCursorOffset).toBe(first.length);
+
+    await withQueryBudget(900, sync);
+    expect(await stored()).toEqual(ids);
   });
 
   it("skips drafts and removals, and mirrors Sent Items as sent mail", async () => {

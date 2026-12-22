@@ -17,6 +17,8 @@ export const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
 export const MAX_IMPORT_ROWS = 10_000;
 /** Members written per coordinator invocation, bounding D1 work per page. */
 export const IMPORT_PAGE_SIZE = 100;
+/** Finished imports purged per hourly run, one D1 query each. */
+const PURGE_LIMIT = 50;
 /** Error entries kept on the job row; the count is always exact. */
 export const MAX_ERROR_SUMMARY = 50;
 /**
@@ -298,7 +300,8 @@ export async function purgeFinishedImports(
         sql`${asyncJobs.updatedAt} < ${now - IMPORT_RETENTION_SECONDS}`,
         sql`${asyncJobs.storageKey} IS NOT NULL`,
       ),
-    );
+    )
+    .limit(PURGE_LIMIT);
 
   for (const job of stale) {
     await env.R2.delete(job.storageKey!);

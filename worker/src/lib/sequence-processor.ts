@@ -1,5 +1,5 @@
 import { threadKeyForNewMessage } from "./messages/thread-key";
-import { eq, and, lte } from "drizzle-orm";
+import { eq, and, inArray, lte } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { createEmailSender, type EmailSender } from "./email-sender";
 import { isDemoMode } from "./is-dev";
@@ -19,13 +19,23 @@ import { formatFromAddress } from "./format-from-address";
 import { deliveredMessageId, generateMessageId } from "./message-id";
 import { sendViaOutbox } from "./outbox";
 import { completeEnrollmentIfDone } from "./enrollment-completion";
+import { queryBudgetLeft } from "./query-budget";
 
 export interface SequenceEmailMessage {
   sequenceEmailId: string;
 }
 
+/** Due emails one run queues at most; the next run takes the rest. */
+const DISPATCH_LIMIT = 2700;
 /**
- * Cron handler: find due pending emails and push them onto the queue.
+ * Emails marked by one statement and pushed by one queue call: D1 binds at
+ * most 100 parameters, a queue batch holds at most 100 messages.
+ */
+const DISPATCH_CHUNK = 90;
+
+/**
+ * Cron handler: find due pending emails, those due longest first, and push
+ * them onto the queue.
  */
 export async function handleScheduled(env: CloudflareBindings): Promise<void> {
   // Demo deploys have no EMAIL_QUEUE binding and no cron trigger, but guard
@@ -46,22 +56,59 @@ export async function handleScheduled(env: CloudflareBindings): Promise<void> {
         eq(sequenceEmails.status, "pending"),
         lte(sequenceEmails.scheduledAt, now),
       ),
-    );
+    )
+    .orderBy(sequenceEmails.scheduledAt)
+    .limit(DISPATCH_LIMIT);
 
   if (dueEmails.length === 0) return;
 
   // Mark as queued first (prevents re-pickup on crash), then push to queue
-  for (const email of dueEmails) {
-    await db
+  let queued = 0;
+  for (let start = 0; start < dueEmails.length; start += DISPATCH_CHUNK) {
+    // One query to mark a chunk, and one to give it back if the push fails.
+    if (queryBudgetLeft() < 2) break;
+    const ids = dueEmails
+      .slice(start, start + DISPATCH_CHUNK)
+      .map((email) => email.id);
+    // Only those still pending: one cancelled since the read stays cancelled.
+    const marked = await db
       .update(sequenceEmails)
       .set({ status: "queued" })
-      .where(eq(sequenceEmails.id, email.id));
+      .where(
+        and(
+          inArray(sequenceEmails.id, ids),
+          eq(sequenceEmails.status, "pending"),
+        ),
+      )
+      .returning({ id: sequenceEmails.id });
+    if (marked.length === 0) continue;
 
-    const message: SequenceEmailMessage = { sequenceEmailId: email.id };
-    await env.EMAIL_QUEUE.send(message);
+    try {
+      await env.EMAIL_QUEUE.sendBatch(
+        marked.map(({ id }) => {
+          const body: SequenceEmailMessage = { sequenceEmailId: id };
+          return { body };
+        }),
+      );
+    } catch (err) {
+      // Nobody else looks at a queued email, so a whole chunk would be lost.
+      // If some messages did go out, the consumer drops them (the email is
+      // not queued) and the next run queues it again.
+      await db
+        .update(sequenceEmails)
+        .set({ status: "pending" })
+        .where(
+          and(
+            inArray(sequenceEmails.id, ids),
+            eq(sequenceEmails.status, "queued"),
+          ),
+        );
+      throw err;
+    }
+    queued += marked.length;
   }
 
-  console.log(`Queued ${dueEmails.length} sequence emails`);
+  console.log(`Queued ${queued}/${dueEmails.length} due sequence emails`);
 }
 
 /**

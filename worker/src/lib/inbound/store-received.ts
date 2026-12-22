@@ -66,7 +66,10 @@ export function keptAttachments(list: ParsedAttachment[]): {
 
 /**
  * Writes a message's attachments to R2 and D1 under `emailId` and rewrites
- * the HTML body's `cid:` references to their inline URLs.
+ * the HTML body's `cid:` references to their inline URLs. The rows go in one
+ * batch, which is one D1 query for any number of attachments, and before the
+ * files: a file whose write fails then still has a row that names it, for
+ * `discardStoredFiles`.
  */
 export async function storeAttachments(
   db: Db,
@@ -80,7 +83,7 @@ export async function storeAttachments(
   },
 ): Promise<string | null> {
   const cidMap: Record<string, string> = {};
-  for (const att of input.attachments) {
+  const files = input.attachments.map((att) => {
     const safeFilename = sanitizeFilename(att.filename);
     const attachmentId = nanoid();
     const r2Key =
@@ -88,13 +91,13 @@ export async function storeAttachments(
         ? `attachments/sent/${input.emailId}/${attachmentId}/${safeFilename}`
         : `attachments/${input.emailId}/${attachmentId}/${safeFilename}`;
 
-    await env.R2.put(r2Key, att.content, {
-      httpMetadata: { contentType: att.contentType },
-    });
-
     const isInline = att.disposition === "inline" && !!att.contentId;
+    if (isInline && att.contentId) {
+      const cleanCid = att.contentId.replace(/^<|>$/g, "");
+      cidMap[cleanCid] = attachmentId;
+    }
 
-    await db.insert(attachments).values({
+    const insert = db.insert(attachments).values({
       id: attachmentId,
       emailId: input.emailId,
       kind: input.kind,
@@ -105,11 +108,16 @@ export async function storeAttachments(
       contentId: isInline ? att.contentId : null,
       createdAt: input.now,
     });
-
-    if (isInline && att.contentId) {
-      const cleanCid = att.contentId.replace(/^<|>$/g, "");
-      cidMap[cleanCid] = attachmentId;
-    }
+    return { att, r2Key, insert };
+  });
+  if (files.length > 0) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await db.batch(files.map((file) => file.insert) as any);
+  }
+  for (const { att, r2Key } of files) {
+    await env.R2.put(r2Key, att.content, {
+      httpMetadata: { contentType: att.contentType },
+    });
   }
 
   // Rewrite CID references in HTML body

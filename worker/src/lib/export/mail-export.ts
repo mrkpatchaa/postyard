@@ -11,8 +11,10 @@ import { PART_BYTES, PartWriter } from "../jobs/part-writer";
 import { encodeCursor } from "../messages/cursor";
 import { queryMessages } from "../messages/query";
 import type { UnifiedMessage } from "../messages/types";
+import { queryBudgetLeft } from "../query-budget";
 import {
   IDLE_SECONDS,
+  RECOVER_QUERIES,
   SliceBusyError,
   changesOf,
   claimSlice,
@@ -595,12 +597,15 @@ export async function reapMailExports(
       ),
     )
     .limit(100);
+  let expired = 0;
   for (const job of finished) {
+    if (queryBudgetLeft() < 1) break;
     await db
       .update(asyncJobs)
       .set({ status: "expired", updatedAt: nowSeconds })
       .where(and(eq(asyncJobs.id, job.id), eq(asyncJobs.status, "completed")));
     await deleteExportObjects(env, job.id);
+    expired++;
   }
 
   const idle = await db
@@ -617,6 +622,7 @@ export async function reapMailExports(
   let resumed = 0;
   let failed = 0;
   for (const job of idle) {
+    if (queryBudgetLeft() < RECOVER_QUERIES) break;
     const recovery = await recoverIdleJob<ExportParams>(db, job, nowSeconds);
     if (recovery.action === "fail") {
       await failMailExport(db, env, job.id, "stalled");
@@ -626,7 +632,7 @@ export async function reapMailExports(
       resumed++;
     }
   }
-  return { expired: finished.length, resumed, failed };
+  return { expired, resumed, failed };
 }
 
 /**
