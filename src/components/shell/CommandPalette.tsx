@@ -21,7 +21,8 @@ import {
 import { usePreferences } from "@/lib/preferences";
 import { useSession } from "@/lib/auth-client";
 import { fetchGroupedPeople, type GroupedItem } from "@/lib/api";
-import { ADMIN_LINKS, MAIL_VIEWS, WORKSPACE_LINKS, mailViewHref } from "./nav";
+import { ADMIN_LINKS, MAIL_VIEWS, mailViewHref } from "./nav";
+import { useWorkspaceLinks } from "./useWorkspaceLinks";
 import { shellStore, useShell } from "./shellStore";
 
 interface Entry {
@@ -81,6 +82,7 @@ function Palette_({ onCompose }: { onCompose?: () => void }) {
     };
   }, [q]);
 
+  const workspaceLinks = useWorkspaceLinks();
   const entries = useMemo<Entry[]>(() => {
     const go = (to: string) => () => {
       close();
@@ -95,7 +97,7 @@ function Palette_({ onCompose }: { onCompose?: () => void }) {
         icon: v.icon,
         run: go(mailViewHref(v)),
       })),
-      ...WORKSPACE_LINKS.map((l) => ({
+      ...workspaceLinks.map((l) => ({
         key: l.id,
         group: "Pages" as const,
         label: l.label,
@@ -233,7 +235,7 @@ function Palette_({ onCompose }: { onCompose?: () => void }) {
     );
     return [...peopleEntries, ...matchedActions, ...matchedPages];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, people, isAdmin, navigate, onCompose, resolvedMode]);
+  }, [q, people, isAdmin, navigate, onCompose, resolvedMode, workspaceLinks]);
 
   useEffect(() => setSel(0), [q, people]);
 

@@ -6,13 +6,13 @@ import { BrandMark } from "@/components/BrandMark";
 import {
   ADMIN_LINKS,
   MAIL_VIEWS,
-  WORKSPACE_LINKS,
   activeMailView,
   mailViewHref,
   type PageLink,
 } from "./nav";
 import { useDefaultLayoutSettings } from "@/lib/default-layout-settings";
 import { useMailCounts } from "./useMailCounts";
+import { useWorkspaceLinks } from "./useWorkspaceLinks";
 import AccountMenu from "./AccountMenu";
 
 function fmt(n: number) {
@@ -62,9 +62,10 @@ export default function Rail({ drawer }: { drawer: boolean }) {
     );
   };
 
+  const links = useWorkspaceLinks();
   const workspace = isAdmin
-    ? WORKSPACE_LINKS
-    : [...WORKSPACE_LINKS, ...ADMIN_LINKS.filter((l) => l.id === "blocklist")];
+    ? links
+    : [...links, ...ADMIN_LINKS.filter((l) => l.id === "blocklist")];
 
   return (
     <aside

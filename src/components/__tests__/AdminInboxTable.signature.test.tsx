@@ -57,6 +57,7 @@ const forkInboxDefaults = {
   agentInstructions: null,
   agentAutodraft: false,
   purpose: "mail" as const,
+  casesEnabled: false,
   testRetentionDays: null,
   plusAddresses: false,
 };

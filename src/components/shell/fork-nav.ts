@@ -1,4 +1,5 @@
 import {
+  LifeBuoy,
   Mail,
   Megaphone,
   ScrollText,
@@ -14,6 +15,17 @@ export const FORK_WORKSPACE_LINKS: PageLink[] = [
   { id: "lists", label: "Lists", path: "/lists", icon: Users },
   { id: "campaigns", label: "Campaigns", path: "/campaigns", icon: Megaphone },
 ];
+
+/**
+ * The support cases page (docs/cases.md). Linked only for a user with an
+ * inbox that has cases on: see `useWorkspaceLinks`.
+ */
+export const CASES_LINK: PageLink = {
+  id: "cases",
+  label: "Cases",
+  path: "/cases",
+  icon: LifeBuoy,
+};
 
 export const FORK_ADMIN_LINKS: PageLink[] = [
   {
@@ -42,11 +54,12 @@ export const FORK_ADMIN_LINKS: PageLink[] = [
 /** Page titles for the fork's pages, by path. */
 export const FORK_PAGE_TITLES: Array<[string, string]> = [
   ...FORK_WORKSPACE_LINKS,
+  CASES_LINK,
   ...FORK_ADMIN_LINKS,
 ].map((l) => [l.path, l.label]);
 
 /** Fork pages with a detail route (`/<base>/:id`). */
-export const FORK_DETAIL_BASES = ["/lists", "/campaigns"];
+export const FORK_DETAIL_BASES = ["/lists", "/campaigns", "/cases"];
 
 const MAIL_FOLDER_LABELS: Record<string, string> = {
   inbox: "Inbox",
