@@ -10,13 +10,16 @@ import {
   getDb,
 } from "./helpers";
 import { attachments } from "../db/attachments.schema";
+import { caseMessages, cases } from "../db/cases.schema";
 import { jmapDrafts } from "../db/jmap-drafts.schema";
 import { jmapMessageContent } from "../db/jmap-message-content.schema";
 import { jmapSubmissions } from "../db/jmap-submissions.schema";
 import { outboxEmails } from "../db/outbox-emails.schema";
+import { senderIdentities } from "../db/sender-identities.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import { suppressions } from "../db/suppressions.schema";
 import { NoopSender, PostmarkSender } from "../lib/email-sender";
+import { recordCaseInbound } from "../lib/cases/inbound";
 import { attemptOutboxRow } from "../lib/outbox";
 import { submissionAttachmentLeaves } from "../lib/submit-message";
 import { parseDraftEmailId, parseRawBlobId } from "../jmap/public-ids";
@@ -890,6 +893,58 @@ describe("EmailSubmission/set create", () => {
     const [submission] = await getDb().select().from(jmapSubmissions);
     expect(submission.attemptState).toBe("claimed");
     expect((await draftRow(draft.id)).submitState).toBe("submitting");
+  });
+
+  it("a reply to a message in a support case joins the case and leaves it waiting", async () => {
+    // docs/cases.md: a reply from a mail app counts as one written here.
+    await getDb()
+      .update(senderIdentities)
+      .set({ casesSince: 1 })
+      .where(eq(senderIdentities.email, MINE));
+    await createTestPerson({ id: "p-bob", email: "bob@example.com" });
+    await createTestEmail({
+      id: "orig-1",
+      personId: "p-bob",
+      recipient: MINE,
+      subject: "Question",
+      messageId: "orig-1@example.com",
+    });
+    const now = Math.floor(Date.now() / 1000);
+    const opened = await recordCaseInbound(getDb(), {
+      inbox: MINE,
+      emailId: "orig-1",
+      citedIds: [],
+      receivedAt: now,
+      now,
+      autoResponse: false,
+    });
+
+    const { sender } = recordingSender();
+    const draft = await createDraft(userId, sender, {
+      subject: "Question",
+      inReplyTo: ["orig-1@example.com"],
+      references: ["orig-1@example.com"],
+    });
+    const responses = await runJmap(
+      userId,
+      [submitCall(userId, draft.id)],
+      sender,
+    );
+    expect(submissionResult(responses).created.s1).toBeDefined();
+
+    const [sent] = await sentRowsFor(parseRawBlobId(draft.blobId)!);
+    const [member] = await getDb()
+      .select()
+      .from(caseMessages)
+      .where(eq(caseMessages.messageId, sent.id));
+    expect(member).toMatchObject({
+      caseId: opened!.caseId,
+      origin: "jmap",
+      actorUserId: userId,
+      statusAfterSend: "waiting",
+    });
+    const [theCase] = await getDb().select().from(cases);
+    expect(theCase.status).toBe("waiting");
   });
 
   it("keeps a reply's exact subject and threads it with the original", async () => {

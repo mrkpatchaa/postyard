@@ -61,7 +61,13 @@ import {
 } from "./public-ids";
 import { cancelScheduledSubmission, enqueueRelease } from "./release";
 import { reserveDailySend } from "../lib/sending-controls";
-import { buildJmapSentRow } from "./sent-row";
+import {
+  buildJmapSentRow,
+  jmapCaseReplySql,
+  submissionCitedIds,
+} from "./sent-row";
+import { batchSql } from "../lib/cases/batch";
+import { caseCited } from "../lib/cases/reply";
 import { hardBouncedAmong } from "../lib/suppressions";
 import { currentJmapState, parseJmapState } from "./state";
 import {
@@ -346,10 +352,13 @@ async function recordAcceptedSubmission(
   input: {
     submissionId: string;
     sentEmailId: string;
+    userId: string;
     draftId: string;
     content: JmapContentRow;
     message: SubmissionMessage;
     result: OutboxSendResult;
+    /** The revision of the support case it answers, read before the send. */
+    caseRevision: number | null;
   },
 ): Promise<void> {
   const { message, result } = input;
@@ -397,8 +406,18 @@ async function recordAcceptedSubmission(
         ),
       ),
   ];
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  await db.batch(statements as any);
+  // A reply joins the support case of what it cites, with its Sent row.
+  const caseReply =
+    input.caseRevision === null
+      ? null
+      : jmapCaseReplySql(
+          sentRow,
+          message,
+          input.userId,
+          now,
+          input.caseRevision,
+        );
+  await batchSql(db, caseReply ? [...statements, caseReply] : statements);
   try {
     await cancelSequencesForPerson(db, personId);
   } catch (error) {
@@ -482,12 +501,22 @@ async function scheduleSubmission(
       status: "scheduled",
       now,
     });
+    const scheduledRow = {
+      ...sentRow,
+      sentAt: input.releaseAt,
+      jmapReceivedAt: now,
+    };
+    const caseReply = jmapCaseReplySql(
+      scheduledRow,
+      message,
+      input.userId,
+      now,
+      "current",
+    );
     const statements = [
       // `sent_at` is when it goes out (the web shows "Scheduled for"); the JMAP
       // Email's receivedAt is pinned to now, so the release can move sent_at.
-      db
-        .insert(sentEmails)
-        .values({ ...sentRow, sentAt: input.releaseAt, jmapReceivedAt: now }),
+      db.insert(sentEmails).values(scheduledRow),
       db
         .update(jmapSubmissions)
         .set({ attemptState: "scheduled" })
@@ -498,8 +527,7 @@ async function scheduleSubmission(
           ),
         ),
     ];
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await db.batch(statements as any);
+    await batchSql(db, caseReply ? [...statements, caseReply] : statements);
   } catch (error) {
     // The batch may have committed even though the call failed: remove its Sent
     // row first (still hidden, since the on-success step hasn't run), or it
@@ -811,6 +839,13 @@ async function createSubmission(
     sendAttachments,
     await loadDeliveredMessageIds(db, content),
   );
+  // The support case it answers, read before the send: customer mail that
+  // arrives while it goes out must not count as seen (docs/cases.md).
+  const answered = await caseCited(
+    db,
+    submissionCitedIds(message),
+    message.fromAddress,
+  );
   let result: OutboxSendResult;
   try {
     result = await sendSubmission({
@@ -857,10 +892,12 @@ async function createSubmission(
       await recordAcceptedSubmission(db, {
         submissionId,
         sentEmailId,
+        userId,
         draftId: draft.id,
         content,
         message,
         result,
+        caseRevision: answered?.revision ?? null,
       });
     } catch (error) {
       recorded = false;

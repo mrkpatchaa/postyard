@@ -108,9 +108,13 @@ export const caseMessages = sqliteTable(
     }),
     /** What a sent reply sets once it is delivered; NULL changes nothing. */
     statusAfterSend: text("status_after_send", { enum: CASE_STATUSES }),
-    /** The case's revision its sender saw. */
+    /** The case's revision its sender saw; NULL never sets the status. */
     revisionSeen: integer("revision_seen"),
-    /** When the send's outcome was applied to the case, or refused. */
+    /**
+     * When the reply was delivered and its outcome applied to the case, or
+     * refused. Set by a trigger when the `sent_emails` row says `sent`
+     * (migration 0099); a reply that is never delivered keeps it empty.
+     */
     settledAt: integer("settled_at"),
     createdAt: integer("created_at").notNull(),
   },
@@ -123,7 +127,11 @@ export const caseMessages = sqliteTable(
   ],
 );
 
-/** The history of a case. Rows are only ever added. */
+/**
+ * The history of a case. Rows are only ever added, with one exception: the
+ * line of a mirrored copy of our own reply goes when the reply's own row
+ * replaces the copy (`insertSentRowReplacingEcho`).
+ */
 export const caseEvents = sqliteTable(
   "case_events",
   {

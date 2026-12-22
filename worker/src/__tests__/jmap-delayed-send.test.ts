@@ -1,15 +1,25 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
-import { applyMigrations, authFetch, cleanDb, getDb } from "./helpers";
+import {
+  applyMigrations,
+  authFetch,
+  cleanDb,
+  createTestEmail,
+  createTestPerson,
+  getDb,
+} from "./helpers";
 import { acct, idn, sys } from "./jmap-ids";
 import { auditEvents } from "../db/audit-events.schema";
+import { caseMessages, cases } from "../db/cases.schema";
 import { jmapDrafts } from "../db/jmap-drafts.schema";
 import { jmapSubmissions } from "../db/jmap-submissions.schema";
 import { outboxEmails } from "../db/outbox-emails.schema";
+import { senderIdentities } from "../db/sender-identities.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import { deleteContentIfUnreferenced } from "../jmap/content";
 import { applyPendingOnSuccess, pruneJmapSubmissions } from "../jmap/recovery";
+import { recordCaseInbound } from "../lib/cases/inbound";
 import { deleteEmailWithAttachments } from "../lib/delete-email";
 import {
   parseAnyEmailId,
@@ -343,6 +353,49 @@ describe("JMAP delayed send (RFC 4865 FUTURERELEASE)", () => {
     expect((await changeRows(`submission:${row.id}`)).map((r) => r.op)).toEqual(
       ["c", "u"],
     );
+  });
+
+  it("a scheduled reply changes its support case only when it goes out", async () => {
+    // docs/cases.md: the status follows the delivery, not the scheduling.
+    const now = Math.floor(Date.now() / 1000);
+    await getDb()
+      .update(senderIdentities)
+      .set({ casesSince: 1 })
+      .where(eq(senderIdentities.email, INBOX));
+    await createTestPerson({ id: "p-alice", email: "alice@example.com" });
+    await createTestEmail({
+      id: "orig-1",
+      personId: "p-alice",
+      recipient: INBOX,
+      messageId: "orig-1@example.com",
+    });
+    await recordCaseInbound(getDb(), {
+      inbox: INBOX,
+      emailId: "orig-1",
+      citedIds: [],
+      receivedAt: now,
+      now,
+      autoResponse: false,
+    });
+    const status = async () => (await getDb().select().from(cases))[0].status;
+
+    const draftId = await createDraft(authorId);
+    const res = await schedule(authorId, draftId);
+    const row = await submissionRow(res[0][1].created.s1.id);
+    const [member] = await getDb()
+      .select()
+      .from(caseMessages)
+      .where(eq(caseMessages.messageId, row.sentEmailId));
+    expect(member).toMatchObject({ origin: "jmap", settledAt: null });
+    expect(await status()).toBe("open");
+
+    expect(
+      await releaseScheduledSubmission(env, row.id, {
+        sender: recordingSender().sender,
+        now: row.sendAt,
+      }),
+    ).toBe("sent");
+    expect(await status()).toBe("waiting");
   });
 
   it("cancel wins while scheduled; the release then sends nothing", async () => {

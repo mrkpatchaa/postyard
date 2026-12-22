@@ -147,6 +147,7 @@ async function processOutlookMessage(
       inbox,
       internalDomains: await mc.getInternalDomains(),
       historical,
+      cases: mc.caseInboxes.has(inbox),
     });
     return didMirror
       ? { ingested: 0, mirrored: 1, skipped: 0, at }

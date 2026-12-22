@@ -5,6 +5,7 @@ import { maxAttachmentBytesForInbox } from "../lib/email-sender/for-inbox";
 import { assertInboxAllowed } from "../lib/inbox-permissions";
 import { parseSendBody, sendParseErrorResponse } from "../lib/multipart-send";
 import { replyToEmail, sendEmail } from "../lib/send-email";
+import { CASE_STATUSES } from "../db/cases.schema";
 import { MAILBOX_SEND_NOT_HELD_CODE } from "../lib/direct-send";
 import type { IdempotentResponse } from "../lib/send-idempotency";
 import { bearerSecurity } from "../lib/openapi-auth";
@@ -303,6 +304,23 @@ export const ReplyEmailSchema = z
         "Who a reply to a received message is addressed to. `reply_to` (the default) follows the message's Reply-To header: its first address becomes To and the others are added to Cc, skipping this instance's own inboxes; without a usable Reply-To the reply goes to the sender. `sender` always answers the From address. Ignored when replying to a sent message.",
       example: "sender",
     }),
+    case: z
+      .object({
+        status: z.enum(CASE_STATUSES).openapi({
+          description:
+            "The status the case gets once the reply is delivered: `waiting` (the customer owes an answer), `done` or `open`.",
+          example: "waiting",
+        }),
+        revision: z.number().int().positive().optional().openapi({
+          description:
+            "The case's `revision` as the sender saw it. The status is set only if the case has not received customer mail or changed status by hand since. Defaults to the revision when the reply is accepted.",
+        }),
+      })
+      .optional()
+      .openapi({
+        description:
+          "For a reply to a message in a support case, sent from the case's inbox. Without it, a reply from the web sets the case `waiting` and a reply made with an API key leaves the status alone. Ignored when the message is in no case. The status changes when the reply is really delivered, not while it is queued, held or retried.",
+      }),
   })
   .openapi("ReplyEmailSchema");
 
@@ -403,6 +421,7 @@ sendRouter.openapi(replyEmailRoute, async (c) => {
         recipient,
         templateSlug: replyPayload.templateSlug,
         variables: replyPayload.variables,
+        case: replyPayload.case,
         ...sendRequestFields(replyPayload),
       },
       files,

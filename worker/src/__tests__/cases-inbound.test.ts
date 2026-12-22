@@ -1,20 +1,12 @@
 // docs/cases.md: in an inbox with cases on, each customer request is a case.
 // What received mail does to cases, and what deleting mail leaves behind.
-import { env } from "cloudflare:workers";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { blocklist } from "../db/blocklist.schema";
-import {
-  caseEvents,
-  caseMessages,
-  casePending,
-  cases,
-} from "../db/cases.schema";
+import { caseMessages, casePending, cases } from "../db/cases.schema";
 import { emails } from "../db/emails.schema";
 import { mailboxMessageState } from "../db/mailbox-message-state.schema";
 import { rules } from "../db/rules.schema";
-import { senderIdentities } from "../db/sender-identities.schema";
-import { handleEmail, ingestParsedEmail } from "../email-handler";
 import {
   isAutoResponse,
   oweStoredMessageCase,
@@ -23,7 +15,6 @@ import {
 } from "../lib/cases/inbound";
 import { citedCaseSql } from "../lib/cases/match";
 import { deleteEmailWithAttachments } from "../lib/delete-email";
-import { parseRawEmail } from "../lib/email-parser";
 import { purgeBlockedMail } from "../lib/purge-blocked";
 import { setSpamFilterEnabled, trainMessage } from "../lib/spam/filter";
 import {
@@ -33,154 +24,22 @@ import {
   createTestUser,
   getDb,
 } from "./helpers";
-
-const INBOX = "support@postyard.test";
-const PLAIN_INBOX = "sales@postyard.test";
-const bindings = env as unknown as CloudflareBindings;
-const nowSeconds = () => Math.floor(Date.now() / 1000);
-
-async function inbox(
-  email: string,
-  options: { casesSince?: number | null; spamThreshold?: number } = {},
-) {
-  await getDb()
-    .insert(senderIdentities)
-    .values({
-      email,
-      casesSince: options.casesSince === undefined ? 1 : options.casesSince,
-      spamThreshold: options.spamThreshold ?? null,
-      createdAt: 1,
-      updatedAt: 1,
-    });
-}
-
-type Mail = {
-  messageId: string;
-  from?: string;
-  to?: string;
-  subject?: string;
-  body?: string;
-  inReplyTo?: string;
-  references?: string[];
-  headers?: string[];
-};
-
-function rawMail(mail: Mail) {
-  const from = mail.from ?? "alice@example.com";
-  const to = mail.to ?? INBOX;
-  const lines = [
-    `From: ${from}`,
-    `To: ${to}`,
-    `Subject: ${mail.subject ?? mail.messageId}`,
-    `Message-ID: <${mail.messageId}>`,
-    ...(mail.inReplyTo ? [`In-Reply-To: <${mail.inReplyTo}>`] : []),
-    ...(mail.references
-      ? [`References: ${mail.references.map((id) => `<${id}>`).join(" ")}`]
-      : []),
-    ...(mail.headers ?? []),
-    "MIME-Version: 1.0",
-    "Content-Type: text/plain; charset=utf-8",
-    "",
-    mail.body ?? "hello",
-  ];
-  return { bytes: new TextEncoder().encode(lines.join("\r\n")), from, to };
-}
-
-function executionContext() {
-  const pending: Promise<unknown>[] = [];
-  const ctx = {
-    waitUntil(promise: Promise<unknown>) {
-      pending.push(Promise.resolve(promise));
-    },
-    passThroughOnException() {},
-  } as unknown as ExecutionContext;
-  return { ctx, settle: () => Promise.allSettled(pending) };
-}
-
-/** Delivers live mail through the Email Worker entry point. */
-async function deliver(mail: Mail) {
-  const { bytes, from, to } = rawMail(mail);
-  const { ctx, settle } = executionContext();
-  await handleEmail(
-    {
-      from,
-      to,
-      raw: new Response(bytes).body!,
-      rawSize: bytes.byteLength,
-      headers: new Headers(),
-      setReject() {},
-      async forward() {},
-      async reply() {},
-    } as unknown as ForwardableEmailMessage,
-    bindings,
-    ctx,
-  );
-  await settle();
-}
-
-/** Stores old mail the way a mailbox backfill does. */
-async function deliverHistorical(
-  mail: Mail,
-  receivedAt: number,
-  gmailMessageId?: string,
-) {
-  const { bytes, from, to } = rawMail(mail);
-  const { ctx, settle } = executionContext();
-  const parsed = await parseRawEmail(bytes, { from, to });
-  await ingestParsedEmail(getDb(), parsed, bindings, ctx, {
-    historical: { receivedAt },
-    ...(gmailMessageId ? { gmailMessageId } : {}),
-  });
-  await settle();
-}
-
-/** The case a received message is in, with how it joined. */
-async function caseOf(messageId: string) {
-  const [row] = await getDb()
-    .select({ case: cases, origin: caseMessages.origin })
-    .from(emails)
-    .innerJoin(
-      caseMessages,
-      and(
-        eq(caseMessages.messageKind, "received"),
-        eq(caseMessages.messageId, emails.id),
-      ),
-    )
-    .innerJoin(cases, eq(cases.id, caseMessages.caseId))
-    .where(inArray(emails.messageId, [messageId, `<${messageId}>`]));
-  return row ?? null;
-}
-
-async function eventsOf(caseId: string) {
-  return getDb()
-    .select()
-    .from(caseEvents)
-    .where(eq(caseEvents.caseId, caseId))
-    .orderBy(caseEvents.id);
-}
-
-async function emailIdOf(messageId: string): Promise<string> {
-  const [row] = await getDb()
-    .select({ id: emails.id })
-    .from(emails)
-    .where(inArray(emails.messageId, [messageId, `<${messageId}>`]));
-  return row!.id;
-}
-
-/** `pending`: stored messages whose case is still to be decided. */
-async function counts() {
-  const db = getDb();
-  return {
-    cases: (await db.select().from(cases)).length,
-    messages: (await db.select().from(caseMessages)).length,
-    events: (await db.select().from(caseEvents)).length,
-    pending: (await db.select().from(casePending)).length,
-  };
-}
-
-const NOTHING = { cases: 0, messages: 0, events: 0, pending: 0 };
-
-const storedMail = async () => (await getDb().select().from(emails)).length;
+import {
+  INBOX,
+  NOTHING,
+  PLAIN_INBOX,
+  bindings,
+  caseOf,
+  counts,
+  deliver,
+  deliverHistorical,
+  emailIdOf,
+  eventsOf,
+  inbox,
+  nowSeconds,
+  storedMail,
+  type Mail,
+} from "./cases-fixtures";
 
 describe("support cases: received mail", () => {
   beforeAll(applyMigrations);

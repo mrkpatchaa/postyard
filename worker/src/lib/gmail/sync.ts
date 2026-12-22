@@ -26,7 +26,9 @@ import {
   resolveSentInbox,
 } from "./route-inbox";
 import { backfillAccount } from "./backfill";
-import { oweStoredMessageCase } from "../cases/inbound";
+import { isAutoResponse, oweStoredMessageCase } from "../cases/inbound";
+import { caseReplyJoinSql, statusAfterSend } from "../cases/reply";
+import { citedIdsOf } from "../messages/thread-key";
 import {
   HISTORY_GAP_ERROR,
   MESSAGE_FAILED_PREFIX,
@@ -422,6 +424,8 @@ export async function mirrorSentMessage(
     internalDomains: string[];
     /** An import of old mail: write the row, but stop no sequences. */
     historical: boolean;
+    /** The inbox has support cases on (docs/cases.md). */
+    cases: boolean;
   },
 ): Promise<boolean> {
   const { ids, parsed, inbox, internalDomains } = opts;
@@ -565,6 +569,46 @@ export async function mirrorSentMessage(
       `${label} sync for ${inbox}: sent message ${gmailMessageId} is already on the timeline; not mirrored again.`,
     );
     return false;
+  }
+
+  // A reply written in the mailbox answers its support case as one written
+  // here does (docs/cases.md): it joins the case of what it cites and leaves
+  // it waiting for the customer, unless the case received mail after the
+  // reply was sent. The mailbox's own automatic answer (a vacation notice)
+  // joins and changes nothing. Not for an import.
+  //
+  // Guarded for the reason given below: the row is committed, so a throw
+  // would not be retried. The reply then shows on the timeline and not in
+  // the case.
+  if (opts.cases && !opts.historical) {
+    const citedIds = citedIdsOf(
+      header(parsed.headers, "in-reply-to"),
+      header(parsed.headers, "references"),
+    );
+    if (citedIds.length > 0) {
+      try {
+        await db.run(
+          caseReplyJoinSql({
+            sentEmailId: stored.sentId,
+            fromAddress: inbox,
+            answers: { citedIds },
+            origin: "mailbox",
+            actorUserId: null,
+            statusAfterSend: isAutoResponse(parsed.headers)
+              ? null
+              : statusAfterSend("mailbox"),
+            revisionSeen: "unless_mail_since",
+            sentAt,
+            now,
+          }),
+        );
+      } catch (err) {
+        console.error(
+          `${label} sync for ${inbox}: mirrored sent message ${gmailMessageId}, but it could not join its support case:`,
+          err,
+        );
+      }
+    }
   }
 
   // A rep who answered this lead from their phone has made contact, so the
@@ -734,6 +778,7 @@ async function processMessage(
       inbox,
       internalDomains: await mc.getInternalDomains(),
       historical,
+      cases: mc.caseInboxes.has(inbox),
     });
     return didMirror
       ? { ingested: 0, mirrored: 1, skipped: 0, at }

@@ -1,7 +1,9 @@
 import { and, eq, isNotNull, sql, type SQL } from "drizzle-orm";
 import { attachments } from "../db/attachments.schema";
+import { caseEvents } from "../db/cases.schema";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { sentEmails } from "../db/sent-emails.schema";
+import { batchSql } from "./cases/batch";
 import type { EmailSender, SendEmailResult } from "./email-sender/types";
 import { deleteSentMessageStateStatements } from "./messages/state";
 
@@ -127,12 +129,17 @@ export function sentEchoWhere(
  * match the echo when the batch runs, so a sync that mirrors the copy while the
  * send is writing is replaced with its state, and the insert never meets the
  * unique `(gmail_message_id, from_address)` index.
+ *
+ * `caseReply` (`caseReplyJoinSql`) puts the row in its support case in the
+ * same batch. An echo that had joined the case leaves it with its row; its
+ * line in the case's history goes too, since the send writes its own.
  */
 export async function insertSentRowReplacingEcho(
   db: Db,
   env: CloudflareBindings,
   sender: EmailSender,
   row: typeof sentEmails.$inferInsert,
+  caseReply?: SQL,
 ): Promise<void> {
   const where = sentEchoWhere(sender, {
     fromAddress: row.fromAddress,
@@ -140,7 +147,11 @@ export async function insertSentRowReplacingEcho(
     gmailMessageId: row.gmailMessageId ?? null,
   });
   if (!where) {
-    await db.insert(sentEmails).values(row);
+    if (caseReply) {
+      await batchSql(db, [db.insert(sentEmails).values(row), caseReply]);
+    } else {
+      await db.insert(sentEmails).values(row);
+    }
     return;
   }
   const echoIds = sql`(SELECT ${sentEmails.id} FROM ${sentEmails} WHERE ${where})`;
@@ -156,13 +167,23 @@ export async function insertSentRowReplacingEcho(
     .where(echoAttachments);
   const [userState, mailboxState, membership] =
     deleteSentMessageStateStatements(db, echoIds);
-  await db.batch([
+  await batchSql(db, [
     userState,
     mailboxState,
     membership,
     db.delete(attachments).where(echoAttachments),
+    db
+      .delete(caseEvents)
+      .where(
+        and(
+          eq(caseEvents.type, "replied"),
+          eq(caseEvents.messageKind, "sent"),
+          sql`${caseEvents.messageId} IN ${echoIds}`,
+        ),
+      ),
     db.delete(sentEmails).where(where),
     db.insert(sentEmails).values(row),
+    ...(caseReply ? [caseReply] : []),
   ]);
   for (const { r2Key } of files) {
     try {
