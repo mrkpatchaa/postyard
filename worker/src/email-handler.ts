@@ -94,6 +94,14 @@ export type IngestOptions = {
    * realtime, push, webhook, forward or sequence cancellation.
    */
   historical?: { receivedAt: number };
+  /**
+   * For live mail a mailbox sync brings in: when it reached the mailbox,
+   * which can be up to a sync interval before now. The message is still
+   * stored as received now. Its support case takes this time, so that a
+   * reply written in the mailbox after the message is known to come after
+   * it (docs/cases.md).
+   */
+  arrivedAt?: number;
   /** The synced mailbox's ids for the message, written with the row. */
   gmailMessageId?: string | null;
   gmailThreadId?: string | null;
@@ -408,7 +416,7 @@ export async function ingestParsedEmail(
           parsed.headers["in-reply-to"],
           parsed.headers["references"],
         ),
-        receivedAt: now,
+        receivedAt: Math.min(opts.arrivedAt ?? now, now),
         now,
         autoResponse: isAutoResponse(parsed.headers, fromAddressCanonical),
       });

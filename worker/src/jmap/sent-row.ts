@@ -3,7 +3,7 @@
 // row and conversation id the web composer computes, plus the content link and
 // the Message-ID the message was delivered with.
 import { threadingModeOf } from "../lib/messages/thread-key";
-import { and, eq } from "drizzle-orm";
+import { and, eq, type SQL } from "drizzle-orm";
 import { jmapMessageContent } from "../db/jmap-message-content.schema";
 import type { jmapSubmissions } from "../db/jmap-submissions.schema";
 import { outboxEmails } from "../db/outbox-emails.schema";
@@ -11,7 +11,10 @@ import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { attachments } from "../db/attachments.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import type { SendEmailResult } from "../lib/email-sender";
+import { batchSql } from "../lib/cases/batch";
+import { caseReplyJoinSql, statusAfterSend } from "../lib/cases/reply";
 import { deliveredMessageId } from "../lib/message-id";
+import { citedIdsOf } from "../lib/messages/thread-key";
 import {
   findOrCreatePersonId,
   outboundConversationId,
@@ -94,6 +97,67 @@ export async function buildJmapSentRow(
   };
 }
 
+/** The Message-IDs a submission cites, nearest first: what it answers. */
+export function submissionCitedIds(message: SubmissionMessage): string[] {
+  return citedIdsOf(
+    message.headers["In-Reply-To"],
+    message.headers["References"],
+  );
+}
+
+/**
+ * The statement that puts a JMAP send in the support case of what it cites
+ * (docs/cases.md), for the batch that writes its Sent row. Null when the
+ * message cites nothing: it is not a reply.
+ */
+export function jmapCaseReplySql(
+  row: typeof sentEmails.$inferInsert,
+  message: SubmissionMessage,
+  userId: string,
+  reply: {
+    /**
+     * When the submission was accepted: its claim, before the provider was
+     * called. Replies set the status in this order, so a row written after
+     * a slow send, or later still by a recovery, keeps its place.
+     */
+    acceptedAt: number;
+    /**
+     * What its sender saw of the case: the revision read before the message
+     * went out, or `current` for a send being scheduled now. A row written
+     * later than that (a recovery) has no such reading: `unless_changed`
+     * lets it set the status only if the case has not changed since the
+     * submission was accepted.
+     */
+    seen: number | "current" | "unless_changed";
+    /**
+     * False for a row written again after its first one was deleted: it
+     * joins the case and sets nothing. What the first row had set stands,
+     * and nothing here says whether that send was delivered.
+     */
+    setsStatus?: boolean;
+  },
+): SQL | null {
+  const citedIds = submissionCitedIds(message);
+  if (citedIds.length === 0) return null;
+  return caseReplyJoinSql({
+    sentEmailId: row.id,
+    fromAddress: row.fromAddress,
+    answers: { citedIds },
+    origin: "jmap",
+    actorUserId: userId,
+    statusAfterSend:
+      reply.setsStatus === false ? null : statusAfterSend("jmap"),
+    revisionSeen: reply.seen,
+    acceptedAt: reply.acceptedAt,
+    // A recovered row is written long after its message went out; one still
+    // scheduled keeps its release time.
+    sentAt:
+      reply.seen === "unless_changed" && row.status !== "scheduled"
+        ? reply.acceptedAt
+        : (row.sentAt ?? reply.acceptedAt),
+  });
+}
+
 /**
  * The web shows `sent_emails.body_html`, and a browser can't resolve `cid:`.
  * Point each inline image at its staged Sent attachment, as inbound mail does
@@ -132,6 +196,11 @@ export async function writeSentRow(
   now: number,
   /** From the held outbox row: the id the accepted message went out with. */
   deliveredId: string | null = null,
+  /**
+   * True when the submission's first Sent row was deleted and this one
+   * takes its place: it sets no support case's status.
+   */
+  replacesDeletedRow = false,
 ) {
   const [content] = await db
     .select()
@@ -171,19 +240,32 @@ export async function writeSentRow(
     },
     now,
   });
-  await db
+  const values =
+    status === "scheduled" || status === "canceled"
+      ? // As scheduleSubmission writes it: sent_at is the release time.
+        {
+          ...row,
+          sentAt: submission.sendAt,
+          jmapReceivedAt: submission.createdAt,
+        }
+      : row;
+  const insert = db
     .insert(sentEmails)
-    .values(
-      status === "scheduled" || status === "canceled"
-        ? // As scheduleSubmission writes it: sent_at is the release time.
-          {
-            ...row,
-            sentAt: submission.sendAt,
-            jmapReceivedAt: submission.createdAt,
-          }
-        : row,
-    )
+    .values(values)
     .onConflictDoNothing({ target: sentEmails.id });
+  // A canceled send answers nobody. Any other sets the status only if the
+  // case has not changed since the submission was accepted: this row is
+  // written later, by a recovery.
+  const caseReply =
+    status === "canceled"
+      ? null
+      : jmapCaseReplySql(values, message, submission.userId, {
+          acceptedAt: submission.createdAt,
+          seen: "unless_changed",
+          setsStatus: !replacesDeletedRow,
+        });
+  if (caseReply) await batchSql(db, [insert, caseReply]);
+  else await insert;
 }
 
 /**
@@ -228,12 +310,17 @@ export async function ensureSubmissionSentRow(
       : submission.attemptState === "releasing" && !outbox
         ? "scheduled"
         : "sent";
+  // The row that was deleted had joined its support case, and set it if it
+  // was delivered. This one joins again and sets nothing: `sent` above is
+  // what is left when nothing says otherwise, and a send that failed for
+  // good reads the same once its row is gone.
   await writeSentRow(
     db,
     submission,
     status,
     now,
     outbox?.deliveredMessageId ?? null,
+    true,
   );
   return true;
 }

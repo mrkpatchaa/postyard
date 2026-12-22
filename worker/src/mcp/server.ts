@@ -13,6 +13,7 @@ import { asc } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { isInboxAllowed, type AllowedInboxes } from "../lib/inbox-permissions";
 import { rules } from "../db/rules.schema";
+import { CASE_STATUSES } from "../db/cases.schema";
 import { SCOPE_READ, SCOPE_SEND, SCOPE_MANAGE, hasScope } from "../auth/scopes";
 import { sendTemplate } from "../lib/send-template";
 import {
@@ -904,6 +905,26 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           .describe(
             'Who the reply is addressed to: "reply_to" (default) follows the message\'s Reply-To header, "sender" answers its From address instead.',
           ),
+        case: z
+          .object({
+            status: z
+              .enum(CASE_STATUSES)
+              .describe(
+                'The status the case gets once the reply is delivered: "waiting" (the customer owes an answer), "done" or "open".',
+              ),
+            revision: z
+              .number()
+              .int()
+              .positive()
+              .optional()
+              .describe(
+                "The case's revision as you read it; the status is set only if the case has not changed since.",
+              ),
+          })
+          .optional()
+          .describe(
+            "For a reply to a message in a support case: what the reply does to the case's status. Omit it to leave the status alone.",
+          ),
         idempotencyKey: idempotencyKeySchema,
       },
     },
@@ -924,6 +945,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         variables: input.variables,
         cc: input.cc,
         replyTo: input.replyTo,
+        case: input.case,
       };
       return sendOnce(
         input.idempotencyKey,
@@ -933,6 +955,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           recipient: input.recipient,
           templateSlug: input.templateSlug,
           variables: input.variables,
+          case: input.case,
           ...sendRequestFields(payload),
         },
         async () => {

@@ -151,6 +151,7 @@ async function mirror(db: Db, outlookId: string, withAttachment = false) {
     inbox: INBOX,
     internalDomains: ["contoso.com"],
     historical: false,
+    cases: false,
   });
 }
 

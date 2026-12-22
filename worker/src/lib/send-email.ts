@@ -4,6 +4,13 @@ import {
   threadingModeOf,
 } from "./messages/thread-key";
 import { currentAuditActor } from "./audit/context";
+import type { CaseStatus } from "../db/cases.schema";
+import {
+  caseAnswered,
+  caseReplyJoinSql,
+  replyOriginOf,
+  statusAfterSend,
+} from "./cases/reply";
 import { HUMAN_ACTORS, trainMessages } from "./spam/filter";
 import { auditMailSent } from "./audit/mail-events";
 import { and, eq, isNull } from "drizzle-orm";
@@ -115,6 +122,12 @@ export type ReplyEmailPayload = {
   templateSlug?: string;
   variables?: TemplateVariables;
   replyTo?: string;
+  /**
+   * For a reply to a message in a support case (docs/cases.md): the status
+   * the case gets once the reply is delivered, and the case's revision the
+   * sender saw. Ignored when the message is in no case.
+   */
+  case?: { status: CaseStatus; revision?: number };
 };
 
 /** Who a reply to a received message is addressed to. */
@@ -767,6 +780,13 @@ export async function replyToEmail(
   // with transactional: true. That bypasses the suppression list AND skips
   // the unsubscribe footer / List-Unsubscribe header (this is a reply, not
   // a bulk send).
+  // The support case of what is answered, read before the send: customer
+  // mail that arrives while it goes out must not count as seen.
+  const answers = {
+    kind: receivedRow.length > 0 ? ("received" as const) : ("sent" as const),
+    id: emailId,
+  };
+  const answeredCase = await caseAnswered(db, answers, fromAddress);
   const id = nanoid();
   // Same ordering rule as compose: stage before the provider call so an outbox
   // retry after a crash still resends the files.
@@ -888,26 +908,52 @@ export async function replyToEmail(
           });
 
     // Store sent email: a Gmail or Outlook reply's row replaces the Sent copy
-    // a sync may already have mirrored (lib/direct-send.ts).
-    await insertSentRowReplacingEcho(db, env, sender, {
-      id,
-      personId: origPersonId,
-      fromAddress,
-      toAddress,
-      subject: finalSubject,
-      bodyHtml: finalBodyHtml,
-      bodyText: bodyText ?? null,
-      inReplyTo: origInReplyToMessageId,
-      messageId: storedReplyId,
-      resendId: sendResult.result?.id ?? null,
-      ...providerIdsOf(sender, sendResult.result),
-      status: outcome,
-      cc: cc && cc.length > 0 ? JSON.stringify(cc) : null,
-      conversationId: conversationIdReply,
-      threadKey: replyThreadKey,
-      sentAt: now,
-      createdAt: now,
-    });
+    // a sync may already have mirrored (lib/direct-send.ts). The reply joins
+    // the case of what it answers in the same batch.
+    const replyActor = currentAuditActor();
+    const replyOrigin = replyOriginOf(replyActor);
+    await insertSentRowReplacingEcho(
+      db,
+      env,
+      sender,
+      {
+        id,
+        personId: origPersonId,
+        fromAddress,
+        toAddress,
+        subject: finalSubject,
+        bodyHtml: finalBodyHtml,
+        bodyText: bodyText ?? null,
+        inReplyTo: origInReplyToMessageId,
+        messageId: storedReplyId,
+        resendId: sendResult.result?.id ?? null,
+        ...providerIdsOf(sender, sendResult.result),
+        status: outcome,
+        cc: cc && cc.length > 0 ? JSON.stringify(cc) : null,
+        conversationId: conversationIdReply,
+        threadKey: replyThreadKey,
+        sentAt: now,
+        createdAt: now,
+      },
+      answeredCase
+        ? caseReplyJoinSql({
+            sentEmailId: id,
+            fromAddress,
+            answers,
+            origin: replyOrigin,
+            actorUserId: replyActor.actorUserId,
+            statusAfterSend: statusAfterSend(replyOrigin, raw.case?.status),
+            // Never a revision the case had not reached when the reply
+            // was accepted: nobody can have seen one.
+            revisionSeen: Math.min(
+              raw.case?.revision ?? answeredCase.revision,
+              answeredCase.revision,
+            ),
+            acceptedAt: now,
+            sentAt: now,
+          })
+        : undefined,
+    );
     stored = true;
     // An outbox send records its own; a direct one only once its row exists
     // (docs/webhooks.md). Never throws.

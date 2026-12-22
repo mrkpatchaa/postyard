@@ -1,12 +1,21 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
-import { applyMigrations, cleanDb, getDb } from "./helpers";
+import {
+  applyMigrations,
+  cleanDb,
+  createTestEmail,
+  createTestPerson,
+  getDb,
+} from "./helpers";
 import { attachments } from "../db/attachments.schema";
+import { caseEvents, caseMessages, cases } from "../db/cases.schema";
+import { emails } from "../db/emails.schema";
 import { jmapDrafts } from "../db/jmap-drafts.schema";
 import { jmapMessageContent } from "../db/jmap-message-content.schema";
 import { jmapSubmissions } from "../db/jmap-submissions.schema";
 import { outboxEmails } from "../db/outbox-emails.schema";
+import { senderIdentities } from "../db/sender-identities.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import {
   applyPendingOnSuccess,
@@ -16,6 +25,8 @@ import {
   unlockQueuedDrafts,
 } from "../jmap/recovery";
 import { aliasDraftToSent } from "../jmap/on-success";
+import { recordCaseInbound } from "../lib/cases/inbound";
+import { caseReplyJoinSql } from "../lib/cases/reply";
 import { collectUnreferencedContent } from "../jmap/content";
 import { sys } from "./jmap-ids";
 import worker from "../index";
@@ -110,6 +121,190 @@ describe("JMAP submission recovery", () => {
     expect((await one(getDb().select().from(jmapDrafts)))?.submitState).toBe(
       null,
     );
+  });
+
+  describe("a recovered reply and its support case (docs/cases.md)", () => {
+    /** A reply accepted an hour ago to a request of ten minutes before. */
+    async function seedReply() {
+      const { authorId } = await seedAccount();
+      await getDb()
+        .update(senderIdentities)
+        .set({ casesSince: 1 })
+        .where(eq(senderIdentities.email, INBOX));
+      await createTestPerson({ id: "p-alice", email: "alice@example.com" });
+      await createTestEmail({
+        id: "orig-1",
+        personId: "p-alice",
+        recipient: INBOX,
+        messageId: "orig-1@example.com",
+      });
+      await recordCaseInbound(getDb(), {
+        inbox: INBOX,
+        emailId: "orig-1",
+        citedIds: [],
+        receivedAt: OLD - 600,
+        now: OLD - 600,
+        autoResponse: false,
+      });
+      await seedClaimed(authorId, {
+        outbox: "bookkeeping_pending",
+        sent: null,
+      });
+      await getDb()
+        .update(jmapMessageContent)
+        .set({ inReplyToJson: JSON.stringify(["orig-1@example.com"]) })
+        .where(eq(jmapMessageContent.id, "c1"));
+      return authorId;
+    }
+
+    /** A reply through the web that asks for Done, accepted a minute ago. */
+    async function laterReply(status: "sent" | "retrying") {
+      await getDb()
+        .insert(sentEmails)
+        .values({
+          id: "later",
+          fromAddress: INBOX,
+          toAddress: "alice@example.com",
+          subject: "Re: Hello",
+          status,
+          sentAt: NOW - 60,
+          createdAt: NOW - 60,
+        });
+      await getDb().run(
+        caseReplyJoinSql({
+          sentEmailId: "later",
+          fromAddress: INBOX,
+          answers: { kind: "received", id: "orig-1" },
+          origin: "web",
+          actorUserId: null,
+          statusAfterSend: "done",
+          revisionSeen: 1,
+          acceptedAt: NOW - 60,
+          sentAt: NOW - 60,
+        }),
+      );
+    }
+
+    const status = async () => (await getDb().select().from(cases))[0].status;
+
+    /** Runs the recovery, which must record the reply: how it joined. */
+    async function recovered() {
+      expect(await recoverClaimedSubmissions(getDb(), env, NOW)).toBe(1);
+      const [member] = await getDb()
+        .select()
+        .from(caseMessages)
+        .where(eq(caseMessages.messageId, "s1"));
+      expect(member).toMatchObject({
+        origin: "jmap",
+        statusAfterSend: "waiting",
+      });
+      expect(member.settledAt).not.toBeNull();
+      const replied = (await getDb().select().from(caseEvents)).filter(
+        (event) => event.type === "replied" && event.messageId === "s1",
+      );
+      expect(replied).toHaveLength(1);
+      return { revisionSeen: member.revisionSeen, replied: replied[0] };
+    }
+
+    it("leaves the case waiting when nothing happened since", async () => {
+      await seedReply();
+      expect(await recovered()).toMatchObject({
+        revisionSeen: 1,
+        replied: { fromValue: "open", toValue: "waiting" },
+      });
+      expect(await status()).toBe("waiting");
+    });
+
+    it("changes nothing when the customer wrote since, whenever that mail reached the mailbox", async () => {
+      await seedReply();
+      // In the mailbox before the reply was accepted, recorded here after.
+      await createTestEmail({
+        id: "more-1",
+        personId: "p-alice",
+        recipient: INBOX,
+        messageId: "more-1@example.com",
+      });
+      await recordCaseInbound(getDb(), {
+        inbox: INBOX,
+        emailId: "more-1",
+        citedIds: ["orig-1@example.com"],
+        receivedAt: OLD - 300,
+        now: NOW - 60,
+        autoResponse: false,
+      });
+      expect(await recovered()).toMatchObject({
+        revisionSeen: null,
+        replied: { fromValue: "open", toValue: "open" },
+      });
+      expect(await status()).toBe("open");
+    });
+
+    it("changes nothing when the customer wrote since and that message was deleted", async () => {
+      await seedReply();
+      await createTestEmail({
+        id: "more-1",
+        personId: "p-alice",
+        recipient: INBOX,
+        messageId: "more-1@example.com",
+      });
+      await recordCaseInbound(getDb(), {
+        inbox: INBOX,
+        emailId: "more-1",
+        citedIds: ["orig-1@example.com"],
+        receivedAt: NOW - 60,
+        now: NOW - 60,
+        autoResponse: false,
+      });
+      await getDb().delete(emails).where(eq(emails.id, "more-1"));
+      expect(await recovered()).toMatchObject({ revisionSeen: null });
+      expect(await status()).toBe("open");
+    });
+
+    it("keeps the status a reply accepted after it has set", async () => {
+      await seedReply();
+      await laterReply("sent");
+      expect(await status()).toBe("done");
+      expect(await recovered()).toMatchObject({
+        revisionSeen: 1,
+        replied: { fromValue: "done", toValue: "done" },
+      });
+      expect(await status()).toBe("done");
+    });
+
+    it("leaves the status to a reply accepted after it and delivered later still", async () => {
+      await seedReply();
+      await laterReply("retrying");
+      await recovered();
+      expect(await status()).toBe("waiting");
+
+      await getDb()
+        .update(sentEmails)
+        .set({ status: "sent", sentAt: NOW })
+        .where(eq(sentEmails.id, "later"));
+      expect(await status()).toBe("done");
+    });
+
+    it("sets nothing from a Sent row written again after its first was deleted", async () => {
+      await seedReply();
+      // Accepted, its on-success step still owed, and its Sent row gone:
+      // nothing left says whether the send went out.
+      await getDb()
+        .update(jmapSubmissions)
+        .set({ attemptState: "accepted" })
+        .where(eq(jmapSubmissions.id, "e1"));
+      await getDb()
+        .update(outboxEmails)
+        .set({ status: "failed" })
+        .where(eq(outboxEmails.sentEmailId, "s1"));
+
+      expect(await applyPendingOnSuccess(getDb(), env, NOW)).toBe(1);
+      const [member] = await getDb()
+        .select()
+        .from(caseMessages)
+        .where(eq(caseMessages.messageId, "s1"));
+      expect(member).toMatchObject({ origin: "jmap", statusAfterSend: null });
+      expect(await status()).toBe("open");
+    });
   });
 
   it("row 1 records the Message-ID the held row says was delivered", async () => {
