@@ -12,6 +12,7 @@ import { recordAudit } from "../audit/record";
 import { parseRawEmail, type ParsedEmail } from "../email-parser";
 import { domainsOf, storeReceivedMessage } from "../inbound/store-received";
 import { storeSentMessage } from "../inbound/store-sent";
+import { stopSequencesAnsweredBy } from "../cancel-sequence";
 import { isDemoMode } from "../is-dev";
 import {
   IDLE_SECONDS,
@@ -82,7 +83,7 @@ export const MAX_IMPORT_BYTES = 5 * 1000 * 1000 * 1000;
  * How a slice reads and when it stops. A slice holds one window, or one
  * message read on its own, at a time; `maxMessage` keeps a message and its
  * parse inside the Worker's 128 MB. `sliceOps` is a budget of D1 and R2 calls
- * (about six per message plus two per attachment), well inside one
+ * (about seven per message plus two per attachment), well inside one
  * invocation's limits. Mutable for tests.
  */
 export const IMPORT_LIMITS = {
@@ -507,18 +508,23 @@ function folderName(label: string): string {
   return label.trim().slice(0, 100).trim();
 }
 
-/** When the message happened: its Date, else the separator's, else now. */
+/**
+ * When the message happened: its Date, else the separator's, else now.
+ * `dated` is false when neither gave a usable time and now stands in.
+ */
 function occurredAt(
   parsed: ParsedEmail,
   separatorDate: Date | null,
   now: number,
-): number {
+): { at: number; dated: boolean } {
   const fromHeader = parsed.date ? Date.parse(parsed.date) : Number.NaN;
   const ms = Number.isFinite(fromHeader)
     ? fromHeader
-    : (separatorDate?.getTime() ?? now * 1000);
+    : (separatorDate?.getTime() ?? Number.NaN);
   const seconds = Math.floor(ms / 1000);
-  return seconds > 0 && seconds <= now + 86_400 ? seconds : now;
+  return seconds > 0 && seconds <= now + 86_400
+    ? { at: seconds, dated: true }
+    : { at: now, dated: false };
 }
 
 /** The state labels ask for, gathered over a slice and applied together. */
@@ -762,7 +768,7 @@ async function importSlice(
     }
     parsed.messageId ??= await syntheticMessageId(bytes);
     const from = parsed.from.address.trim().toLowerCase();
-    const at = occurredAt(parsed, separatorDate, nowSeconds);
+    const { at, dated } = occurredAt(parsed, separatorDate, nowSeconds);
     const sent = from === params.inbox;
     if (!sent && !from) {
       skipped++;
@@ -797,6 +803,13 @@ async function importSlice(
           state,
           params.createFoldersFromLabels,
         );
+        // The attempt that stored it may have died before stopping the
+        // sequences it answers: asked again here, which changes nothing
+        // when it was done.
+        if (!sent && dated) {
+          await stopSequencesAnsweredBy(db, existing.id);
+          ops += 1;
+        }
       } else {
         skipped++;
       }
@@ -837,6 +850,14 @@ async function importSlice(
       });
       ref = { kind: "received", id: stored.emailId };
       dropped = stored.droppedAttachments;
+      // A reply in the file stops the sequences that were running when
+      // it was received, as it would have done had it arrived here. Not
+      // one with no usable date: it is stored as of now, which would stop
+      // every sequence its sender is in today.
+      if (dated) {
+        await stopSequencesAnsweredBy(db, stored.emailId);
+        ops += 1;
+      }
     }
     imported++;
     if (dropped > 0) {

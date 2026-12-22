@@ -15,7 +15,7 @@ import {
 } from "./lib/inbound/store-received";
 import { splitSubaddress } from "./lib/inbound/subaddress";
 import { isBlocked } from "./lib/blocklist";
-import { cancelSequencesForPerson } from "./lib/cancel-sequence";
+import { stopSequencesAnsweredBy } from "./lib/cancel-sequence";
 import {
   MAX_ADMIN_FANOUT,
   computeFanoutTargets,
@@ -90,16 +90,21 @@ export type IngestOptions = {
   /**
    * Set when importing old mail (the Gmail backfill). The message is stored
    * already read, at its own `receivedAt`, and NONE of the live side effects
-   * run: no push notification, no webhook, no forward, no sequence
-   * cancellation. Replaying a year of those would page the team for
-   * mail they have already handled, re-forward it all, and stop sequences
-   * because of a reply someone sent weeks before they were enrolled.
+   * run: no push notification, no webhook, no forward. Replaying a year of
+   * those would page the team for mail they have already handled and
+   * re-forward it all.
    *
    * Stored the way the mail importer stores history (`source: "import"`):
    * no spam scoring, rules, suggested reply, conversation wake, audit,
-   * realtime, push, webhook, forward or sequence cancellation.
+   * realtime, push, webhook or forward. A sequence is still stopped, but
+   * only one that was running when the message was received: a reply
+   * someone sent weeks before they were enrolled says nothing about it.
    */
-  historical?: { receivedAt: number };
+  historical?: {
+    receivedAt: number;
+    /** False when the source gave no time and `receivedAt` is now. */
+    dated?: boolean;
+  };
   /**
    * For live mail a mailbox sync brings in: when it reached the mailbox,
    * which can be up to a sync interval before now. The message is still
@@ -251,6 +256,12 @@ export async function ingestParsedEmail(
       .limit(1);
     if (existing.length > 0) {
       console.log(`Duplicate email with Message-ID: ${parsed.messageId}`);
+      // An import or a mailbox's history may have stored it first, and
+      // those stop nothing for mail older than they can know about: seen
+      // again here, it stops the sequences it answers. Not in a test inbox.
+      if (inboxIdentity?.purpose !== "test") {
+        await stopSequencesAnsweredBy(db, existing[0].id);
+      }
       return { status: "duplicate", emailId: existing[0].id };
     }
   }
@@ -293,6 +304,12 @@ export async function ingestParsedEmail(
       threadingMode: inboxIdentity?.threadingMode ?? "relationship",
       ...providerIds,
     });
+    // The one live step history keeps: a reply stops the sequences that
+    // were running when it was received, and no other. Without a time of
+    // its own it would stop every sequence its sender is in today.
+    if (historical.dated !== false) {
+      await stopSequencesAnsweredBy(db, emailId);
+    }
     return { status: "stored", emailId };
   }
 
@@ -646,14 +663,7 @@ export async function ingestParsedEmail(
   // follow-ups. A sequence that keeps running is worth an operator's
   // attention; it is not worth discarding mail that is already on the
   // timeline.
-  try {
-    await cancelSequencesForPerson(db, actualPersonId);
-  } catch (err) {
-    console.error(
-      `Stored the message from ${fromAddressCanonical} to ${recipientCanonical}, but cancelling their sequences failed; they may keep receiving automated follow-ups:`,
-      err instanceof Error ? err.message : "unknown error",
-    );
-  }
+  await stopSequencesAnsweredBy(db, emailId);
 
   console.log(
     `Processed email from ${fromAddressCanonical} to ${recipientCanonical} (${parsed.attachments.length} attachments)`,
