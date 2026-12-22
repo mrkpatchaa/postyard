@@ -1287,6 +1287,78 @@ describe("support cases: the API", () => {
       });
     });
 
+    it("goes back to what the case was before the junk mark, once the reply that reopened it has moved out", async () => {
+      await deliver({ messageId: "request@example.com" });
+      const first = await idOf("request@example.com");
+      await reply("request@example.com");
+      expect(await read(first)).toMatchObject({ status: "waiting" });
+      await junk("request@example.com", true);
+      await deliver({
+        messageId: "more@example.com",
+        inReplyTo: "request@example.com",
+      });
+      const started = await jane("POST", "/api/cases", {
+        messages: [await ref("more@example.com")],
+      });
+      expect(started.status).toBe(201);
+      expect(await read(first)).toMatchObject({ status: "done" });
+
+      // Answered before it was filed as junk: nothing is owed.
+      await junk("request@example.com", false);
+      expect(await read(first)).toMatchObject({ status: "waiting" });
+    });
+
+    it("finds the junk mark that resolved a case beyond the history lines it reads", async () => {
+      const fill = (caseId: string) =>
+        bindings.DB.prepare(
+          `INSERT INTO case_events (case_id, type, to_value, origin, created_at)
+           SELECT ?1, 'assigned', 'somebody', 'api', 1 FROM json_each(?2)`,
+        )
+          .bind(caseId, JSON.stringify(Array.from({ length: 400 }, () => 0)))
+          .run();
+      const separate = async (messageId: string) => {
+        const started = await jane("POST", "/api/cases", {
+          messages: [await ref(messageId)],
+        });
+        expect(started.status).toBe(201);
+      };
+
+      // Open again for mail taken out of Junk, a long history later.
+      await deliver({ messageId: "request@example.com" });
+      await deliver({
+        messageId: "more@example.com",
+        inReplyTo: "request@example.com",
+      });
+      const first = await idOf("request@example.com");
+      await junk("more@example.com", true);
+      await junk("request@example.com", true);
+      await fill(first);
+      await junk("more@example.com", false);
+      expect(await read(first)).toMatchObject({ status: "open" });
+      await separate("more@example.com");
+      expect(await read(first)).toMatchObject({ status: "done" });
+      await junk("request@example.com", false);
+      expect(await read(first)).toMatchObject({ status: "open" });
+
+      // Open again for a new reply, a long history later.
+      await deliver({
+        messageId: "other@example.com",
+        from: "bob@example.com",
+      });
+      const second = await idOf("other@example.com");
+      await junk("other@example.com", true);
+      await fill(second);
+      await deliver({
+        messageId: "other-more@example.com",
+        from: "bob@example.com",
+        inReplyTo: "other@example.com",
+      });
+      await separate("other-more@example.com");
+      expect(await read(second)).toMatchObject({ status: "done" });
+      await junk("other@example.com", false);
+      expect(await read(second)).toMatchObject({ status: "open" });
+    });
+
     it("refuses a separation when the mail that stays was filed as junk as it was read", async () => {
       await deliver({ messageId: "request@example.com" });
       await deliver({

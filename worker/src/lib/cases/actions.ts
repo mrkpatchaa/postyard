@@ -677,6 +677,9 @@ async function separate(
   const newestEvent = recent[0]?.id ?? null;
   let before: string | null = null;
   let run = 0;
+  // What the case was before a junk mark resolved it, when the "done"
+  // before the run is that mark's doing.
+  let beforeMark: string | null = null;
   for (const event of recent) {
     if (
       !old.outside &&
@@ -686,6 +689,8 @@ async function separate(
     ) {
       run++;
       before = event.from_value;
+      // The line put back what the mark had found.
+      beforeMark = event.to_value;
       continue;
     }
     if (
@@ -707,28 +712,45 @@ async function separate(
   // - Customer mail outside Junk stays (it left Junk while the case was
   //   open for the moved mail): the mark's resolution is over, and the case
   //   goes back to what it was before the mark.
-  // - None stays: the case is resolved again, with a line that names the
-  //   newest customer message left in Junk, as the mark's did. Taking that
-  //   mail out of Junk later puts the case back (`junkCaseStatements`).
-  const said = recent
-    .slice(run)
-    .find(
-      (event) =>
-        event.type === "created" ||
-        event.type === "status_changed" ||
-        event.type === "customer_replied" ||
-        (event.type === "replied" && event.to_value !== event.from_value),
-    );
-  const byJunkMark =
-    before === "done" &&
-    said?.type === "status_changed" &&
-    said.to_value === "done" &&
-    said.message_id !== null;
+  // - None stays: the case is resolved again, with a line like the mark's:
+  //   it names the newest customer message left in Junk and the status from
+  //   before the mark. Taking that mail out of Junk later puts the case
+  //   back to that status (`junkCaseStatements`).
+  if (before === "done" && beforeMark === null) {
+    // The line that said "done": the newest before the run that sets a
+    // status. Beyond the lines read, it is looked up by itself.
+    let said = recent
+      .slice(run)
+      .find(
+        (event) =>
+          event.type === "created" ||
+          event.type === "status_changed" ||
+          event.type === "customer_replied" ||
+          (event.type === "replied" && event.to_value !== event.from_value),
+      );
+    if (!said && recent.length === HISTORY_READ) {
+      [said] = await db.all<(typeof recent)[number]>(sql`
+        SELECT id, type, from_value, to_value, message_kind, message_id
+        FROM case_events
+        WHERE case_id = ${from} AND id < ${recent[recent.length - 1]!.id}
+          AND (type IN ('created', 'status_changed', 'customer_replied')
+            OR (type = 'replied' AND to_value IS NOT from_value))
+        ORDER BY id DESC LIMIT 1`);
+    }
+    if (
+      said?.type === "status_changed" &&
+      said.to_value === "done" &&
+      said.message_id !== null
+    ) {
+      beforeMark = said.from_value;
+    }
+  }
+  const byJunkMark = before === "done" && beforeMark !== null;
   let restoreTo: CaseStatus | null = null;
   let leftToJunk = false;
   if (old.status === "open" && run < recent.length) {
     if (byJunkMark && old.outside) {
-      restoreTo = said?.from_value === "waiting" ? "waiting" : null;
+      restoreTo = beforeMark === "waiting" ? "waiting" : null;
     } else if (before === "waiting" || before === "done") {
       restoreTo = before;
       leftToJunk = byJunkMark;
@@ -797,13 +819,16 @@ async function separate(
                AND cm.origin = 'customer'
                AND cm.message_kind || ':' || cm.message_id
                    NOT IN ${jsonList(moved)}
-             ORDER BY cm.id DESC LIMIT 1)`
+             ORDER BY cm.message_at DESC, cm.id DESC LIMIT 1)`
       : sql`NULL`;
+    // A junk mark's line says what the case was before the mark: that is
+    // what it goes back to when the mail leaves Junk.
+    const was = leftToJunk ? sql`${beforeMark}` : sql`c.status`;
     statements.push(sql`
       INSERT INTO case_events
         (case_id, type, from_value, to_value, origin, actor_user_id,
          message_kind, message_id, created_at)
-      SELECT c.id, 'status_changed', c.status, ${restoreTo}, ${who.origin},
+      SELECT c.id, 'status_changed', ${was}, ${restoreTo}, ${who.origin},
              ${who.userSql},
              CASE WHEN ${leftInJunk} IS NOT NULL THEN 'received' END,
              ${leftInJunk}, ${now}

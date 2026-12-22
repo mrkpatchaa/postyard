@@ -201,11 +201,11 @@ In an inbox with cases, the case holds the only owner and snooze.
   status it had. A resolution that a junk mark had made counts only while
   the customer mail that stays is in Junk: the case is then resolved again,
   also when it was Open only for mail taken out of Junk, and taking its
-  mail out of Junk later opens it. If that mail has left Junk meanwhile,
-  the case goes back to what it was before the mark. A junk mark on the
-  mail that stays, made while the messages are being moved, refuses the
-  move (`409`). The history lines stay where they were written; the first
-  case gets a line that names the new one.
+  mail out of Junk later puts it back to what it was before the mark. If
+  that mail has left Junk meanwhile, the case goes back there at once. A
+  junk mark on the mail that stays, made while the messages are being
+  moved, refuses the move (`409`). The history lines stay where they were
+  written; the first case gets a line that names the new one.
 - **Received messages that are in no case** get one: how a team brings in
   mail from before cases were turned on. Not for a message in Junk: take it
   out first.
