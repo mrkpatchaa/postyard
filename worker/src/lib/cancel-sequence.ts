@@ -59,7 +59,8 @@ export async function cancelSequencesForPerson(
  * that were running when it was received, and their mail not yet sent.
  * An enrollment that began after the message is left alone, so mail
  * brought in later (an import, a mailbox's history) only counts as the
- * reply it was. One batch, and safe to run again for the same message.
+ * reply it was. Mail to a test inbox stops nothing. One batch, and safe to
+ * run again for the same message.
  */
 export async function cancelSequencesForReceivedEmail(
   db: DrizzleD1Database<any>,
@@ -73,7 +74,10 @@ export async function cancelSequencesForReceivedEmail(
     JOIN emails e ON e.person_id = se.person_id
     WHERE e.id = ${emailId}
       AND se.status = 'active'
-      AND se.enrolled_at <= e.received_at)`;
+      AND se.enrolled_at <= e.received_at
+      AND NOT EXISTS (
+        SELECT 1 FROM sender_identities si
+        WHERE si.email = e.recipient AND si.purpose = 'test'))`;
   await batchSql(db, [
     sql`UPDATE sequence_emails SET status = 'cancelled'
         WHERE status IN ('pending', 'queued')

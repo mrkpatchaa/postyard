@@ -21,7 +21,9 @@ A customer's reply stops their sequences however it reaches Postyard: as
 live mail, from a connected mailbox's history, or in an
 [imported file](data.md#import-mail). It stops the enrollments that were running when
 it was received, so old mail brought in later never stops a sequence the
-contact was enrolled in afterwards.
+contact was enrolled in afterwards. Two kinds of mail stop nothing: mail to a
+[test inbox](inboxes.md#test-inboxes), and imported mail that carries no usable date (it is
+stored as of the import, which says nothing about when it was written).
 
 Every sequence step renders through the same engine as a one-off template send,
 so the [template syntax](templates.md#template-syntax) and its parse rules apply

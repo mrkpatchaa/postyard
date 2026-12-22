@@ -209,7 +209,7 @@ async function processOutlookMessage(
     // Graph's id goes into the row's own insert, as Gmail's does.
     const outcome = await ingestParsedEmail(db, parsed, env, ctx, {
       ...(historical
-        ? { historical: { receivedAt } }
+        ? { historical: { receivedAt, dated: at !== null } }
         : { arrivedAt: receivedAt }),
       outlookMessageId: messageId,
     });

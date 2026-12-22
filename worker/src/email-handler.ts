@@ -98,7 +98,11 @@ export type IngestOptions = {
    * only one that was running when the message was received: a reply
    * someone sent weeks before they were enrolled says nothing about it.
    */
-  historical?: { receivedAt: number };
+  historical?: {
+    receivedAt: number;
+    /** False when the source gave no time and `receivedAt` is now. */
+    dated?: boolean;
+  };
   /**
    * For live mail a mailbox sync brings in: when it reached the mailbox,
    * which can be up to a sync interval before now. The message is still
@@ -299,8 +303,11 @@ export async function ingestParsedEmail(
       ...providerIds,
     });
     // The one live step history keeps: a reply stops the sequences that
-    // were running when it was received, and no other.
-    await stopSequencesAnsweredBy(db, emailId);
+    // were running when it was received, and no other. Without a time of
+    // its own it would stop every sequence its sender is in today.
+    if (historical.dated !== false) {
+      await stopSequencesAnsweredBy(db, emailId);
+    }
     return { status: "stored", emailId };
   }
 

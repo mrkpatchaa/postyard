@@ -905,7 +905,7 @@ async function processMessage(
     // would write a JMAP change and re-index the message for search.
     const outcome = await ingestParsedEmail(db, parsed, env, ctx, {
       ...(historical
-        ? { historical: { receivedAt } }
+        ? { historical: { receivedAt, dated: at !== null } }
         : { arrivedAt: receivedAt }),
       gmailMessageId: messageId,
       gmailThreadId: message.threadId || null,
