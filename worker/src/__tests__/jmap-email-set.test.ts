@@ -1,3 +1,4 @@
+import { env } from "cloudflare:workers";
 import {
   afterEach,
   beforeAll,
@@ -20,6 +21,7 @@ import {
 import { inboxPermissions } from "../db/inbox-permissions.schema";
 import { mailboxes } from "../db/mailboxes.schema";
 import { CORE_CAPABILITY, MAIL_CAPABILITY } from "../jmap/constants";
+import worker from "../index";
 import { acct, mbx, rid, sid, sys } from "./jmap-ids";
 
 const MINE = "write@postyard.test";
@@ -74,6 +76,63 @@ async function emailSet(
     ["Email/set", { accountId: acct(userId), update, ...extra }, "s"],
   ]);
   return result.methodResponses[0];
+}
+
+/**
+ * env.DB that counts queries the way D1's per-invocation limit does: one per
+ * statement run on its own, one per batch.
+ */
+function countingD1(): { db: D1Database; queries: () => number } {
+  let count = 0;
+  const real = new WeakMap<object, unknown>();
+  const wrap = (statement: any): any => {
+    const proxy = new Proxy(statement, {
+      get(target, prop) {
+        const value = target[prop];
+        if (prop === "bind") {
+          return (...args: unknown[]) => wrap(value.apply(target, args));
+        }
+        if (
+          prop === "run" ||
+          prop === "all" ||
+          prop === "first" ||
+          prop === "raw"
+        ) {
+          return (...args: unknown[]) => {
+            count += 1;
+            return value.apply(target, args);
+          };
+        }
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    real.set(proxy, statement);
+    return proxy;
+  };
+  const db = new Proxy(env.DB, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (query: string) => wrap(target.prepare(query));
+      }
+      if (prop === "batch") {
+        return (statements: object[]) => {
+          count += 1;
+          return target.batch(
+            statements.map((s) => (real.get(s) ?? s) as D1PreparedStatement),
+          );
+        };
+      }
+      if (prop === "exec") {
+        return (query: string) => {
+          count += 1;
+          return target.exec(query);
+        };
+      }
+      const value = (target as any)[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { db, queries: () => count };
 }
 
 describe("JMAP Email/set", () => {
@@ -136,6 +195,73 @@ describe("JMAP Email/set", () => {
     expect(response[0]).toBe("Email/set");
     get = await emailGet(apiKey, userId, rid("jmap-write-email"));
     expect(get.list[0].keywords).toEqual({ $flagged: true });
+  });
+
+  it("moves a full set of messages to Junk and back within D1's query limit", async () => {
+    const { userId, apiKey } = await seedReceived();
+    const ids: string[] = [];
+    for (let index = 0; index < 255; index += 1) {
+      const id = `jmap-bulk-${String(index).padStart(3, "0")}`;
+      await createTestEmail({
+        id,
+        personId: "jmap-write-person",
+        recipient: MINE,
+        messageId: `${id}@example.com`,
+      });
+      ids.push(rid(id));
+    }
+    ids.push(rid("jmap-write-email"));
+
+    for (const role of ["junk", "inbox"] as const) {
+      const counted = countingD1();
+      const response = await worker.fetch!(
+        new Request("http://localhost/jmap/api", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            using: [CORE_CAPABILITY, MAIL_CAPABILITY],
+            methodCalls: [
+              [
+                "Email/set",
+                {
+                  accountId: acct(userId),
+                  update: Object.fromEntries(
+                    ids.map((id) => [
+                      id,
+                      { mailboxIds: { [sys(MINE, role)]: true } },
+                    ]),
+                  ),
+                },
+                "s",
+              ],
+            ],
+          }),
+        }) as any,
+        { ...env, DB: counted.db } as unknown as CloudflareBindings,
+        {
+          waitUntil: () => {},
+          passThroughOnException: () => {},
+          props: {},
+        } as unknown as ExecutionContext,
+      );
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as {
+        methodResponses: [string, Record<string, any>, string][];
+      };
+      expect(body.methodResponses[0][0]).toBe("Email/set");
+      expect(body.methodResponses[0][1].notUpdated ?? null).toBeNull();
+      expect(Object.keys(body.methodResponses[0][1].updated)).toHaveLength(
+        ids.length,
+      );
+      expect(counted.queries()).toBeGreaterThan(0);
+      expect(counted.queries(), `${role}: D1 queries`).toBeLessThan(100);
+    }
+
+    const get = await emailGet(apiKey, userId, ids[0]);
+    expect(get.list[0].mailboxIds).toEqual({ [sys(MINE, "inbox")]: true });
   });
 
   it("moves mail through system mailboxes and custom folders", async () => {

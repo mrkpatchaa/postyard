@@ -339,14 +339,22 @@ function setErrorForService(error: unknown): SetError | null {
   return null;
 }
 
-async function updateMessage(
-  db: DrizzleD1Database<any>,
-  allowed: AllowedInboxes,
-  userId: string,
+/** What an update asks of a received or sent message, once it is valid. */
+interface MessageUpdatePlan {
+  ref: MessageRef;
+  /** Set when the message changes system mailbox (Inbox, Junk, Trash…). */
+  systemState: Parameters<typeof setMailboxState>[4] | null;
+  add: string[];
+  remove: string[];
+  keywords: { seen?: boolean; starred?: boolean };
+}
+
+/** Checks a patch against the message as it is; writes nothing. */
+function planMessageUpdate(
   message: UnifiedMessage,
   patch: unknown,
   descriptorsById: Map<string, MailboxDescriptor>,
-): Promise<SetError | null> {
+): MessageUpdatePlan | SetError {
   const targets = patchTargets(
     {
       keywords: new Set(Object.keys(jmapKeywords(message))),
@@ -382,34 +390,95 @@ async function updateMessage(
   if ("type" in systemState) return systemState;
 
   const currentFolders = new Set(message.state?.mailboxIds ?? []);
-  const add = setDifference(mailboxTarget.folders, currentFolders);
-  const remove = setDifference(currentFolders, mailboxTarget.folders);
-  const keywordChanges: { seen?: boolean; starred?: boolean } = {};
-  if (targetSeen !== currentSeen) keywordChanges.seen = targetSeen;
-  if (targetStarred !== currentStarred) keywordChanges.starred = targetStarred;
+  const keywords: { seen?: boolean; starred?: boolean } = {};
+  if (targetSeen !== currentSeen) keywords.seen = targetSeen;
+  if (targetStarred !== currentStarred) keywords.starred = targetStarred;
+  return {
+    ref: message.ref,
+    systemState: systemChanged ? systemState : null,
+    add: setDifference(mailboxTarget.folders, currentFolders).sort(),
+    remove: setDifference(currentFolders, mailboxTarget.folders).sort(),
+    keywords,
+  };
+}
 
-  try {
-    if (systemChanged) {
-      await setMailboxState(db, allowed, userId, [message.ref], systemState);
+/**
+ * Applies the planned updates of one Email/set call, and returns the error
+ * of each id that failed.
+ *
+ * Messages that ask for the same change are written together: the services
+ * take many refs for about the cost of one, and one Worker invocation may
+ * run only 1,000 D1 queries. A client that moves 256 messages to Junk, or
+ * marks them read, asks the same of every one. As when a message is updated
+ * alone, a message whose mailbox change fails gets no later step.
+ */
+async function applyMessageUpdates(
+  db: DrizzleD1Database<any>,
+  allowed: AllowedInboxes,
+  userId: string,
+  plans: Map<string, MessageUpdatePlan>,
+): Promise<Map<string, SetError>> {
+  const failed = new Map<string, SetError>();
+
+  async function step<Change>(
+    changeOf: (plan: MessageUpdatePlan) => Change | null,
+    write: (refs: MessageRef[], change: Change) => Promise<unknown>,
+  ): Promise<void> {
+    const groups = new Map<string, { change: Change; ids: string[] }>();
+    for (const [id, plan] of plans) {
+      if (failed.has(id)) continue;
+      const change = changeOf(plan);
+      if (change === null) continue;
+      const key = JSON.stringify(change);
+      const group = groups.get(key);
+      if (group) group.ids.push(id);
+      else groups.set(key, { change, ids: [id] });
     }
-    if (add.length > 0 || remove.length > 0) {
-      await setMailboxMembership(db, allowed, userId, [message.ref], {
-        add,
-        remove,
-      });
+    for (const { change, ids } of groups.values()) {
+      const refsOf = (list: string[]) => list.map((id) => plans.get(id)!.ref);
+      try {
+        await write(refsOf(ids), change);
+        continue;
+      } catch (error) {
+        if (!setErrorForService(error)) throw error;
+        // The services check every ref before they write, so nothing of
+        // the group was written. One by one, to name the message at fault.
+        if (ids.length === 1) {
+          failed.set(ids[0], setErrorForService(error)!);
+          continue;
+        }
+      }
+      for (const id of ids) {
+        try {
+          await write(refsOf([id]), change);
+        } catch (error) {
+          const setError = setErrorForService(error);
+          if (!setError) throw error;
+          failed.set(id, setError);
+        }
+      }
     }
-    if (
-      keywordChanges.seen !== undefined ||
-      keywordChanges.starred !== undefined
-    ) {
-      await setUserState(db, userId, [message.ref], keywordChanges);
-    }
-    return null;
-  } catch (error) {
-    const setError = setErrorForService(error);
-    if (!setError) throw error;
-    return setError;
   }
+
+  await step(
+    (plan) => plan.systemState,
+    (refs, state) => setMailboxState(db, allowed, userId, refs, state),
+  );
+  await step(
+    (plan) =>
+      plan.add.length > 0 || plan.remove.length > 0
+        ? { add: plan.add, remove: plan.remove }
+        : null,
+    (refs, change) => setMailboxMembership(db, allowed, userId, refs, change),
+  );
+  await step(
+    (plan) =>
+      plan.keywords.seen !== undefined || plan.keywords.starred !== undefined
+        ? plan.keywords
+        : null,
+    (refs, change) => setUserState(db, userId, refs, change),
+  );
+  return failed;
 }
 
 /**
@@ -672,6 +741,7 @@ export async function emailSet(
     const submission = options.fileToSentWindow?.get(draftId);
     return submission ? { env: ctx.env, submission } : null;
   };
+  const messagePlans = new Map<string, MessageUpdatePlan>();
   for (const [id, patch] of updateEntries) {
     const item = draftFor(id);
     const message = item ? undefined : loadedMessages.get(id);
@@ -690,25 +760,35 @@ export async function emailSet(
           descriptorsById,
           now,
         );
-    const error = item
-      ? await updateDraft(
-          db,
-          item,
-          patch,
-          descriptorsById,
-          now,
-          windowFor(item.draft.id),
-        )
-      : restore !== undefined
-        ? restore
-        : await updateMessage(
+    if (item || restore !== undefined) {
+      const error = item
+        ? await updateDraft(
             db,
-            allowed,
-            userId,
-            message!,
+            item,
             patch,
             descriptorsById,
-          );
+            now,
+            windowFor(item.draft.id),
+          )
+        : restore;
+      if (error) notUpdated[id] = error;
+      else updated[id] = null;
+      continue;
+    }
+    // Received and sent messages are checked here and written together
+    // below.
+    const plan = planMessageUpdate(message!, patch, descriptorsById);
+    if ("type" in plan) notUpdated[id] = plan;
+    else messagePlans.set(id, plan);
+  }
+  const failedUpdates = await applyMessageUpdates(
+    db,
+    allowed,
+    userId,
+    messagePlans,
+  );
+  for (const id of messagePlans.keys()) {
+    const error = failedUpdates.get(id);
     if (error) notUpdated[id] = error;
     else updated[id] = null;
   }
