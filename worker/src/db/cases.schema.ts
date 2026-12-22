@@ -1,0 +1,148 @@
+import {
+  sqliteTable,
+  text,
+  integer,
+  index,
+  uniqueIndex,
+} from "drizzle-orm/sqlite-core";
+import { users } from "./auth.schema";
+
+export const CASE_STATUSES = ["open", "waiting", "done"] as const;
+export type CaseStatus = (typeof CASE_STATUSES)[number];
+
+/**
+ * Who a case message or event came from: the customer, a machine answering
+ * for them, a rule, or the channel a teammate acted through.
+ */
+export const CASE_ORIGINS = [
+  "customer",
+  "auto_response",
+  "web",
+  "jmap",
+  "mailbox",
+  "api",
+  "mcp",
+  "agent",
+  "rule",
+  "system",
+] as const;
+export type CaseOrigin = (typeof CASE_ORIGINS)[number];
+
+export const CASE_EVENT_TYPES = [
+  "created",
+  "customer_replied",
+  "replied",
+  "status_changed",
+  "assigned",
+  "snoozed",
+  "unsnoozed",
+  "separated",
+] as const;
+export type CaseEventType = (typeof CASE_EVENT_TYPES)[number];
+
+/**
+ * One customer request in an inbox that has cases on (docs/cases.md). It
+ * holds no subject, customer or text: those are read from its messages.
+ */
+export const cases = sqliteTable(
+  "cases",
+  {
+    id: text("id").primaryKey(),
+    inbox: text("inbox").notNull(),
+    status: text("status", { enum: CASE_STATUSES }).notNull(),
+    /** For an open case: since when the team owes the next step. */
+    statusChangedAt: integer("status_changed_at").notNull(),
+    assignedUserId: text("assigned_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    assignedAt: integer("assigned_at"),
+    snoozedUntil: integer("snoozed_until"),
+    /**
+     * Goes up with every customer message, manual status change and
+     * separation. A reply changes the status only if the revision its sender
+     * saw is still the current one.
+     */
+    revision: integer("revision").notNull().default(1),
+    /**
+     * `case_messages.id` of the reply that last set the status. A reply
+     * accepted before that one never sets it, however late it is delivered.
+     */
+    statusReplyId: integer("status_reply_id"),
+    lastMessageAt: integer("last_message_at").notNull(),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [
+    index("cases_inbox_status_idx").on(
+      table.inbox,
+      table.status,
+      table.statusChangedAt,
+    ),
+    index("cases_assigned_status_idx").on(table.assignedUserId, table.status),
+  ],
+);
+
+/**
+ * The messages of a case. A message is in at most one case. A row goes with
+ * its message: triggers delete it when the `emails` or `sent_emails` row is
+ * deleted, and delete a case left without messages.
+ */
+export const caseMessages = sqliteTable(
+  "case_messages",
+  {
+    /** The order messages joined in, which is the order replies were accepted in. */
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    caseId: text("case_id")
+      .notNull()
+      .references(() => cases.id, { onDelete: "cascade" }),
+    messageKind: text("message_kind", { enum: ["received", "sent"] }).notNull(),
+    /** `emails.id` or `sent_emails.id`. */
+    messageId: text("message_id").notNull(),
+    origin: text("origin", { enum: CASE_ORIGINS }).notNull(),
+    actorUserId: text("actor_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    /** What a sent reply sets once it is delivered; NULL changes nothing. */
+    statusAfterSend: text("status_after_send", { enum: CASE_STATUSES }),
+    /** The case's revision its sender saw. */
+    revisionSeen: integer("revision_seen"),
+    /** When the send's outcome was applied to the case, or refused. */
+    settledAt: integer("settled_at"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("case_messages_message_unique").on(
+      table.messageKind,
+      table.messageId,
+    ),
+    index("case_messages_case_idx").on(table.caseId),
+  ],
+);
+
+/** The history of a case. Rows are only ever added. */
+export const caseEvents = sqliteTable(
+  "case_events",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    caseId: text("case_id")
+      .notNull()
+      .references(() => cases.id, { onDelete: "cascade" }),
+    type: text("type", { enum: CASE_EVENT_TYPES }).notNull(),
+    /** A status, a user id or a unix time, by `type`. */
+    fromValue: text("from_value"),
+    toValue: text("to_value"),
+    origin: text("origin", { enum: CASE_ORIGINS }).notNull(),
+    actorUserId: text("actor_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    messageKind: text("message_kind", { enum: ["received", "sent"] }),
+    messageId: text("message_id"),
+    /** Set for an event that must be written once, e.g. `created:<email id>`. */
+    dedupeKey: text("dedupe_key"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    index("case_events_case_idx").on(table.caseId),
+    uniqueIndex("case_events_dedupe_unique").on(table.dedupeKey),
+  ],
+);

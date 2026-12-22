@@ -27,6 +27,8 @@ import {
 } from "./lib/webhook-delivery";
 import { forwardInbound } from "./lib/inbound-forward";
 import { wakeConversation } from "./lib/messages/conversation-state";
+import { citedIdsOf } from "./lib/messages/thread-key";
+import { isAutoResponse, recordCaseInbound } from "./lib/cases/inbound";
 import { setSystemSpamState } from "./lib/messages/state";
 import { selectModel } from "./lib/agent/provider";
 import { isAutomatedInbound } from "./lib/automated-inbound";
@@ -158,6 +160,7 @@ export async function ingestParsedEmail(
       testRetentionDays: senderIdentities.testRetentionDays,
       source: senderIdentities.source,
       plusAddresses: senderIdentities.plusAddresses,
+      casesSince: senderIdentities.casesSince,
     })
     .from(senderIdentities);
   const identityOf = (address: string) =>
@@ -380,6 +383,36 @@ export async function ingestParsedEmail(
     }
   }
 
+  // In an inbox with cases on, the message joins the case it answers or
+  // opens one, unless it is junk (docs/cases.md). Before the rules, so that
+  // what they do next finds the case. A message a rule is about to file as
+  // junk waits for the second call, after the rules.
+  const recordCase = async () => {
+    try {
+      await recordCaseInbound(db, {
+        inbox: recipientCanonical,
+        emailId,
+        citedIds: citedIdsOf(
+          parsed.headers["in-reply-to"],
+          parsed.headers["references"],
+        ),
+        receivedAt: now,
+        now,
+        autoResponse: isAutoResponse(parsed.headers, fromAddressCanonical),
+      });
+    } catch (error) {
+      // The hourly repair opens a case this could not (repairMissingCases).
+      console.warn("Failed to record the message's case:", error);
+    }
+  };
+  const casesOn =
+    inboxIdentity?.casesSince !== null &&
+    inboxIdentity?.casesSince !== undefined;
+  const ruleFilesJunk = matchedRules.some(({ actions }) =>
+    actions.some((action) => action.type === "mark_spam"),
+  );
+  if (casesOn && !autoFiledSpam && !ruleFilesJunk) await recordCase();
+
   let ruleSnoozed = false;
   if (!autoFiledSpam) {
     try {
@@ -401,6 +434,11 @@ export async function ingestParsedEmail(
       console.warn("Failed to run inbound rules:", error);
     }
   }
+
+  // Again once the rules ran: for a message a rule was to file as junk and
+  // did not, and for a first call that failed. A message already in its case
+  // is left as it is.
+  if (casesOn && !autoFiledSpam) await recordCase();
 
   if (
     shouldEnqueueSuggestedReply({

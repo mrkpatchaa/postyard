@@ -55,6 +55,7 @@ import { auditRetentionDays, pruneAuditEvents } from "./lib/audit/prune";
 import { pruneSendIdempotency } from "./lib/send-idempotency";
 import { sweepWebhookDeliveries } from "./lib/webhook-delivery";
 import { pruneSendCounters } from "./lib/sending-controls";
+import { repairMissingCases } from "./lib/cases/inbound";
 import {
   d1RateLimitStorage,
   pruneAuthRateLimits,
@@ -611,6 +612,11 @@ function scheduledChain(env: CloudflareBindings): Promise<unknown> {
           Math.floor(Date.now() / 1000),
         ).catch((err) =>
           console.error("[cron] thread backfill recovery failed:", err),
+        ),
+      )
+      .then(() =>
+        repairMissingCases(createDb(env), Math.floor(Date.now() / 1000)).catch(
+          (err) => console.error("[cron] case repair failed:", err),
         ),
       )
       .then(() =>
