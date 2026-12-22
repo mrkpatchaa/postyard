@@ -1369,6 +1369,7 @@ export async function publishDraft(
 ): Promise<{ status: PublishDraftStatus; reason?: string }> {
   return apiFetch("/api/drafts/publish", {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ contextKey }),
   });
 }

@@ -5,6 +5,7 @@ import {
   fetchDraftList,
   fetchMailboxes,
   fetchMessages,
+  publishDraft,
   renameMailbox,
   setMailboxMembership,
   setMessageState,
@@ -146,5 +147,16 @@ describe("mail api client", () => {
     await expect(
       createMailbox({ inbox: "team@example.com", name: "VIP" }),
     ).rejects.toThrow("A mailbox with that name already exists");
+  });
+
+  it("publishes a draft as JSON, which the server needs to read the key", async () => {
+    await publishDraft("reply:abc");
+
+    expect(fetchMock).toHaveBeenCalledWith("/api/drafts/publish", {
+      credentials: "include",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ contextKey: "reply:abc" }),
+    });
   });
 });

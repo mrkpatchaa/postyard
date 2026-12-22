@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Push-notification icons.** Notifications showed the wide `postyard-logo.png`, squeezed into a square, as both icon and status-bar badge. They now use the square app icon (`public/favicon/android-chrome-192x192.png`) and a new white badge (`public/favicon/badge-96x96.png`). An instance that replaced `postyard-logo.png` to brand its notifications now replaces `android-chrome-192x192.png` instead.
+- **Composer drafts reach mail clients again.** When a composer closed, or sat idle for a minute, the web app asked the server to publish its draft to JMAP clients without saying the request was JSON, so the server answered with an error and the draft stayed invisible to mail clients until it was sent. The request now carries its content type.
 
 ## [1.0.0] - 2026-12-21
 
