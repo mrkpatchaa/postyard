@@ -630,6 +630,53 @@ describe("support cases: live mail a mailbox import stored first", () => {
     // The case is decided without a rule running: nothing is filed.
     expect(await getDb().select().from(mailboxMessageState)).toHaveLength(0);
   });
+
+  it("leaves the message to the next sync when the inbox's rules cannot be read", async () => {
+    await inbox(INBOX, { casesSince: 1000 });
+    const now = nowSeconds();
+    await getDb()
+      .insert(rules)
+      .values({
+        id: "junk-rule",
+        name: "junk-rule",
+        inbox: INBOX,
+        trigger: "message.received",
+        conditions: [],
+        actions: [{ type: "mark_spam" }],
+        position: 0,
+        stopProcessing: 0,
+        enabled: 1,
+        matchCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+    const parsed = await deliverHistorical(
+      { messageId: "unread-rules@example.com" },
+      now - 60,
+      "g-unread-rules",
+    );
+    const seen = async () =>
+      oweStoredMessageCase(getDb(), {
+        emailId: await emailIdOf("unread-rules@example.com"),
+        inbox: INBOX,
+        provider: { kind: "gmail", id: "g-unread-rules" },
+        parsed,
+        now: nowSeconds(),
+      });
+
+    // The sync stops at a message that throws and meets it again at its
+    // next run. Deciding without the rules would give junk a case for good.
+    await bindings.DB.exec("ALTER TABLE rules RENAME TO rules_away");
+    try {
+      await expect(seen()).rejects.toThrow();
+    } finally {
+      await bindings.DB.exec("ALTER TABLE rules_away RENAME TO rules");
+    }
+    expect(await counts()).toEqual(NOTHING);
+
+    await seen();
+    expect(await counts()).toEqual(NOTHING);
+  });
 });
 
 describe("support cases: hourly repair", () => {
