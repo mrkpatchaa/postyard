@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Typing in a block template or campaign.** In text that was already there, typed characters and Enter could be lost, because two copies of the editor's `prosemirror-model` library were installed. There is one now.
+
 ## [1.1.0] - 2026-12-23
 
 ### Upgrading
