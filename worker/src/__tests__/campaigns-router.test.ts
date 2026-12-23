@@ -766,6 +766,55 @@ describe("hourly campaign pass", () => {
     expect(c.status).toBe("stalled");
   });
 
+  it("still finds a stuck campaign stalled after hourly passes refreshed its statistics", async () => {
+    await seedListAndTemplate(1);
+    await seedCampaign("sending");
+    await getDb()
+      .update(campaigns)
+      .set({ updatedAt: ts() - 23 * 3600 })
+      .where(eq(campaigns.id, "camp-x"));
+    const status = async () =>
+      (
+        await getDb().select().from(campaigns).where(eq(campaigns.id, "camp-x"))
+      )[0].status;
+
+    // Not yet a day: the pass only refreshes its statistics.
+    await runCampaignPass(getDb(), cfEnv(), ts());
+    expect(await status()).toBe("sending");
+    // Two hours on, it has not moved for 25.
+    await runCampaignPass(getDb(), cfEnv(), ts() + 2 * 3600);
+    expect(await status()).toBe("stalled");
+  });
+
+  it("does not call a long send stalled while it still delivers", async () => {
+    await seedListAndTemplate(1);
+    await seedCampaign("sending");
+    await getDb()
+      .update(campaigns)
+      .set({ updatedAt: ts() - 25 * 3600 })
+      .where(eq(campaigns.id, "camp-x"));
+    await getDb()
+      .insert(campaignRecipients)
+      .values({
+        id: "cr-1",
+        campaignId: "camp-x",
+        contactId: "c-0",
+        email: "u0@example.com",
+        status: "sent",
+        idempotencyKey: "k",
+        attempts: 1,
+        queuedAt: ts() - 26 * 3600,
+        processedAt: ts() - 600,
+      });
+
+    await runCampaignPass(getDb(), cfEnv(), ts());
+    const [c] = await getDb()
+      .select()
+      .from(campaigns)
+      .where(eq(campaigns.id, "camp-x"));
+    expect(c.status).toBe("sending");
+  });
+
   it("does not call a campaign stalled while held sends wait for their bookkeeping", async () => {
     await seedListAndTemplate(1);
     await seedCampaign("sending", { updatedAt: ts() - 25 * 3600 });

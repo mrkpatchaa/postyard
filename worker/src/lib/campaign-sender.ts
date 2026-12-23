@@ -806,7 +806,11 @@ export async function refreshCampaignStats(
       statsUnsubscribes: Number(unsubRows[0]?.n ?? 0),
       statsUniqueOpeners: events("open"),
       statsUniqueClicks: events("click"),
-      updatedAt: Math.floor(Date.now() / 1000),
+      // Not while it is being sent: `updatedAt` is then how long the campaign
+      // has gone without moving, which the stall sweep reads. An hourly
+      // refresh that reset it kept a stuck campaign from ever being noticed.
+      updatedAt: sql`CASE WHEN ${campaigns.status} IN ('preparing', 'sending')
+        THEN ${campaigns.updatedAt} ELSE ${Math.floor(Date.now() / 1000)} END`,
     })
     .where(eq(campaigns.id, campaignId));
 }
