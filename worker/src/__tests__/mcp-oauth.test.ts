@@ -189,8 +189,10 @@ describe("MCP OAuth", () => {
     });
 
     it("rejects a resource that isn't a configured resource", async () => {
-      // Rejected at authorize: the client is sent back with invalid_target
-      // and no code, so there is nothing to exchange.
+      // Rejected at authorize with invalid_target and no code, so there is
+      // nothing to exchange. The auth library has answered both ways: by
+      // sending the client back with the error, and (from 1.7.16) with a 400
+      // that carries it, without a redirect.
       const jar = new Jar();
       await signIn(jar, ADMIN);
       const { client_id } = await registerClient("openid email:read");
@@ -208,7 +210,15 @@ describe("MCP OAuth", () => {
         })}`,
         { headers: { cookie: jar.header }, redirect: "manual" },
       );
-      const location = new URL(res.headers.get("location") ?? "", BASE_URL);
+      const sentBack = res.headers.get("location");
+      if (sentBack === null) {
+        expect(res.status).toBe(400);
+        expect(((await res.json()) as { error: string }).error).toBe(
+          "invalid_target",
+        );
+        return;
+      }
+      const location = new URL(sentBack, BASE_URL);
       expect(location.searchParams.get("error")).toBe("invalid_target");
       expect(location.searchParams.get("code")).toBeNull();
     });
