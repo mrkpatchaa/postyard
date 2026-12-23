@@ -1260,6 +1260,59 @@ export async function deleteTemplate(
   });
 }
 
+// --- Saved replies ---
+
+export interface SavedReply {
+  id: string;
+  name: string;
+  /** Plain text with variables: worker/src/lib/saved-reply-text.ts. */
+  body: string;
+  /** The inbox it belongs to; null = everyone. */
+  inbox: string | null;
+  updatedAt: number;
+}
+
+export type SavedReplyInput = Pick<SavedReply, "name" | "body" | "inbox">;
+
+/** Every reply the caller can use, or one inbox's and everyone's. */
+export async function fetchSavedReplies(inbox?: string): Promise<SavedReply[]> {
+  const qs = inbox ? `?inbox=${encodeURIComponent(inbox)}` : "";
+  return apiFetch(`/api/saved-replies${qs}`);
+}
+
+export async function createSavedReply(
+  input: SavedReplyInput,
+): Promise<SavedReply> {
+  return apiFetch("/api/saved-replies", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateSavedReply(
+  id: string,
+  input: SavedReplyInput,
+): Promise<SavedReply> {
+  return apiFetch(`/api/saved-replies/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteSavedReply(id: string): Promise<{ deleted: true }> {
+  return apiFetch(`/api/saved-replies/${id}`, { method: "DELETE" });
+}
+
+/** The name of the person with exactly this address, in the caller's inboxes. */
+export async function fetchPersonName(email: string): Promise<string | null> {
+  const { name } = await apiFetch<{ name: string | null }>(
+    `/api/people/name?email=${encodeURIComponent(email)}`,
+  );
+  return name;
+}
+
 // --- Compose Drafts (autosave) ---
 
 /** An autosaved compose draft, keyed per user by `contextKey`. */

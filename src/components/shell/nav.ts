@@ -194,7 +194,13 @@ export function crumbsFor(pathname: string, sp: URLSearchParams): Crumb[] {
     if (pathname.startsWith(base + "/")) {
       const rest = pathname.slice(base.length + 1);
       const tail =
-        rest === "new" ? "New" : rest.endsWith("/edit") ? "Edit" : "Detail";
+        rest === "new"
+          ? "New"
+          : pathname === "/templates/saved-replies"
+            ? "Saved replies"
+            : rest.endsWith("/edit")
+              ? "Edit"
+              : "Detail";
       return [
         { label: "Workspace" },
         { label: PAGE_TITLES[base], to: base },
