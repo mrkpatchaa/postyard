@@ -64,6 +64,7 @@ export default function SavedReplyMenu({
   box,
   length,
   textOf,
+  matchesNow,
   onChoose,
   onDismiss,
 }: {
@@ -71,6 +72,9 @@ export default function SavedReplyMenu({
   box: ReplyBox;
   length: number;
   textOf: (reply: SavedReply) => string;
+  /** The replies for the text as it is now: `replies`, unless a key typed
+   * just before is not on screen yet. */
+  matchesNow: () => SavedReply[];
   onChoose: (reply: SavedReply) => void;
   onDismiss: () => void;
 }) {
@@ -98,15 +102,18 @@ export default function SavedReplyMenu({
   onKey.current = (e) => {
     if (!box.element.contains(e.target as Node)) return;
     // ⌘/Ctrl+Enter still sends; an input method keeps its own keys.
-    if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.isComposing) {
-      return;
-    }
+    if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    // Safari ends a composition before its last key, which is then a 229.
+    if (e.isComposing || e.keyCode === 229) return;
+    const now = matchesNow();
+    if (now.length === 0 && e.key !== "Escape") return;
+    const chosen = now === replies ? now[index] : now[0];
     const count = replies.length;
     const actions: Record<string, () => void> = {
       ArrowDown: () => setActive((index + 1) % count),
       ArrowUp: () => setActive((index + count - 1) % count),
-      Enter: () => onChoose(replies[index]),
-      Tab: () => onChoose(replies[index]),
+      Enter: () => onChoose(chosen),
+      Tab: () => onChoose(chosen),
       Escape: onDismiss,
     };
     if (!Object.hasOwn(actions, e.key)) return;

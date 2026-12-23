@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Typing in the message editors.** Enter did nothing in replies and new messages, and in a block template or campaign typed characters could be lost as well, because two copies of the editor's `prosemirror-model` library were installed. There is one now.
+- **The recipient's name in a template.** When a new-message window that already had someone picked in To was filled in again for another address (from a chat's "open in compose", for example), a template inserted there kept the first person's name. It now follows To.
+- **Letters typed in a menu on the Mail page.** With a menu open, a letter meant to jump to one of its items also ran the page's shortcut: `e` archived the message and `r` restarted the reply. The shortcuts now wait until the menu is closed.
 
 ## [1.1.0] - 2026-12-23
 

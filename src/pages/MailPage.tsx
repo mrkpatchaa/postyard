@@ -492,7 +492,7 @@ export default function MailPage() {
   }, [mail.selectedMessage, searchParams, setSearchParams]);
 
   useEffect(() => {
-    function editableTarget(target: EventTarget | null): boolean {
+    function keepsItsKeys(target: EventTarget | null): boolean {
       if (!(target instanceof HTMLElement)) return false;
       const tag = target.tagName;
       return (
@@ -500,7 +500,8 @@ export default function MailPage() {
         tag === "TEXTAREA" ||
         tag === "SELECT" ||
         target.isContentEditable ||
-        Boolean(target.closest("[contenteditable='true']"))
+        // In an open menu, letters jump to its items.
+        Boolean(target.closest("[contenteditable='true'],[role='menu']"))
       );
     }
 
@@ -511,7 +512,7 @@ export default function MailPage() {
       ) {
         return;
       }
-      if (editableTarget(event.target)) return;
+      if (keepsItsKeys(event.target)) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (event.shiftKey && event.key !== "?" && event.key !== "#") return;
 

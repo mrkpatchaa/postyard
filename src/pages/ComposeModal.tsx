@@ -122,6 +122,10 @@ export default function ComposeModal({
     email: string;
     name: string | null;
   } | null>(null);
+  // To can also change without a pick (a prefill, a restored draft): the
+  // person counts only while To still holds their address.
+  const recipient =
+    toPerson?.email === to ? toPerson : { email: to, name: null };
   const [pendingTemplate, setPendingTemplate] = useState<EmailTemplate | null>(
     null,
   );
@@ -133,7 +137,7 @@ export default function ComposeModal({
     inbox: fromAddress,
     inboxName: senderIdentities.find((s) => s.email === fromAddress)
       ?.displayName,
-    customer: toPerson ?? { email: to },
+    customer: recipient,
   });
 
   // Domains we own — used for the lime/neutral CC chip color.
@@ -429,10 +433,7 @@ export default function ComposeModal({
               <RecipientInput
                 id="compose-to"
                 value={to}
-                onChange={(v) => {
-                  setTo(v);
-                  if (toPerson && v !== toPerson.email) setToPerson(null);
-                }}
+                onChange={setTo}
                 onPick={setToPerson}
                 onSuggestionsOpenChange={onSuggestingChange}
                 placeholder="recipient@example.com"
@@ -464,7 +465,7 @@ export default function ComposeModal({
             <TemplateVarsBar
               key={pendingTemplate.id}
               template={pendingTemplate}
-              recipient={toPerson ?? { email: to, name: null }}
+              recipient={recipient}
               onCancel={() => setPendingTemplate(null)}
               onApply={(r) => {
                 setSubject(r.subject);

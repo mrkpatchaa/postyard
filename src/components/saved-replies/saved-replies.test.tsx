@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Email, SavedReply } from "@/lib/api";
 import TiptapEditor from "@/components/TiptapEditor";
 import ReplyComposer from "@/components/ReplyComposer";
+import ComposeModal from "@/pages/ComposeModal";
 import OutlookInlineReply from "@/themes/outlook/InlineReply";
 import { useSavedReplies, type SavedRepliesTarget } from "./useSavedReplies";
 import { slashQuery } from "./slash";
@@ -21,6 +22,7 @@ const api = vi.hoisted(() => ({
   fetchPersonName: vi.fn(),
   fetchEmail: vi.fn(),
   fetchPersonEmails: vi.fn(),
+  fetchGroupedPeople: vi.fn(),
   fetchStats: vi.fn(),
   fetchDraft: vi.fn(),
   saveDraft: vi.fn(),
@@ -185,6 +187,29 @@ describe("the / menu in the rich editor", () => {
     expect(menu()).toBeNull();
   });
 
+  it("goes by the text when a key is ahead of the list on screen", async () => {
+    api.fetchSavedReplies.mockResolvedValue([
+      REFUND,
+      reply("r3", "Refusal", "Sorry"),
+    ]);
+    render(<Box {...target()} />);
+    type("/re");
+    await waitFor(() => expect(names()).toHaveLength(2));
+    act(() => {
+      editor().view.dispatch(editor().state.tr.insertText("fus"));
+      press("Enter");
+    });
+    expect(editor().getText()).toBe("Before Sorryafter");
+  });
+
+  it("chooses nothing on the Enter that ends a composition in Safari", async () => {
+    render(<Box {...target()} />);
+    type("/ref");
+    await waitFor(() => expect(menu()).not.toBeNull());
+    press("Enter", { keyCode: 229 });
+    expect(editor().getText()).toContain("Before /ref");
+  });
+
   it("Esc closes only the menu; ⌘Enter is left to the composer", async () => {
     render(<Box {...target()} />);
     type("/ref");
@@ -269,6 +294,28 @@ describe("who the customer is", () => {
     fireEvent.click(screen.getByLabelText("Reply to the sender instead"));
     act(() => void editor().commands.clearContent(true));
     expect(await insertFirst()).toBe("Shop robot robot@shop.com");
+  });
+
+  it("is the new To when the open window is filled in again", async () => {
+    api.fetchPersonName.mockResolvedValue(null);
+    api.fetchGroupedPeople.mockResolvedValue({
+      data: [
+        { id: "p1", type: "person", email: "ana@x.com", name: "Ana Kovač" },
+      ],
+    });
+    const { rerender } = render(<ComposeModal open onClose={() => {}} />);
+    fireEvent.change(await screen.findByLabelText("To"), {
+      target: { value: "ana" },
+    });
+    fireEvent.focus(screen.getByLabelText("To"));
+    fireEvent.mouseDown(await screen.findByRole("option", { name: /Ana/ }));
+    expect(await insertFirst()).toBe("Ana Kovač ana@x.com");
+
+    rerender(
+      <ComposeModal open onClose={() => {}} prefill={{ to: "bob@y.com" }} />,
+    );
+    await waitFor(() => expect(editor().getText()).toBe(""));
+    expect(await insertFirst()).toBe("nobody bob@y.com");
   });
 
   it("is the sender in an Outlook group conversation, not everyone shown", async () => {

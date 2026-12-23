@@ -39,6 +39,15 @@ export interface SavedReplies {
   textOf: (reply: SavedReply) => string;
 }
 
+type Slash = { query: string; length: number; at: number };
+
+/** The `/…` before the cursor, and where its slash stands. */
+function slashIn(box: ReplyBox | null): Slash | null {
+  const before = box?.before() ?? null;
+  const found = before === null ? null : slashQuery(before);
+  return found && { ...found, at: before!.length - found.length };
+}
+
 /**
  * Saved replies for one composer: loads the list when it is first needed,
  * fills the variables in, and runs the `/` menu. See docs/saved-replies.md.
@@ -50,9 +59,7 @@ export function useSavedReplies(target: SavedRepliesTarget): SavedReplies {
   const { data: session } = useSession();
 
   const boxRef = useRef<ReplyBox | null>(null);
-  const [slash, setSlash] = useState<{ query: string; length: number } | null>(
-    null,
-  );
+  const [slash, setSlash] = useState<Slash | null>(null);
   // Where the `/` stands that Esc closed the menu for; typing on after it
   // does not open the menu again.
   const dismissedRef = useRef<number | null>(null);
@@ -106,23 +113,18 @@ export function useSavedReplies(target: SavedRepliesTarget): SavedReplies {
     if (!box) setSlash(null);
   }, []);
   const track = useCallback((typed: boolean) => {
-    const box = boxRef.current;
-    const before = box?.isFocused() ? box.before() : null;
-    const next = before === null ? null : slashQuery(before);
+    const next = boxRef.current?.isFocused() ? slashIn(boxRef.current) : null;
     if (!next) {
       dismissedRef.current = null;
       setSlash(null);
       return;
     }
-    if (before!.length - next.length === dismissedRef.current) return;
+    if (next.at === dismissedRef.current) return;
     // Moving the cursor next to an old `/…` does not open the menu.
     if (typed || slashRef.current) setSlash(next);
   }, []);
   const dismiss = useCallback(() => {
-    const before = boxRef.current?.before();
-    if (before != null && slashRef.current) {
-      dismissedRef.current = before.length - slashRef.current.length;
-    }
+    dismissedRef.current = slashIn(boxRef.current)?.at ?? null;
     setSlash(null);
   }, []);
 
@@ -157,7 +159,12 @@ export function useSavedReplies(target: SavedRepliesTarget): SavedReplies {
           box={boxRef.current}
           length={slash.length}
           textOf={textOf}
-          onChoose={(reply) => put(reply, slash.length)}
+          matchesNow={() => {
+            const now = slashIn(boxRef.current);
+            if (now?.query === slash.query) return matches;
+            return now && replies ? matchReplies(replies, now.query) : [];
+          }}
+          onChoose={(reply) => put(reply, slashIn(boxRef.current)?.length ?? 0)}
           onDismiss={dismiss}
         />
       ) : null,
