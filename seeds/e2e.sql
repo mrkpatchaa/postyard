@@ -21,6 +21,7 @@ DELETE FROM sequence_enrollments;
 DELETE FROM sequences;
 DELETE FROM api_keys;
 DELETE FROM email_templates;
+DELETE FROM saved_replies;
 DELETE FROM invitations;
 DELETE FROM message_mailboxes;
 DELETE FROM mailboxes;
