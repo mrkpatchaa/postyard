@@ -58,7 +58,7 @@ Full docs live in **[docs/](docs/README.md)**.
 
 **Deploy and operate:** [Setup](docs/setup.md) · [Email providers](docs/email-providers.md) · [Configuration](docs/configuration.md) · [Updating](docs/updating.md) · [Architecture](docs/architecture.md) · [Local development](docs/development.md)
 
-**Features:** [Inboxes and timelines](docs/inboxes.md) · [Gmail integration](docs/gmail.md) · [Customers](docs/customers.md) · [Mailbox state](docs/mailbox-state.md) · [JMAP](docs/jmap.md) · [Automations](docs/automations.md) · [Email templates](docs/templates.md) · [Sequences](docs/sequences.md) · [Newsletters](docs/newsletters.md) · [Suppressions and unsubscribe](docs/suppressions.md) · [Users and API keys](docs/users-and-api-keys.md) · [Audit log](docs/audit-log.md) · [Export, import and backups](docs/data.md) · [Sending controls](docs/sending.md) · [Native mail agent](docs/agent.md) · [MCP server](docs/mcp.md) · [WebMCP](docs/webmcp.md) · [Webhooks](docs/webhooks.md)
+**Features:** [Inboxes and timelines](docs/inboxes.md) · [Gmail integration](docs/gmail.md) · [Customers](docs/customers.md) · [Mailbox state](docs/mailbox-state.md) · [JMAP](docs/jmap.md) · [Automations](docs/automations.md) · [Email templates](docs/templates.md) · [Saved replies](docs/saved-replies.md) · [Sequences](docs/sequences.md) · [Newsletters](docs/newsletters.md) · [Suppressions and unsubscribe](docs/suppressions.md) · [Users and API keys](docs/users-and-api-keys.md) · [Audit log](docs/audit-log.md) · [Export, import and backups](docs/data.md) · [Sending controls](docs/sending.md) · [Native mail agent](docs/agent.md) · [MCP server](docs/mcp.md) · [WebMCP](docs/webmcp.md) · [Webhooks](docs/webhooks.md)
 
 ## Architecture at a glance
 

@@ -103,6 +103,22 @@ test.describe.serial("block templates", () => {
     await expect(
       page.getByText("Blocks", { exact: true }).first(),
     ).toBeVisible();
+
+    // Typing inside text that is already there. With two copies of
+    // prosemirror-model installed, keys threw and were lost.
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    const editor = page.locator(".ProseMirror");
+    await editor.getByText("Hello {{first_name}}").click();
+    await page.keyboard.type("[typed later]");
+    expect(errors).toEqual([]);
+    // Whole, wherever the click put the caret.
+    const paragraph = editor.locator("p").first();
+    await expect(paragraph).toContainText("[typed later]");
+    expect((await paragraph.innerText()).replace("[typed later]", "")).toBe(
+      "Hello {{first_name}}, here is the news.",
+    );
+    await expect(editor.locator("h1")).toHaveText("Highlights");
   });
 
   test("image uploads are refused in demo mode", async ({ page }) => {

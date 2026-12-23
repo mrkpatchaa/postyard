@@ -4,6 +4,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const api = vi.hoisted(() => ({
   deleteDraft: vi.fn(),
   fetchDraft: vi.fn(),
+  // The To field searches once a restored address has been there for a while.
+  fetchGroupedPeople: vi.fn(() => Promise.resolve({ data: [] })),
   fetchStats: vi.fn(),
   saveDraft: vi.fn(),
   sendEmail: vi.fn(),

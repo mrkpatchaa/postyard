@@ -36,6 +36,7 @@ import { inboxConversationState } from "./inbox-conversation-state.schema";
 import { caseEvents, caseMessages, casePending, cases } from "./cases.schema";
 import { agentSessions } from "./agent-sessions.schema";
 import { suggestedReplies } from "./suggested-replies.schema";
+import { savedReplies } from "./saved-replies.schema";
 import { rules } from "./rules.schema";
 import { autoReplyLog } from "./auto-reply-log.schema";
 import { customerPeople, customers } from "./customers.schema";
@@ -100,6 +101,7 @@ export const schema = {
   casePending,
   agentSessions,
   suggestedReplies,
+  savedReplies,
   rules,
   autoReplyLog,
   customers,

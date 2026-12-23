@@ -770,7 +770,7 @@ describe("MailPage", () => {
     expect(await screen.findByTestId("mail-shortcuts-dialog")).toBeTruthy();
   });
 
-  it("ignores shortcuts in editable controls and with command modifiers", async () => {
+  it("ignores shortcuts in editable controls, menus and with command modifiers", async () => {
     api.fetchMessages.mockResolvedValue({
       messages: [message("one", "Keyboard guard", { state: { seen: true } })],
       nextCursor: null,
@@ -791,11 +791,15 @@ describe("MailPage", () => {
       document.createElement("textarea"),
       document.createElement("select"),
       document.createElement("div"),
+      document.createElement("div"),
       agentInput,
     ];
     editableElements[3]!.setAttribute("contenteditable", "true");
+    // An open menu: letters jump to its items.
+    editableElements[4]!.setAttribute("role", "menu");
+    editableElements[4]!.tabIndex = -1;
 
-    for (const element of editableElements.slice(1, 4)) {
+    for (const element of editableElements.slice(1, 5)) {
       document.body.appendChild(element);
     }
 
@@ -807,7 +811,7 @@ describe("MailPage", () => {
 
     expect(api.setMessageState).not.toHaveBeenCalled();
 
-    for (const element of editableElements.slice(1, 4)) element.remove();
+    for (const element of editableElements.slice(1, 5)) element.remove();
     agentPanel.remove();
   });
   it("assigns optimistically and rolls back when assignment fails", async () => {

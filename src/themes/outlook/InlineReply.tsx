@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Paperclip, Send, Trash2 } from "lucide-react";
 import TiptapEditor from "@/components/TiptapEditor";
+import { replyCustomer } from "@/components/saved-replies/customer";
+import SavedRepliesButton from "@/components/saved-replies/SavedRepliesButton";
+import { useSavedReplies } from "@/components/saved-replies/useSavedReplies";
 import CcInput from "@/components/CcInput";
 import AttachmentPicker from "@/components/AttachmentPicker";
 import AttachmentChips from "@/components/AttachmentChips";
@@ -141,6 +144,14 @@ export default function InlineReply({
     () => (signatureHtml ? sanitizeEmailHtml(signatureHtml) : null),
     [signatureHtml],
   );
+
+  const savedReplies = useSavedReplies({
+    inbox: fromAddress,
+    inboxName: senderIdentities.find((s) => s.email === fromAddress)
+      ?.displayName,
+    // Not `counterpart`: a group shows everyone, the reply goes to one.
+    customer: replyCustomer(email, null),
+  });
 
   const bodyIsEmpty = !bodyHtml || bodyHtml === "<p></p>";
   const { clear: clearDraft, holdForSend } = useDraftAutosave({
@@ -301,6 +312,7 @@ export default function InlineReply({
             setBodyText(text);
           }}
           placeholder="Write your reply"
+          savedReplies={savedReplies}
         />
       </div>
       <AttachmentChips
@@ -333,6 +345,11 @@ export default function InlineReply({
           <h2 className="flex-1 truncate text-center text-[17px] font-semibold text-text-primary">
             {mode === "replyAll" ? "Reply all" : "Reply"}
           </h2>
+          <SavedRepliesButton
+            replies={savedReplies}
+            className="ol-icon-btn ol-icon-btn-lg"
+            iconSize={20}
+          />
           <AttachmentPicker
             onFilesAdded={(added) => setFiles((p) => [...p, ...added])}
             buttonClassName="ol-icon-btn ol-icon-btn-lg"
@@ -400,6 +417,11 @@ export default function InlineReply({
               <Paperclip size={16} aria-hidden /> Attach
             </>
           }
+        />
+        <SavedRepliesButton
+          replies={savedReplies}
+          className="ol-btn-subtle"
+          align="start"
         />
       </div>
     </div>

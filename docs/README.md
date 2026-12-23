@@ -32,6 +32,7 @@ Everything that used to live in one very long README. Start at
 | [JMAP](jmap.md)                                   | RFC 8620/8621 mail access, drafts and sending for standard clients and integrations                    |
 | [Automations](automations.md)                     | Inbound routing rules, assignment, conditions, actions, APIs, and MCP                                  |
 | [Email templates](templates.md)                   | The `{{variable}}` grammar, sections, escaping, and the send contract                                  |
+| [Saved replies](saved-replies.md)                 | Short answers inserted at the cursor with `/`: variables, who can change them, and the API             |
 | [Sequences](sequences.md)                         | Multi-step drip campaigns and how they're scheduled                                                    |
 | [Newsletters](newsletters.md)                     | Lists, campaigns, tracking, and retention                                                              |
 | [Suppressions and unsubscribe](suppressions.md)   | The suppression list, RFC 8058 one-click, and the `transactional` flag                                 |

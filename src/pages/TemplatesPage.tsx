@@ -4,6 +4,7 @@ import { Plus, FileText, Pencil, Trash2, Hash, Blocks } from "lucide-react";
 import { fetchTemplates, deleteTemplate } from "@/lib/api";
 import type { EmailTemplate } from "@/lib/api";
 import PageHeader, { PageContainer } from "@/components/PageHeader";
+import TemplateTabs from "@/components/TemplateTabs";
 import { Button } from "@/components/ui/button";
 import { analyzeTemplateClient } from "@/lib/template-syntax";
 
@@ -54,6 +55,7 @@ export default function TemplatesPage() {
       <PageHeader
         title="Email templates"
         subtitle="Reusable HTML emails with {{variable}} interpolation. Send from the app or the API."
+        tabs={<TemplateTabs />}
         action={
           <div className="flex items-center gap-2">
             {/* Two entry points rather than a format switch inside the editor:

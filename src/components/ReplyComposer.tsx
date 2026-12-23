@@ -18,6 +18,9 @@ import {
   ChevronUp,
 } from "lucide-react";
 import TiptapEditor from "@/components/TiptapEditor";
+import { replyCustomer } from "@/components/saved-replies/customer";
+import SavedRepliesButton from "@/components/saved-replies/SavedRepliesButton";
+import { useSavedReplies } from "@/components/saved-replies/useSavedReplies";
 import CcInput from "@/components/CcInput";
 import ThreadMessage from "@/components/ThreadMessage";
 import AttachmentPicker from "@/components/AttachmentPicker";
@@ -212,6 +215,15 @@ export default function ReplyComposer({
   const recipientPayload = {
     recipient: followsReplyTo ? ("reply_to" as const) : ("sender" as const),
   };
+
+  const savedReplies = useSavedReplies({
+    inbox: fromAddress,
+    inboxName: senderIdentities.find((s) => s.email === fromAddress)
+      ?.displayName,
+    customer: followsReplyTo
+      ? replyRecipients[0]
+      : replyCustomer(originalEmail, { email: personEmail, name: personName }),
+  });
 
   // Template state
   const [templates, setTemplates] = useState<EmailTemplate[]>([]);
@@ -582,6 +594,7 @@ export default function ReplyComposer({
                         setBodyText(text);
                       }}
                       placeholder="Write your reply…"
+                      savedReplies={savedReplies}
                     />
                     <AttachmentChips
                       files={files}
@@ -726,6 +739,9 @@ export default function ReplyComposer({
               )}
             </div>
             <div className="flex shrink-0 items-center gap-2">
+              {tab === "freeform" && (
+                <SavedRepliesButton replies={savedReplies} />
+              )}
               <AttachmentPicker
                 onFilesAdded={(added) =>
                   setFiles((prev) => [...prev, ...added])

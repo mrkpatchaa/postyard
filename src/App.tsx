@@ -20,6 +20,7 @@ import CasesPage from "@/pages/CasesPage";
 import DefaultHomeRoute from "@/components/DefaultHomeRoute";
 import { ThemedInbox } from "@/themes";
 import TemplatesPage from "@/pages/TemplatesPage";
+import SavedRepliesPage from "@/pages/SavedRepliesPage";
 import TemplateEditorPage from "@/pages/TemplateEditorPage";
 import SetupPasskeyPage from "@/pages/SetupPasskeyPage";
 import InviteAcceptPage from "@/pages/InviteAcceptPage";
@@ -184,6 +185,10 @@ function App() {
                     element={<SuppressionsPage />}
                   />
                   <Route path="/templates" element={<TemplatesPage />} />
+                  <Route
+                    path="/templates/saved-replies"
+                    element={<SavedRepliesPage />}
+                  />
                   <Route
                     path="/templates/new"
                     element={<TemplateEditorPage />}

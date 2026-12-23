@@ -1226,6 +1226,37 @@ peopleRouter.openapi(listPeopleRoute, async (c) => {
   return c.json(result, 200);
 });
 
+const personNameRoute = createRoute({
+  method: "get",
+  path: "/name",
+  tags: ["People"],
+  description:
+    "The name of the person with exactly this address, among those who wrote to, or were written to from, the caller's inboxes. Null when there is none.",
+  request: { query: z.object({ email: z.string() }) },
+  responses: {
+    500: { description: "Internal server error" },
+    200: {
+      description: "The name",
+      content: {
+        "application/json": {
+          schema: z.object({ name: z.string().nullable() }),
+        },
+      },
+    },
+  },
+});
+
+peopleRouter.openapi(personNameRoute, async (c) => {
+  const db = c.get("db");
+  const email = c.req.valid("query").email.trim().toLowerCase();
+  const [person] = await db.all<{ name: string | null }>(sql`
+    SELECT s.name FROM people s
+    WHERE s.email = ${email} ${peopleScopeClause(c.get("allowedInboxes")!)}
+    LIMIT 1
+  `);
+  return c.json({ name: person?.name ?? null }, 200);
+});
+
 const getPersonRoute = createRoute({
   method: "get",
   path: "/{id}",

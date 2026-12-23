@@ -8,6 +8,8 @@ import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { Check, PenSquare, Send, X } from "lucide-react";
 import TiptapEditor from "@/components/TiptapEditor";
+import SavedRepliesButton from "@/components/saved-replies/SavedRepliesButton";
+import { useSavedReplies } from "@/components/saved-replies/useSavedReplies";
 import CcInput from "@/components/CcInput";
 import {
   TrayMaximizeButton,
@@ -120,12 +122,23 @@ export default function ComposeModal({
     email: string;
     name: string | null;
   } | null>(null);
+  // To can also change without a pick (a prefill, a restored draft): the
+  // person counts only while To still holds their address.
+  const recipient =
+    toPerson?.email === to ? toPerson : { email: to, name: null };
   const [pendingTemplate, setPendingTemplate] = useState<EmailTemplate | null>(
     null,
   );
   // While the To suggestions show, Esc closes them, not the window.
   const [suggesting, setSuggesting] = useState(false);
   const onSuggestingChange = useCallback((v: boolean) => setSuggesting(v), []);
+
+  const savedReplies = useSavedReplies({
+    inbox: fromAddress,
+    inboxName: senderIdentities.find((s) => s.email === fromAddress)
+      ?.displayName,
+    customer: recipient,
+  });
 
   // Domains we own — used for the lime/neutral CC chip color.
   const internalDomains = useMemo(() => {
@@ -420,10 +433,7 @@ export default function ComposeModal({
               <RecipientInput
                 id="compose-to"
                 value={to}
-                onChange={(v) => {
-                  setTo(v);
-                  if (toPerson && v !== toPerson.email) setToPerson(null);
-                }}
+                onChange={setTo}
                 onPick={setToPerson}
                 onSuggestionsOpenChange={onSuggestingChange}
                 placeholder="recipient@example.com"
@@ -455,7 +465,7 @@ export default function ComposeModal({
             <TemplateVarsBar
               key={pendingTemplate.id}
               template={pendingTemplate}
-              recipient={toPerson ?? { email: to, name: null }}
+              recipient={recipient}
               onCancel={() => setPendingTemplate(null)}
               onApply={(r) => {
                 setSubject(r.subject);
@@ -491,6 +501,7 @@ export default function ComposeModal({
                   setBodyHtml(html);
                   setBodyText(text);
                 }}
+                savedReplies={savedReplies}
               />
               <AttachmentChips
                 files={files}
@@ -568,6 +579,7 @@ export default function ComposeModal({
                   setPendingTemplate(t);
                 }}
               />
+              <SavedRepliesButton replies={savedReplies} />
               <AttachmentPicker
                 onFilesAdded={(added) =>
                   setFiles((prev) => [...prev, ...added])

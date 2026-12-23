@@ -40,6 +40,7 @@ export * from "./inbox-conversation-state.schema";
 export * from "./cases.schema";
 export * from "./agent-sessions.schema";
 export * from "./suggested-replies.schema";
+export * from "./saved-replies.schema";
 
 export * from "./rules.schema";
 export * from "./auto-reply-log.schema";

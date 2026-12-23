@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Paperclip, Send, Trash2, X } from "lucide-react";
 import TiptapEditor from "@/components/TiptapEditor";
+import SavedRepliesButton from "@/components/saved-replies/SavedRepliesButton";
+import { useSavedReplies } from "@/components/saved-replies/useSavedReplies";
 import CcInput from "@/components/CcInput";
 import AttachmentPicker from "@/components/AttachmentPicker";
 import AttachmentChips from "@/components/AttachmentChips";
@@ -86,6 +88,13 @@ export default function ComposeForm({
     () => (signatureHtml ? sanitizeEmailHtml(signatureHtml) : null),
     [signatureHtml],
   );
+
+  const savedReplies = useSavedReplies({
+    inbox: fromAddress,
+    inboxName: senderIdentities.find((s) => s.email === fromAddress)
+      ?.displayName,
+    customer: { email: to },
+  });
 
   const bodyIsEmpty = !bodyHtml || bodyHtml === "<p></p>";
   const isEmpty = !to.trim() && !subject.trim() && bodyIsEmpty;
@@ -273,7 +282,8 @@ export default function ComposeForm({
             setBodyHtml(html);
             setBodyText(text);
           }}
-          placeholder="Type / to insert files and more"
+          placeholder="Write your message"
+          savedReplies={savedReplies}
         />
       </div>
       <AttachmentChips
@@ -314,6 +324,11 @@ export default function ComposeForm({
           <h2 className="flex-1 text-center text-[17px] font-semibold text-text-primary">
             New message
           </h2>
+          <SavedRepliesButton
+            replies={savedReplies}
+            className="ol-icon-btn ol-icon-btn-lg"
+            iconSize={20}
+          />
           <AttachmentPicker
             onFilesAdded={(added) => setFiles((p) => [...p, ...added])}
             buttonClassName="ol-icon-btn ol-icon-btn-lg"
@@ -362,6 +377,11 @@ export default function ComposeForm({
               <Paperclip size={16} aria-hidden /> Attach
             </>
           }
+        />
+        <SavedRepliesButton
+          replies={savedReplies}
+          className="ol-btn-subtle"
+          align="start"
         />
         <button type="button" className="ol-btn-subtle" onClick={discard}>
           <Trash2 size={16} aria-hidden />
