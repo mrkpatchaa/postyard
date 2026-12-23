@@ -116,6 +116,12 @@ export async function runCampaignPass(
       and(
         sql`${campaigns.status} IN ('preparing', 'sending')`,
         lt(campaigns.updatedAt, now - STALL_SECONDS),
+        // A long send that still delivers is moving, though nothing touches
+        // the campaign's own row while it does.
+        sql`NOT EXISTS (
+          SELECT 1 FROM campaign_recipients r
+          WHERE r.campaign_id = ${campaigns.id}
+            AND r.processed_at >= ${now - STALL_SECONDS})`,
       ),
     );
 
