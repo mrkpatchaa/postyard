@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-23
+
+### Upgrading
+
+- `npx postyard@latest upgrade` applies the new migrations and deploys. If you deploy from a clone, apply migrations `0097` through `0101` with `yarn db:migrate:prod` **before** deploying: the inbound handler reads a column added in `0097`, so a Worker deployed ahead of it fails every received message. `wrangler.jsonc` needs no change.
+
 ### Added
 
 - **Support cases.** An inbox can keep a queue of customer requests, each with its own status (open, waiting, done), owner, snooze and history: see [docs/cases.md](docs/cases.md). An admin turns it on with `casesEnabled` on `PATCH /api/admin/inboxes/{email}`, which clears the inbox's conversation owners and snoozes (`GET /api/admin/inboxes/{email}/conversation-state` counts them first). Mail received from then on opens a case or joins the one it answers; a delivered reply sets the case waiting, and the customer's next mail reopens it. `/api/cases` lists the queue by view, reads one case with its messages and history, and resolves, reopens, assigns, snoozes or starts a separate case. In an inbox with cases, `POST /api/messages/assign` and `POST /api/messages/snooze`, the MCP and agent tools and a rule's `assign` and `snooze` act on the message's case (`409 MESSAGE_HAS_NO_CASE` for a message that is in none), `PATCH /api/mail-state` refuses to snooze a customer's row (`409 INBOX_USES_CASES`), and a junk mark can resolve or reopen a case. `POST /api/send/reply/{emailId}` and the MCP tool `reply_email` take an optional `case` (`status`, `revision`), ignored for a message that is in no case. The audit log gains `case.resolved`, `case.reopened`, `case.separated` and `case.started`, and a full restore removes case messages whose mail is not in the backup. In the web app, an admin turns cases on with the **Support cases** switch of an inbox (after a confirmation that counts what is cleared); the new **Cases** page lists the queue by inbox and view and shows a case with its messages, history and the customer's other cases, with reply, resolve, reopen, owner, snooze and "move to a case of its own"; **Send** on a reply to a case gains **Send and resolve** and **Send and keep open**; and in the Mail page a message shows its case (or **Start a case**), while the Assigned and Snoozed folders are not listed for an inbox with cases. An inbox without cases does not change. Migrations `0097` and `0098` add the `cases`, `case_messages`, `case_events` and `case_pending` tables, a nullable `sender_identities.cases_since` column and three triggers that remove a case's rows with its mail; `0099` adds three triggers that apply a reply to its case when the reply is really delivered; `0100` adds an index for the list of cases over several inboxes. Apply them with `yarn db:migrate:prod` **before** deploying: the inbound handler reads the new column, so a Worker deployed ahead of `0097` fails every received message.
@@ -26,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Switches on the Inboxes page.** The knob of the on/off switches there (Test inbox, Accept plus addresses, Learn from junk marks, Support cases) and in the spam filter controls sat half a track too far right: when a switch was on, the knob left its track and covered the first letter of the label. It now stays inside.
 - **Composer drafts reach mail clients again.** When a composer closed, or sat idle for a minute, the web app asked the server to publish its draft to JMAP clients without saying the request was JSON, so the server answered with an error and the draft stayed invisible to mail clients until it was sent. The request now carries its content type.
 - **A busy hour no longer breaks the hourly job.** The hourly run could need more than the 1,000 D1 queries Cloudflare allows one run, for example with a long outbox or many sequence emails due at once, and everything after that point failed. It now counts its queries: mail that is due goes first, each step has a ceiling and stops cleanly when it reaches it, the Gmail and Outlook syncs always keep a share, and the next run goes on with what is left. Connected mailboxes are now synced one after another, starting with another one each hour. See [The hourly job](docs/architecture.md#the-hourly-job).
+
+### Security
+
+- Dependency updates with security fixes, among them hono, better-auth, the MCP server SDK, undici and sharp. The npm package now installs wrangler 4.175.0.
 
 ## [1.0.0] - 2026-12-21
 
@@ -865,7 +875,8 @@ and admin tooling all changed; the data model is unchanged.
 - Demo deploy mode (`deploy:demo`) for DB-only demo instances.
 - Project scaffolding: Vite build, Vitest tests, Prettier, Husky + lint-staged, TypeScript strict mode.
 
-[Unreleased]: https://github.com/mrkpatchaa/postyard/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/mrkpatchaa/postyard/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/mrkpatchaa/postyard/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/mrkpatchaa/postyard/releases/tag/v1.0.0
 [0.10.0]: https://github.com/choyiny/saasmail/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/choyiny/saasmail/compare/v0.8.0...v0.9.0
