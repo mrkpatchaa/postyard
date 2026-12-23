@@ -6,6 +6,7 @@ export default defineConfig({
     globals: true,
     environment: "jsdom",
     execArgv: ["--no-experimental-webstorage"],
+    setupFiles: ["./src/test/setup-web.ts"],
     include: ["src/**/*.test.{ts,tsx}", "scripts/**/*.test.mjs"],
   },
   resolve: {
