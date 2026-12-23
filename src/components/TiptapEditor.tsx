@@ -3,6 +3,8 @@ import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
 import { ResizableImage } from "./ResizableImage";
 import { useEffect, useRef, useState } from "react";
+import { editorBox } from "@/components/saved-replies/boxes";
+import type { SavedReplies } from "@/components/saved-replies/useSavedReplies";
 
 interface TiptapEditorProps {
   content: string;
@@ -22,6 +24,8 @@ interface TiptapEditorProps {
    * Doesn't scroll — the caller owns positioning the editor on screen.
    */
   autoFocus?: boolean;
+  /** Makes `/` open the saved replies menu. */
+  savedReplies?: SavedReplies;
 }
 
 const DEFAULT_MAX_IMAGE_BYTES = 2 * 1024 * 1024;
@@ -86,6 +90,7 @@ export default function TiptapEditor({
   className,
   maxImageBytes = DEFAULT_MAX_IMAGE_BYTES,
   autoFocus = false,
+  savedReplies,
 }: TiptapEditorProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Inline error surface for rejected images (oversize / wrong type).
@@ -96,6 +101,8 @@ export default function TiptapEditor({
   // handlePaste). It isn't available when useEditor's options are first
   // built, so we route through a ref that we populate via onCreate.
   const editorRef = useRef<Editor | null>(null);
+  const savedRepliesRef = useRef(savedReplies);
+  savedRepliesRef.current = savedReplies;
 
   const editor = useEditor({
     extensions: [
@@ -118,6 +125,10 @@ export default function TiptapEditor({
     onUpdate: ({ editor }) => {
       onUpdate(editor.getHTML(), editor.getText());
     },
+    onTransaction: ({ transaction }) => {
+      savedRepliesRef.current?.track(transaction.docChanged);
+    },
+    onBlur: () => savedRepliesRef.current?.close(),
     editorProps: {
       attributes: {
         class: "notion-editor focus:outline-none",
@@ -172,6 +183,13 @@ export default function TiptapEditor({
       editor.commands.setContent(content);
     }
   }, [content]);
+
+  const attachReplies = savedReplies?.attach;
+  useEffect(() => {
+    if (!editor || !attachReplies) return;
+    attachReplies(editorBox(editor));
+    return () => attachReplies(null);
+  }, [editor, attachReplies]);
 
   if (!editor) return null;
 
@@ -427,6 +445,7 @@ export default function TiptapEditor({
           className="h-full [&>.tiptap]:h-full [&>.tiptap]:min-h-full"
         />
       </div>
+      {savedReplies?.menu}
     </div>
   );
 }

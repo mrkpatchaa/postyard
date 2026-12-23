@@ -18,6 +18,10 @@ import AttachmentPicker from "@/components/AttachmentPicker";
 import SendingPausedNotice from "@/components/SendingPausedNotice";
 import AttachmentChips from "@/components/AttachmentChips";
 import ReplyToHint from "@/components/ReplyToHint";
+import { textareaBox } from "@/components/saved-replies/boxes";
+import type { Customer } from "@/components/saved-replies/customer";
+import SavedRepliesButton from "@/components/saved-replies/SavedRepliesButton";
+import { useSavedReplies } from "@/components/saved-replies/useSavedReplies";
 
 const ATTACHMENT_CAP_BYTES = 25 * 1024 * 1024;
 
@@ -38,6 +42,8 @@ interface ChatQuickReplyProps {
    * the sender. The reply follows it unless the user chooses the sender.
    */
   replyRecipients?: CcEntry[];
+  /** Who the reply reaches when it goes to the sender; `personEmail` if unset. */
+  customer?: Customer | null;
   onSent: () => void; // Refetch + scroll
   /**
    * Optional handoff to the global compose drawer. When provided, the
@@ -99,6 +105,7 @@ export default function ChatQuickReply({
   personEmail,
   replyCc,
   replyRecipients = [],
+  customer,
   onSent,
   onOpenCompose,
 }: ChatQuickReplyProps) {
@@ -178,6 +185,23 @@ export default function ChatQuickReply({
   // written (and sent) while the last is still in its undo window.
   const canSend = text.trim().length > 0 && !overCap;
   const followsReplyTo = replyRecipients.length > 0 && !replyToSender;
+
+  const savedReplies = useSavedReplies({
+    inbox: inboxAddress,
+    customer: followsReplyTo
+      ? replyRecipients[0]
+      : (customer ?? { email: personEmail }),
+  });
+  const { attach, close: closeSavedReplies } = savedReplies;
+  useEffect(() => {
+    if (!ref.current) return;
+    attach(textareaBox(ref.current));
+    return () => attach(null);
+  }, [attach]);
+  // Sending empties the box without a keystroke.
+  useEffect(() => {
+    if (!text) closeSavedReplies();
+  }, [text, closeSavedReplies]);
 
   // One key per message typed here: every attempt sends it, a sent message
   // forgets it. A reply shares its key with the full reply composer for the
@@ -354,13 +378,23 @@ export default function ChatQuickReply({
         <textarea
           ref={ref}
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            setText(e.target.value);
+            savedReplies.track(true);
+          }}
+          onSelect={() => savedReplies.track(false)}
+          onBlur={savedReplies.close}
           onKeyDown={handleKeyDown}
           rows={1}
           placeholder={
             latestReceivedEmailId ? "Type a reply…" : "Type a message…"
           }
           className="flex-1 resize-none border-0 bg-transparent px-2 py-1.5 text-sm text-text-primary outline-none placeholder:text-text-tertiary disabled:text-text-tertiary"
+        />
+        {savedReplies.menu}
+        <SavedRepliesButton
+          replies={savedReplies}
+          className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary"
         />
         <AttachmentPicker
           onFilesAdded={(added) => setFiles((prev) => [...prev, ...added])}

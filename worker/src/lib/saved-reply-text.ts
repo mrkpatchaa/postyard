@@ -61,7 +61,7 @@ export function savedReplyProblem(body: string): string | null {
 }
 
 /** The name on one line, or null for none or for a bare address. */
-function usableName(name: string | null): string | null {
+export function usableName(name: string | null): string | null {
   const clean = (name ?? "").replace(/\s+/g, " ").trim();
   if (!clean || (clean.includes("@") && !clean.includes(" "))) return null;
   return clean;

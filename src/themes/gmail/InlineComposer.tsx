@@ -9,6 +9,9 @@ import {
   Trash2,
 } from "lucide-react";
 import TiptapEditor from "@/components/TiptapEditor";
+import { replyCustomer } from "@/components/saved-replies/customer";
+import SavedRepliesButton from "@/components/saved-replies/SavedRepliesButton";
+import { useSavedReplies } from "@/components/saved-replies/useSavedReplies";
 import CcInput from "@/components/CcInput";
 import {
   replyToEmail,
@@ -147,6 +150,14 @@ export function InlineComposer({
     }, 120);
     return () => window.clearTimeout(t);
   }, []);
+
+  const savedReplies = useSavedReplies({
+    inbox: fromAddress,
+    inboxName: identities.find((i) => i.email === fromAddress)?.displayName,
+    customer: isForward
+      ? { email: to.split(/[,;\s]+/).find(Boolean) ?? "" }
+      : replyCustomer(target, party),
+  });
 
   const empty = !bodyHtml || bodyHtml === "<p></p>";
   const { clear, holdForSend } = useDraftAutosave({
@@ -406,6 +417,7 @@ export function InlineComposer({
               setBodyText(text);
             }}
             placeholder={isForward ? "" : "Write your reply…"}
+            savedReplies={savedReplies}
           />
         </div>
         {signature && (
@@ -432,6 +444,11 @@ export function InlineComposer({
             Send
             <Send size={16} />
           </button>
+          <SavedRepliesButton
+            replies={savedReplies}
+            className="gm-icon-btn gm-sm"
+            iconSize={18}
+          />
           <div className="flex-1" />
           <button
             type="button"

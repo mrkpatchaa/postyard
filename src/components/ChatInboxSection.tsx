@@ -13,6 +13,7 @@ import type { Email } from "@/lib/api";
 import { fetchDraft } from "@/lib/api";
 import type { ThreadInboxGroup } from "@/components/ThreadInboxSection";
 import ChatQuickReply from "@/components/ChatQuickReply";
+import { replyCustomer } from "@/components/saved-replies/customer";
 import ImageAttachments, {
   splitAttachments,
 } from "@/components/ImageAttachments";
@@ -636,6 +637,11 @@ export default function ChatInboxSection({
           personEmail={_personEmail}
           replyCc={replyCc}
           replyRecipients={replyTarget?.replyRecipients}
+          customer={
+            replyTarget &&
+            (senderResolver?.(replyTarget) ??
+              replyCustomer(replyTarget, { email: _personEmail }))
+          }
           onSent={onSent}
           onOpenCompose={handleOpenInCompose}
         />
