@@ -14,6 +14,7 @@ import { senderIdentities } from "../db/sender-identities.schema";
 import { emails } from "../db/emails.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import { people } from "../db/people.schema";
+import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
 import { caseMessages, casePending, cases } from "../db/cases.schema";
 import { encryptSecret } from "../lib/crypto";
 import {
@@ -24,7 +25,8 @@ import {
 } from "../lib/gmail/sync";
 import { ensureBackfillJobs, runBackfillJob } from "../lib/gmail/backfill-job";
 import { BACKFILL_WINDOW_SECONDS } from "../lib/gmail/backfill";
-import { getDb, applyMigrations, cleanDb } from "./helpers";
+import { createDb } from "../db/client";
+import { getDb, applyMigrations, cleanDb, withQueryBudget } from "./helpers";
 import { armLiveSteps } from "./mailbox-ingest-fixture";
 
 const KEY = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
@@ -1257,6 +1259,48 @@ describe("syncAllGmailAccounts", () => {
     // an error, on every hourly cron tick.
     expect(fetchMock).not.toHaveBeenCalled();
     expect(await getDb().select().from(emails)).toHaveLength(0);
+  });
+
+  it("stops between history records when queries run out, and gets on at every run", async () => {
+    await seedAccount("9000");
+    await seedInbox("support@acme.dev", null);
+    // Three records of three messages: more than one budget below covers.
+    const records = [1, 2, 3].map((r) => ({
+      id: String(9000 + r),
+      messageIds: [1, 2, 3].map((m) => `m${r}-${m}`),
+    }));
+    const ids = records.flatMap((r) => r.messageIds);
+    stubGmail({
+      records,
+      messages: Object.fromEntries(
+        ids.map((id) => [
+          id,
+          {
+            raw: rawEmail({
+              from: "jane@example.com",
+              deliveredTo: "support@acme.dev",
+              messageId: `<${id}@example.com>`,
+            }),
+          },
+        ]),
+      ),
+    });
+    const run = async () => {
+      await withQueryBudget(80, (e) =>
+        syncAllGmailAccounts(createDb(e), e, fakeCtx()),
+      );
+      const [row] = await getDb().select().from(gmailAccounts);
+      return {
+        cursor: row.historyId,
+        stored: (await getDb().select().from(emails))
+          .map((email) => email.gmailMessageId)
+          .sort(),
+      };
+    };
+
+    // The same small budget each time: one whole record, never part of one.
+    expect(await run()).toEqual({ cursor: "9001", stored: ids.slice(0, 3) });
+    expect(await run()).toEqual({ cursor: "9002", stored: ids.slice(0, 6) });
   });
 
   it("keeps syncing other accounts when one has a revoked grant", async () => {
@@ -2517,6 +2561,49 @@ describe("Gmail sync and the fork's ingestion steps", () => {
       // Push and forward start in the background: neither did.
       expect(seen.backgroundTasks).toBe(0);
       expect(seen.sequenceStatus).toBe("active");
+    } finally {
+      armed.restore();
+    }
+  });
+
+  it("a historical reply stops the sequence that was running when it came", async () => {
+    await getDb()
+      .update(gmailAccounts)
+      .set({ backfillJobId: "job-1" })
+      .where(eq(gmailAccounts.id, "acct-1"));
+    stubGmail({
+      listIds: ["old1"],
+      messages: {
+        old1: {
+          internalDate: "1700000000000",
+          raw: addressed({
+            from: SENDER,
+            to: INBOX,
+            messageId: "<old1@example.com>",
+          }),
+        },
+      },
+    });
+    const armed = await armLiveSteps({ inbox: INBOX, sender: SENDER });
+    // Enrolled a day before the reply, which only the import ever sees.
+    await getDb()
+      .update(sequenceEnrollments)
+      .set({ enrolledAt: 1_700_000_000 - 86_400 });
+    try {
+      await runBackfillChunk(
+        getDb(),
+        env as unknown as CloudflareBindings,
+        armed.ctx,
+        CFG,
+        "acct-1",
+        "job-1",
+        MAX_MESSAGES_PER_RUN,
+      );
+      const seen = await armed.observe();
+      expect(seen.stored).toHaveLength(1);
+      expect(seen.sequenceStatus).toBe("cancelled");
+      expect(seen.pushes).toBe(0);
+      expect(seen.webhooksQueued).toBe(0);
     } finally {
       armed.restore();
     }

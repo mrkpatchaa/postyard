@@ -7,6 +7,7 @@ import { sentEmails } from "../db/sent-emails.schema";
 import { createDb } from "../db/client";
 import { resolveAllowedInboxes } from "../lib/inbox-permissions";
 import { bracketedMessageId } from "../lib/message-id";
+import { queryBudgetLeft } from "../lib/query-budget";
 import { discardSentAttachments } from "../lib/sent-attachments";
 import { queuedLockReleasableSql } from "./queued-lock";
 import { applyOnSuccessStep } from "./on-success";
@@ -30,6 +31,14 @@ export const JMAP_RECOVERY_AGE_SECONDS = 15 * 60;
 export const JMAP_SUBMISSION_RETENTION_SECONDS = 7 * 24 * 60 * 60;
 const RECOVERY_BATCH = 100;
 const PRUNE_BATCH = 500;
+/** The D1 queries one interrupted submission can take: its Sent row is rebuilt. */
+const RECOVER_QUERIES = 15;
+/**
+ * The D1 queries of one user's on-success steps: about 20 for the user, their
+ * mailboxes and the `Email/set`, then up to 15 a submission.
+ */
+const ON_SUCCESS_USER_QUERIES = 20;
+const ON_SUCCESS_QUERIES = 15;
 /** Ids per IN list: D1 binds at most 100 parameters per statement. */
 const ID_CHUNK = 90;
 
@@ -129,6 +138,7 @@ export async function recoverClaimedSubmissions(
 
   let settled = 0;
   for (const submission of claimed) {
+    if (queryBudgetLeft() < RECOVER_QUERIES) break;
     try {
       const [outbox] = await db
         .select({
@@ -228,7 +238,13 @@ export async function applyPendingOnSuccess(
   }
 
   let applied = 0;
-  for (const [userId, submissionIds] of byUser) {
+  for (const [userId, owed] of byUser) {
+    // As many of the user's submissions as fit; the rest stay `pending`.
+    const fits = Math.floor(
+      (queryBudgetLeft() - ON_SUCCESS_USER_QUERIES) / ON_SUCCESS_QUERIES,
+    );
+    if (fits < 1) break;
+    const submissionIds = owed.slice(0, fits);
     try {
       const [user] = await db.select().from(users).where(eq(users.id, userId));
       if (!user) continue;
@@ -305,7 +321,10 @@ export async function pruneJmapSubmissions(
   `);
   if (rows.length === 0) return 0;
   let survivors = 0;
+  let tried = 0;
   for (const ids of chunks(rows.map((row) => row.id))) {
+    if (queryBudgetLeft() < 2) break;
+    tried += ids.length;
     const list = sql.join(
       ids.map((id) => sql`${id}`),
       sql`, `,
@@ -320,7 +339,7 @@ export async function pruneJmapSubmissions(
     `);
     survivors += left.length;
   }
-  return rows.length - survivors;
+  return tried - survivors;
 }
 
 /**

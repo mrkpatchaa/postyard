@@ -137,6 +137,11 @@ export default function MailReadingPane({
   aiFile,
 }: MailReadingPaneProps) {
   const caseInboxes = useCaseInboxes();
+  // Owner and snooze of a message of an inbox with support cases belong
+  // to its case (docs/cases.md): the case label below leads there.
+  const caseOwned =
+    selectedMessage !== null &&
+    caseInboxes.has(selectedMessage.inbox.toLowerCase());
   const [replyOpen, setReplyOpen] = useState(false);
   const [replyComposerKey, setReplyComposerKey] = useState(0);
   const [customSnoozeOpen, setCustomSnoozeOpen] = useState(false);
@@ -291,45 +296,49 @@ export default function MailReadingPane({
                     {selectedMessage.state.trashedAt ? "Restore" : "Trash"}
                   </button>
 
-                  <SnoozeMenu
-                    disabled={actionBusyRef === selectedMessage.ref}
-                    onSnooze={(until) => onSnooze(selectedMessage, until)}
-                    onCustom={openCustomSnooze}
-                  />
+                  {!caseOwned && (
+                    <SnoozeMenu
+                      disabled={actionBusyRef === selectedMessage.ref}
+                      onSnooze={(until) => onSnooze(selectedMessage, until)}
+                      onCustom={openCustomSnooze}
+                    />
+                  )}
 
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <button
-                        type="button"
-                        data-testid="mail-assign-menu"
-                        disabled={actionBusyRef === selectedMessage.ref}
-                        className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
-                      >
-                        <UserRoundCheck className="h-3.5 w-3.5" />
-                        Assign
-                      </button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuItem
-                        data-testid="mail-assign-option"
-                        data-user-id=""
-                        onSelect={() => onAssign(selectedMessage, null)}
-                      >
-                        Unassign
-                      </DropdownMenuItem>
-                      {assignees.length > 0 && <DropdownMenuSeparator />}
-                      {assignees.map((user) => (
-                        <DropdownMenuItem
-                          key={user.id}
-                          data-testid="mail-assign-option"
-                          data-user-id={user.id}
-                          onSelect={() => onAssign(selectedMessage, user.id)}
+                  {!caseOwned && (
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <button
+                          type="button"
+                          data-testid="mail-assign-menu"
+                          disabled={actionBusyRef === selectedMessage.ref}
+                          className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
                         >
-                          {user.name || user.email}
+                          <UserRoundCheck className="h-3.5 w-3.5" />
+                          Assign
+                        </button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        <DropdownMenuItem
+                          data-testid="mail-assign-option"
+                          data-user-id=""
+                          onSelect={() => onAssign(selectedMessage, null)}
+                        >
+                          Unassign
                         </DropdownMenuItem>
-                      ))}
-                    </DropdownMenuContent>
-                  </DropdownMenu>
+                        {assignees.length > 0 && <DropdownMenuSeparator />}
+                        {assignees.map((user) => (
+                          <DropdownMenuItem
+                            key={user.id}
+                            data-testid="mail-assign-option"
+                            data-user-id={user.id}
+                            onSelect={() => onAssign(selectedMessage, user.id)}
+                          >
+                            {user.name || user.email}
+                          </DropdownMenuItem>
+                        ))}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  )}
 
                   {mailboxes.length > 0 && (
                     <DropdownMenu>

@@ -23,6 +23,7 @@ import { recordCopyMessageIds } from "./delivery/message-ids";
 import { isDemoMode } from "./is-dev";
 import { completeEnrollmentIfDone } from "./enrollment-completion";
 import { recordSendWebhook } from "./webhook-delivery";
+import { queryBudgetLeft } from "./query-budget";
 
 /**
  * Total provider attempts before a transient failure becomes terminal.
@@ -40,6 +41,30 @@ export const MAX_OUTBOX_ATTEMPTS = 24;
 
 /** Caps one cron tick's work; anything beyond drains on subsequent ticks. */
 const OUTBOX_BATCH_LIMIT = 200;
+
+/**
+ * The D1 queries one attempt can take: the claim, the frozen JMAP content or
+ * the sender's name and the files, the suppression check, the pause, the
+ * copies' ids, the outcome on two rows and the webhook. A sequence step adds
+ * its own update and the check that ends the enrollment, and marketing mail
+ * looks up every Cc.
+ */
+const ATTEMPT_QUERIES = 12;
+const SEQUENCE_STEP_QUERIES = 4;
+
+function attemptQueries(row: {
+  sequenceEmailId: string | null;
+  transactional: number;
+  cc: string | null;
+}): number {
+  const copies =
+    row.transactional !== 1 && row.cc
+      ? (JSON.parse(row.cc) as CcRecipient[]).length
+      : 0;
+  return (
+    ATTEMPT_QUERIES + (row.sequenceEmailId ? SEQUENCE_STEP_QUERIES : 0) + copies
+  );
+}
 
 export type OutboxOutcome = "sent" | "suppressed" | "retrying" | "failed";
 
@@ -355,8 +380,15 @@ export async function processOutbox(env: CloudflareBindings): Promise<void> {
   const sender = createEmailSender(env);
   const now = Math.floor(Date.now() / 1000);
 
+  // Due longest first. A row that fails again is due from then on, so it goes
+  // behind the ones a short run did not get to.
   const due = await db
-    .select({ id: outboxEmails.id })
+    .select({
+      id: outboxEmails.id,
+      sequenceEmailId: outboxEmails.sequenceEmailId,
+      transactional: outboxEmails.transactional,
+      cc: outboxEmails.cc,
+    })
     .from(outboxEmails)
     .where(
       and(
@@ -364,12 +396,14 @@ export async function processOutbox(env: CloudflareBindings): Promise<void> {
         lte(outboxEmails.nextRetryAt, now),
       ),
     )
+    .orderBy(outboxEmails.nextRetryAt)
     .limit(OUTBOX_BATCH_LIMIT);
   if (due.length === 0) return;
 
   let claimed = 0;
   for (const row of due) {
     try {
+      if (queryBudgetLeft() < attemptQueries(row)) break;
       const result = await attemptOutboxRow(db, env, sender, row.id);
       if (result !== null) claimed++;
     } catch (err) {

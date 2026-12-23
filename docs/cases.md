@@ -35,7 +35,8 @@ Cases are worked on the **Cases** page of the web app, or through the API
 - In the Mail page a message in a case carries a **Case** label with its
   status, which opens the case. Received mail of a cases inbox that is in no
   case offers **Start a case** instead. For such an inbox the Assigned and
-  Snoozed folders are not listed: owner and snooze belong to the case.
+  Snoozed folders are not listed, and a message offers neither Assign nor
+  Snooze: owner and snooze belong to the case.
 
 ## Turning cases on and off
 
@@ -134,7 +135,13 @@ decision. The hourly job decides what a crash left behind, about 25 messages
 a run, oldest first, and logs each message it puts in a case. Mail the
 inbox's junk policy would have filed, and could not, is not junk: it gets
 its case like any other. A rule's `assign` or `snooze` that ran while a
-message had no case yet is not applied when it gets one.
+message had no case yet is not lost. If the case is decided right after the
+rules, it gets them at once, as it would from the rule. Otherwise they are
+kept with that note and go to the case the hourly job opens for the message:
+the owner if they can still open the inbox, the snooze if its time has not
+passed. The case's history shows both as the rule's. A message the hourly
+job joins to an existing case brings neither, and neither does one that was
+filed as junk in between.
 
 A message that answers one still waiting for its case is not decided first:
 the waiting one gets its case, then the answer joins it. Mail joins the case

@@ -15,7 +15,7 @@ import {
 } from "./lib/inbound/store-received";
 import { splitSubaddress } from "./lib/inbound/subaddress";
 import { isBlocked } from "./lib/blocklist";
-import { cancelSequencesForPerson } from "./lib/cancel-sequence";
+import { stopSequencesAnsweredBy } from "./lib/cancel-sequence";
 import {
   MAX_ADMIN_FANOUT,
   computeFanoutTargets,
@@ -31,6 +31,7 @@ import { citedIdsOf } from "./lib/messages/thread-key";
 import {
   isAutoResponse,
   oweCase,
+  oweCaseWithWish,
   recordCaseInbound,
 } from "./lib/cases/inbound";
 import { setSystemSpamState } from "./lib/messages/state";
@@ -42,6 +43,8 @@ import {
   runMatchedRules,
   filesAsJunk,
   selectMatchingRules,
+  applyCaseWish,
+  type CaseWish,
   type MatchedRule,
 } from "./lib/rules/evaluate";
 import type { RuleMessage } from "./lib/rules/match";
@@ -88,16 +91,21 @@ export type IngestOptions = {
   /**
    * Set when importing old mail (the Gmail backfill). The message is stored
    * already read, at its own `receivedAt`, and NONE of the live side effects
-   * run: no push notification, no webhook, no forward, no sequence
-   * cancellation. Replaying a year of those would page the team for
-   * mail they have already handled, re-forward it all, and stop sequences
-   * because of a reply someone sent weeks before they were enrolled.
+   * run: no push notification, no webhook, no forward. Replaying a year of
+   * those would page the team for mail they have already handled and
+   * re-forward it all.
    *
    * Stored the way the mail importer stores history (`source: "import"`):
    * no spam scoring, rules, suggested reply, conversation wake, audit,
-   * realtime, push, webhook, forward or sequence cancellation.
+   * realtime, push, webhook or forward. A sequence is still stopped, but
+   * only one that was running when the message was received: a reply
+   * someone sent weeks before they were enrolled says nothing about it.
    */
-  historical?: { receivedAt: number };
+  historical?: {
+    receivedAt: number;
+    /** False when the source gave no time and `receivedAt` is now. */
+    dated?: boolean;
+  };
   /**
    * For live mail a mailbox sync brings in: when it reached the mailbox,
    * which can be up to a sync interval before now. The message is still
@@ -249,6 +257,12 @@ export async function ingestParsedEmail(
       .limit(1);
     if (existing.length > 0) {
       console.log(`Duplicate email with Message-ID: ${parsed.messageId}`);
+      // An import or a mailbox's history may have stored it first, and
+      // those stop nothing for mail older than they can know about: seen
+      // again here, it stops the sequences it answers. Not in a test inbox.
+      if (inboxIdentity?.purpose !== "test") {
+        await stopSequencesAnsweredBy(db, existing[0].id);
+      }
       return { status: "duplicate", emailId: existing[0].id };
     }
   }
@@ -291,6 +305,12 @@ export async function ingestParsedEmail(
       threadingMode: inboxIdentity?.threadingMode ?? "relationship",
       ...providerIds,
     });
+    // The one live step history keeps: a reply stops the sequences that
+    // were running when it was received, and no other. Without a time of
+    // its own it would stop every sequence its sender is in today.
+    if (historical.dated !== false) {
+      await stopSequencesAnsweredBy(db, emailId);
+    }
     return { status: "stored", emailId };
   }
 
@@ -442,6 +462,7 @@ export async function ingestParsedEmail(
   if (casesOn && !autoFiledSpam && !ruleFilesJunk) await recordCase();
 
   let ruleSnoozed = false;
+  let caseWish: CaseWish | null = null;
   if (!autoFiledSpam) {
     try {
       const ruleResult = await runMatchedRules(
@@ -458,6 +479,7 @@ export async function ingestParsedEmail(
       );
       autoFiledSpam ||= ruleResult.markedSpam;
       ruleSnoozed = ruleResult.snoozed;
+      caseWish = ruleResult.caseWish;
     } catch (error) {
       console.warn("Failed to run inbound rules:", error);
     }
@@ -466,7 +488,35 @@ export async function ingestParsedEmail(
   // Once the rules ran, what is still undecided and not junk gets its
   // case: a message a rule was to file as junk and did not, or a first call
   // that failed. Junk has no case and no pending one.
-  if (casesOn && !caseDecided && !autoFiledSpam) await recordCase();
+  // The rules found no case to give an owner or a snooze to. Decided now,
+  // the case gets them at once; still undecided, they are kept with the
+  // pending row for the case the hourly repair opens. If someone else
+  // decided it in between, there is no row to keep them on: at once too.
+  if (casesOn && !caseDecided && !autoFiledSpam) {
+    await recordCase();
+    if (caseWish && (caseWish.owner || caseWish.snooze)) {
+      try {
+        const kept =
+          !caseDecided &&
+          (await oweCaseWithWish(db, emailId, now, {
+            ownerId: caseWish.owner?.userId ?? null,
+            snoozedUntil: caseWish.snooze?.until ?? null,
+          }));
+        if (!kept) {
+          await applyCaseWish(
+            db,
+            { emailId, inbox: recipientCanonical },
+            caseWish,
+          );
+        }
+      } catch (error) {
+        console.warn(
+          "Failed to keep a rule's owner or snooze for the case:",
+          error,
+        );
+      }
+    }
+  }
 
   if (
     shouldEnqueueSuggestedReply({
@@ -627,14 +677,7 @@ export async function ingestParsedEmail(
   // follow-ups. A sequence that keeps running is worth an operator's
   // attention; it is not worth discarding mail that is already on the
   // timeline.
-  try {
-    await cancelSequencesForPerson(db, actualPersonId);
-  } catch (err) {
-    console.error(
-      `Stored the message from ${fromAddressCanonical} to ${recipientCanonical}, but cancelling their sequences failed; they may keep receiving automated follow-ups:`,
-      err instanceof Error ? err.message : "unknown error",
-    );
-  }
+  await stopSequencesAnsweredBy(db, emailId);
 
   console.log(
     `Processed email from ${fromAddressCanonical} to ${recipientCanonical} (${parsed.attachments.length} attachments)`,

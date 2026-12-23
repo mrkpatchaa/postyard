@@ -4,9 +4,11 @@ import { nanoid } from "nanoid";
 import type { ParsedEmail } from "../email-parser";
 import { jsonList } from "../inbox-permissions";
 import { citedIdsOf } from "../messages/thread-key";
+import { queryBudgetLeft } from "../query-budget";
 import { filesAsJunk, loadInboundRules, matchRules } from "../rules/evaluate";
 import { scoreInbound } from "../spam/filter";
 import { batchSql } from "./batch";
+import { canOpenSql } from "./enabled";
 import { citedLinkSql, citedPendingSql } from "./match";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -310,13 +312,24 @@ export async function recordCaseInbound(
   }
 
   const caseId = nanoid();
+  // What a rule asked for this case while the message had none, read from
+  // its pending row: an owner who can still open the inbox, and a snooze
+  // that has not run out.
+  const ruleOwner = sql`(
+    SELECT q.rule_owner_id FROM case_pending q
+    WHERE q.email_id = ${emailId}
+      AND ${canOpenSql(sql`q.rule_owner_id`, sql`${inbox}`)})`;
+  const ruleSnooze = sql`(
+    SELECT q.rule_snoozed_until FROM case_pending q
+    WHERE q.email_id = ${emailId} AND q.rule_snoozed_until > ${now})`;
   return settle(caseId, true, [
     sql`
       INSERT INTO cases
         (id, inbox, status, status_changed_at, revision, last_message_at,
-         created_at, updated_at)
+         assigned_user_id, assigned_at, snoozed_until, created_at, updated_at)
       SELECT ${caseId}, ${inbox}, 'open', ${receivedAt}, 1, ${receivedAt},
-             ${now}, ${now}
+             ${ruleOwner}, CASE WHEN ${ruleOwner} IS NOT NULL THEN ${now} END,
+             ${ruleSnooze}, ${now}, ${now}
       WHERE ${owed}`,
     sql`
       INSERT INTO case_events
@@ -325,6 +338,24 @@ export async function recordCaseInbound(
       SELECT ${caseId}, 'created', 'open', 'customer', 'received', ${emailId},
              ${`created:${emailId}`}, ${now}
       WHERE ${owed}
+      ON CONFLICT (dedupe_key) DO NOTHING`,
+    // The case exists only if this call opened it, so these two write
+    // nothing on a second call.
+    sql`
+      INSERT INTO case_events
+        (case_id, type, to_value, origin, message_kind, message_id,
+         dedupe_key, created_at)
+      SELECT id, 'assigned', assigned_user_id, 'rule', 'received', ${emailId},
+             ${`assigned:${emailId}`}, ${now}
+      FROM cases WHERE id = ${caseId} AND assigned_user_id IS NOT NULL
+      ON CONFLICT (dedupe_key) DO NOTHING`,
+    sql`
+      INSERT INTO case_events
+        (case_id, type, to_value, origin, message_kind, message_id,
+         dedupe_key, created_at)
+      SELECT id, 'snoozed', CAST(snoozed_until AS TEXT), 'rule', 'received',
+             ${emailId}, ${`snoozed:${emailId}`}, ${now}
+      FROM cases WHERE id = ${caseId} AND snoozed_until IS NOT NULL
       ON CONFLICT (dedupe_key) DO NOTHING`,
     join(caseId, "customer", owed),
   ]);
@@ -375,6 +406,31 @@ export async function oweCase(
   await db.run(sql`
     INSERT INTO case_pending (email_id, created_at) VALUES (${emailId}, ${now})
     ON CONFLICT (email_id) DO NOTHING`);
+}
+
+/**
+ * The same, with what a rule asked for the case while the message had
+ * none: the owner and the snooze go to the case the message opens
+ * (`recordCaseInbound`). A message that is in a case by now gets no row:
+ * this returns false, and the caller gives the case what was asked.
+ */
+export async function oweCaseWithWish(
+  db: Db,
+  emailId: string,
+  now: number,
+  wish: { ownerId: string | null; snoozedUntil: number | null },
+): Promise<boolean> {
+  const result = await db.run(sql`
+    INSERT INTO case_pending
+      (email_id, rule_owner_id, rule_snoozed_until, created_at)
+    SELECT ${emailId}, ${wish.ownerId}, ${wish.snoozedUntil}, ${now}
+    WHERE NOT EXISTS (
+      SELECT 1 FROM case_messages
+      WHERE message_kind = 'received' AND message_id = ${emailId})
+    ON CONFLICT (email_id) DO UPDATE SET
+      rule_owner_id = excluded.rule_owner_id,
+      rule_snoozed_until = excluded.rule_snoozed_until`);
+  return (result.meta?.changes ?? 0) > 0;
 }
 
 /** Ends a message's wait for a case when none is owed. */
@@ -643,6 +699,11 @@ const REPAIR_GRACE_SECONDS = 10 * 60;
  * 1,000 D1 queries, shared by the whole cron chain.
  */
 const REPAIR_BATCH = 25;
+/**
+ * The most queries one message takes: itself and `MAX_WAITING_CHAIN` more
+ * ahead of it, each read, matched and written.
+ */
+const REPAIR_QUERIES = 20;
 
 /**
  * Decides the case of every message the inbound handler stored and did not
@@ -652,7 +713,8 @@ const REPAIR_BATCH = 25;
  * It writes none for a message the inbox's junk policy files as junk, so
  * every row here is a message that policy let through (`decidePending`).
  *
- * At most 25 a run, oldest first, where each failed attempt counts as an hour
+ * At most 25 a run (fewer when the hourly job is short of queries), oldest
+ * first, where each failed attempt counts as an hour
  * of age less: a message that keeps failing moves back and never holds up
  * the others, and one that failed once is not left behind newer mail for
  * ever. Nothing ages out: a row stays until it is decided or its message is
@@ -673,6 +735,7 @@ export async function repairMissingCases(db: Db, now: number): Promise<number> {
   for (const row of rows) {
     // Messages decided ahead of their turn count: the rest waits a run.
     if (placed.length >= REPAIR_BATCH) break;
+    if (queryBudgetLeft() < REPAIR_QUERIES) break;
     try {
       await decidePending(db, row, now, { placed });
     } catch (error) {

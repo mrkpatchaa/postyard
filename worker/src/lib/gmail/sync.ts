@@ -7,7 +7,10 @@ import { emails } from "../../db/emails.schema";
 import { sentEmails } from "../../db/sent-emails.schema";
 import { addressParser } from "postal-mime";
 import { parseRaw, type ParsedEmail } from "../email-parser";
-import { cancelSequencesForPerson } from "../cancel-sequence";
+import {
+  cancelSequencesForPerson,
+  stopSequencesAnsweredBy,
+} from "../cancel-sequence";
 import { storeSentMessage } from "../inbound/store-sent";
 import { fetchInternalDomains } from "../internal-domains";
 import { ingestParsedEmail } from "../../email-handler";
@@ -30,6 +33,12 @@ import { isAutoResponse, oweStoredMessageCase } from "../cases/inbound";
 import { caseReplyJoinSql, statusAfterSend } from "../cases/reply";
 import { isGeneratedMessageId } from "../message-id";
 import { citedIdsOf } from "../messages/thread-key";
+import {
+  SYNCED_MAILBOX_QUERIES,
+  SYNCED_MESSAGE_QUERIES,
+  queryBudgetLeft,
+  rotateByHour,
+} from "../query-budget";
 import {
   HISTORY_GAP_ERROR,
   MESSAGE_FAILED_PREFIX,
@@ -891,6 +900,9 @@ async function processMessage(
     };
     if (already.length > 0) {
       await oweCase(already[0].id);
+      // And it stops the sequences it answers, which the import that
+      // stored it could not be asked to do.
+      await stopSequencesAnsweredBy(db, already[0].id);
       continue;
     }
 
@@ -899,7 +911,7 @@ async function processMessage(
     // would write a JMAP change and re-index the message for search.
     const outcome = await ingestParsedEmail(db, parsed, env, ctx, {
       ...(historical
-        ? { historical: { receivedAt } }
+        ? { historical: { receivedAt, dated: at !== null } }
         : { arrivedAt: receivedAt }),
       gmailMessageId: messageId,
       gmailThreadId: message.threadId || null,
@@ -1040,9 +1052,10 @@ export async function syncAccount(
   cfg: GmailAuthConfig,
   /**
    * Whether this run may import inline (no `GMAIL_BACKFILL` binding). The
-   * cron gives the turn to one mailbox at a time, like the job does.
+   * cron gives the turn to one mailbox at a time, like the job does, and is
+   * told when the import really starts.
    */
-  opts: { importTurn?: boolean } = {},
+  opts: { importTurn?: boolean; onImportStart?: () => void } = {},
 ): Promise<SyncResult> {
   const prepared = await prepareAccount(db, account, env, ctx, cfg);
   if (!prepared) {
@@ -1069,8 +1082,10 @@ export async function syncAccount(
     (opts.importTurn ?? true) &&
     account.backfillCompletedAt === null &&
     result.failed === 0 &&
-    remaining > 0
+    remaining > 0 &&
+    queryBudgetLeft() >= SYNCED_MESSAGE_QUERIES
   ) {
+    opts.onImportStart?.();
     const backfill = await backfillAccount(
       db,
       account,
@@ -1191,7 +1206,7 @@ async function syncHistory(
    * only safe place to leave the cursor after a full drain.
    */
   let firstPageHistoryId: string | null = null;
-  /** True once we stopped early at MAX_MESSAGES_PER_RUN, mid-history. */
+  /** True once we stopped early, mid-history: the message cap or the query budget. */
   let truncated = false;
   /** True once Gmail has no further history pages for this cursor. */
   let exhausted = false;
@@ -1239,15 +1254,17 @@ async function syncHistory(
       // Records are processed whole, never partially. Advancing the cursor to
       // a record we only half-processed would skip its remaining messages
       // permanently, which is the exact loss this cursor design exists to
-      // prevent. So the cap is checked at record boundaries only.
+      // prevent. So the cap and the D1 query budget are checked at record
+      // boundaries only.
       //
       // The `lastCompleteRecordId` guard means a single record larger than
-      // the cap is still processed in full, slightly over budget: refusing it
+      // either is still processed in full, slightly over budget: refusing it
       // would leave the cursor unable to advance past that record, ever.
       if (
         lastCompleteRecordId !== null &&
-        ingested + mirrored + skipped + record.messageIds.length >
-          MAX_MESSAGES_PER_RUN
+        (ingested + mirrored + skipped + record.messageIds.length >
+          MAX_MESSAGES_PER_RUN ||
+          queryBudgetLeft() < record.messageIds.length * SYNCED_MESSAGE_QUERIES)
       ) {
         truncated = true;
         break;
@@ -1321,10 +1338,10 @@ async function syncHistory(
   // while we paginated, so the last page's value can sit above records we
   // were never shown; the first page's cannot.
   //
-  // A run cut short by the cap advances only to the last record it processed
-  // IN FULL. `startHistoryId` is exclusive ("returns history records AFTER
-  // the specified startHistoryId"), so the next run resumes at the very next
-  // record. Using the page-level historyId here would jump past everything
+  // A run cut short by the cap or the query budget advances only to the last
+  // record it processed IN FULL. `startHistoryId` is exclusive ("returns
+  // history records AFTER the specified startHistoryId"), so the next run
+  // resumes at the very next record. Using the page-level historyId here would jump past everything
   // unprocessed; using a message's own `historyId` would be worse still,
   // since Gmail defines that as the last record to MODIFY the message and a
   // later read or label can sort it past mail this run never saw.
@@ -1340,7 +1357,7 @@ async function syncHistory(
   } else if (truncated && lastCompleteRecordId) {
     patch.historyId = lastCompleteRecordId;
     console.warn(
-      `Gmail sync for ${account.emailAddress} hit the ${MAX_MESSAGES_PER_RUN}-message cap; resuming after history record ${lastCompleteRecordId} on the next run.`,
+      `Gmail sync for ${account.emailAddress} hit the ${MAX_MESSAGES_PER_RUN}-message cap or the query budget; resuming after history record ${lastCompleteRecordId} on the next run.`,
     );
   }
 
@@ -1354,8 +1371,8 @@ async function syncHistory(
 
 /**
  * Cron entry point. Isolates each account: one failing mailbox must never
- * stop the others, so every account runs under Promise.allSettled and its
- * rejection is logged rather than propagated.
+ * stop the others, so every account runs under its own Promise.allSettled and
+ * its rejection is logged rather than propagated.
  */
 /**
  * The Google OAuth app and encryption secrets, or null when Gmail is not
@@ -1385,7 +1402,10 @@ export async function syncAllGmailAccounts(
   const cfg = await gmailAuthConfig(db, env);
   if (!cfg) return { importTaken: false };
 
-  const accounts = await db.select().from(gmailAccounts);
+  const accounts = await db
+    .select()
+    .from(gmailAccounts)
+    .orderBy(gmailAccounts.createdAt, gmailAccounts.id);
   if (accounts.length === 0) return { importTaken: false };
 
   // Without the job, the import runs inline — but still for one mailbox at
@@ -1398,15 +1418,29 @@ export async function syncAllGmailAccounts(
         a.createdAt - b.createdAt,
     )[0]?.id;
 
-  const results = await Promise.allSettled(
-    accounts.map((account) =>
+  // One after another: side by side they would each see the same queries left
+  // and overrun them together. Another one goes first each hour, so that each
+  // gets its turn, whether or not the ones before it sync.
+  let importTaken = false;
+  const turns = rotateByHour(accounts, nowSeconds());
+  for (const [i, account] of turns.entries()) {
+    if (queryBudgetLeft() < SYNCED_MAILBOX_QUERIES) {
+      console.warn(
+        `Gmail sync left ${turns.length - i} mailbox(es) for a later run: query budget.`,
+      );
+      break;
+    }
+    const [result] = await Promise.allSettled([
       syncAccount(db, account, env, ctx, cfg, {
         importTurn: account.id === importTurn,
+        onImportStart: () => {
+          importTaken = true;
+        },
       }),
-    ),
-  );
+    ]);
 
-  for (const [i, result] of results.entries()) {
+    // Recorded before the next mailbox starts, so that the queries it takes
+    // count in the check above.
     if (result.status === "rejected") {
       // The message only, never the error object: a D1 error carries its
       // bound query parameters, which on this path include the access token.
@@ -1414,19 +1448,13 @@ export async function syncAllGmailAccounts(
         result.reason instanceof Error
           ? result.reason.message
           : "unknown error";
-      console.error(
-        `Gmail sync failed for ${accounts[i].emailAddress}: ${reason}`,
-      );
+      console.error(`Gmail sync failed for ${account.emailAddress}: ${reason}`);
       // And on the row, or the failure exists only in cron output. `lastError`
       // is the one field the admin UI reads for trouble, and nothing there has
       // a staleness threshold — so without this a mailbox that has failed
       // every hour for a week renders as "Synced 7 days ago" with no
       // Reconnect offered, and the only symptom is mail not arriving.
-      await recordSyncFailure(
-        db,
-        accounts[i].id,
-        syncFailureCode(result.reason),
-      );
+      await recordSyncFailure(db, account.id, syncFailureCode(result.reason));
       continue;
     }
 
@@ -1439,7 +1467,7 @@ export async function syncAllGmailAccounts(
     // all"; this means "it synced, but some messages did not make it".
     if (result.value.failed > 0) {
       console.error(
-        `Gmail sync failed to ingest ${result.value.failed} message(s) for ${accounts[i].emailAddress}`,
+        `Gmail sync failed to ingest ${result.value.failed} message(s) for ${account.emailAddress}`,
       );
     }
 
@@ -1450,12 +1478,12 @@ export async function syncAllGmailAccounts(
     // output in real time, not just to someone later querying the account.
     if (result.value.reseeded) {
       console.warn(
-        `Gmail sync re-seeded the history cursor for ${accounts[i].emailAddress} after an expired cursor; mail in the gap was not synced.`,
+        `Gmail sync re-seeded the history cursor for ${account.emailAddress} after an expired cursor; mail in the gap was not synced.`,
       );
     }
   }
 
   // Tells the Outlook sync whether the inline import's single turn is
   // already spent this tick (only meaningful without the import job).
-  return { importTaken: !hasBackfillJob(env) && importTurn !== undefined };
+  return { importTaken };
 }

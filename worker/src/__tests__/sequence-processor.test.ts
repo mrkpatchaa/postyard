@@ -7,6 +7,7 @@ import {
   createTestPerson,
   createTestTemplate,
   getDb,
+  withQueryBudget,
 } from "./helpers";
 import { sequences } from "../db/sequences.schema";
 import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
@@ -20,6 +21,7 @@ import {
   processSequenceEmail,
 } from "../lib/sequence-processor";
 import type { EmailSender, SendEmailParams } from "../lib/email-sender";
+import { captureQueue } from "./webhook-fixtures";
 
 describe("sequence processor - handleScheduled", () => {
   beforeAll(async () => {
@@ -124,6 +126,68 @@ describe("sequence processor - handleScheduled", () => {
       .where(eq(sequenceEmails.id, "se-1"))
       .limit(1);
     expect(emailRow[0].status).toBe("pending");
+  });
+
+  it("queues what the query budget allows, and the rest at the next run", async () => {
+    const db = getDb();
+    const now = Math.floor(Date.now() / 1000);
+    await createTestPerson({ id: "s1", email: "a@test.com" });
+    await db.insert(sequences).values({
+      id: "seq-1",
+      name: "Test",
+      steps: "[]",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(sequenceEnrollments).values({
+      id: "enr-1",
+      sequenceId: "seq-1",
+      personId: "s1",
+      status: "active",
+      variables: "{}",
+      fromAddress: "test@test.com",
+      enrolledAt: now,
+    });
+    const steps = Array.from({ length: 200 }, (_, i) =>
+      db.insert(sequenceEmails).values({
+        id: `se-${i}`,
+        enrollmentId: "enr-1",
+        stepOrder: i,
+        templateSlug: "welcome",
+        scheduledAt: now - 1000 + i,
+        status: "pending",
+      }),
+    );
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await db.batch(steps as any);
+    const pending = async () =>
+      (await db.select().from(sequenceEmails)).filter(
+        (row) => row.status === "pending",
+      );
+
+    const queue = captureQueue();
+    try {
+      // The read, and one chunk of 25.
+      const { used } = await withQueryBudget(3, handleScheduled);
+      expect(used).toBe(2);
+      expect(queue.sent).toHaveLength(25);
+      const left = await pending();
+      expect(left).toHaveLength(175);
+      // Those due longest went first.
+      expect(Math.min(...left.map((row) => row.scheduledAt))).toBe(
+        now - 1000 + 25,
+      );
+
+      await withQueryBudget(100, handleScheduled);
+      expect(await pending()).toHaveLength(0);
+      const ids = queue.sent.map(
+        (body) => (body as { sequenceEmailId: string }).sequenceEmailId,
+      );
+      expect(ids).toHaveLength(200);
+      expect(new Set(ids).size).toBe(200);
+    } finally {
+      queue.restore();
+    }
   });
 
   it("does nothing when no pending emails", async () => {

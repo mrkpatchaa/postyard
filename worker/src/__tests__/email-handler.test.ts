@@ -867,7 +867,7 @@ describe("ingestParsedEmail — steps after storage", () => {
       createdAt: now,
       updatedAt: now,
     });
-    async function enroll(id: string) {
+    async function enroll(id: string, enrolledAt = now) {
       await db.insert(sequenceEnrollments).values({
         id,
         sequenceId: "seq-1",
@@ -875,7 +875,7 @@ describe("ingestParsedEmail — steps after storage", () => {
         status: "active",
         variables: "{}",
         fromAddress: INBOX,
-        enrolledAt: now,
+        enrolledAt,
       });
       await db.insert(sequenceEmails).values({
         id: `${id}-step-1`,
@@ -1004,11 +1004,15 @@ describe("ingestParsedEmail — steps after storage", () => {
 
       // A redelivery is a duplicate: a sequence enrolled since stays active,
       // nothing is queued or pushed.
-      await enroll("enr-2");
+      // One that was running when the message came and is still active (the
+      // message was stored by an import, or its stop failed) is stopped now.
+      await enroll("enr-2", now + 600);
+      await enroll("enr-3", now - 600);
       const duplicate = await ingest("hello", "<stored@example.com>");
       expect(duplicate.outcome).toEqual({ status: "duplicate", emailId });
       expect(duplicate.registered).toBe(0);
       expect(await statusOf("enr-2")).toEqual(["active", "pending"]);
+      expect(await statusOf("enr-3")).toEqual(["cancelled", "cancelled"]);
       expect(queued).toHaveLength(1);
       expect(pushedTo).toHaveLength(1);
       expect(await db.select().from(emails)).toHaveLength(1);

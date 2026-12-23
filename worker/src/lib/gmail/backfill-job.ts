@@ -7,6 +7,7 @@ import { gmailAccounts } from "../../db/gmail-accounts.schema";
 import { outlookAccounts } from "../../db/outlook-accounts.schema";
 import { outlookAuthConfig } from "../outlook/token";
 import { runOutlookBackfillChunk } from "../outlook/sync";
+import { createQueryBudget } from "../query-budget";
 import { NO_PERSONAL_INBOX_ERROR } from "./error-codes";
 import {
   gmailAuthConfig,
@@ -49,6 +50,12 @@ import {
 
 /** Messages per step: small enough that one step is cheap to retry. */
 export const CHUNK_SIZE = 25;
+
+/**
+ * D1 queries one chunk may use, of the 1,000 an invocation has. A chunk that
+ * reaches it saves its place, and the next chunk goes on from there.
+ */
+const CHUNK_QUERIES = 950;
 
 /** Steps before handing off to a fresh instance: 250 messages per instance. */
 export const CHUNKS_PER_JOB = 10;
@@ -123,6 +130,43 @@ export async function runBackfillJob(
   },
   provider: ImportProvider = "google",
 ) {
+  /** One chunk, on the bindings whose queries are counted. */
+  const runChunk = async (
+    env: CloudflareBindings,
+  ): Promise<BackfillChunkResult> => {
+    const db = drizzle(env.DB, { schema });
+    // Read per chunk, inside the step: an admin can change the provider
+    // settings while a job runs.
+    if (provider === "microsoft") {
+      const cfg = await outlookAuthConfig(db, env);
+      if (!cfg) {
+        return { status: "stopped", handled: 0, reason: "not_configured" };
+      }
+      return runOutlookBackfillChunk(
+        db,
+        env,
+        ctx,
+        cfg,
+        accountId,
+        jobId,
+        sizes.chunkSize,
+      );
+    }
+    const cfg = await gmailAuthConfig(db, env);
+    if (!cfg) {
+      return { status: "stopped", handled: 0, reason: "not_configured" };
+    }
+    return runBackfillChunk(
+      db,
+      env,
+      ctx,
+      cfg,
+      accountId,
+      jobId,
+      sizes.chunkSize,
+    );
+  };
+
   for (let i = 0; i < sizes.chunksPerJob; i++) {
     // A throw — Gmail down, a token refresh failing — is retried by the
     // step. It resumes from the last saved point; anything the failed
@@ -134,36 +178,11 @@ export async function runBackfillJob(
         timeout: "10 minutes",
       },
       async (): Promise<BackfillChunkResult> => {
-        const db = drizzle(env.DB, { schema });
-        // Read per chunk, inside the step: an admin can change the provider
-        // settings while a job runs.
-        if (provider === "microsoft") {
-          const cfg = await outlookAuthConfig(db, env);
-          if (!cfg) {
-            return { status: "stopped", handled: 0, reason: "not_configured" };
-          }
-          return runOutlookBackfillChunk(
-            db,
-            env,
-            ctx,
-            cfg,
-            accountId,
-            jobId,
-            sizes.chunkSize,
-          );
-        }
-        const cfg = await gmailAuthConfig(db, env);
-        if (!cfg) {
-          return { status: "stopped", handled: 0, reason: "not_configured" };
-        }
-        return runBackfillChunk(
-          db,
-          env,
-          ctx,
-          cfg,
-          accountId,
-          jobId,
-          sizes.chunkSize,
+        const budget = createQueryBudget(env, CHUNK_QUERIES);
+        return budget.runStep(
+          "mailbox import",
+          { max: CHUNK_QUERIES, min: 0 },
+          () => runChunk(budget.env),
         );
       },
     );

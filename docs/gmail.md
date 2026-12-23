@@ -283,9 +283,10 @@ Every newly connected mailbox, and every reconnected one, imports its last
   back, so the last few weeks are on the timeline first and the older
   history fills in behind them;
 - **is quiet**: imported mail is stored as already read, at the time Gmail
-  received it, and fires no push notification, webhook or forward, and
-  cancels no sequence. Sent mail from the window is mirrored onto timelines
-  the same way;
+  received it, and fires no push notification, webhook or forward. A
+  customer's reply in it stops only the sequences that were running when
+  it was received. Sent mail from the window is mirrored onto timelines
+  the same way, and stops none;
 - **covers a fixed window**, pinned when it starts, so mail arriving during
   the import belongs to the live sync. A message both of them see is stored
   once;

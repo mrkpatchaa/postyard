@@ -151,6 +151,8 @@ function reopenCasesOutOfJunk(emailIds: string[], now: number): SQL[] {
  * answer, before it.
  *
  * Older mail and imported mail get no case this way: a teammate starts one.
+ * What a rule asked for the case before the message was filed as junk is
+ * dropped.
  */
 function oweCasesOutOfJunk(emailIds: string[], now: number): SQL {
   return sql`
@@ -166,7 +168,10 @@ function oweCasesOutOfJunk(emailIds: string[], now: number): SQL {
       AND NOT EXISTS (
         SELECT 1 FROM case_messages cm
         WHERE cm.message_kind = 'received' AND cm.message_id = e.id)
-    ON CONFLICT (email_id) DO UPDATE SET created_at = case_pending.created_at
+    ON CONFLICT (email_id) DO UPDATE SET
+      created_at = case_pending.created_at,
+      rule_owner_id = NULL,
+      rule_snoozed_until = NULL
     RETURNING email_id AS id`;
 }
 

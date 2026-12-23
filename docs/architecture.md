@@ -94,6 +94,16 @@ The `NotificationsHub` Durable Object is keyed per user (`idFromName(userId)`). 
 
 The `MailAgent` Durable Object holds one [native mail agent](agent.md) session per instance (`u-<userId>-s-<sessionId>`), with its chat transcript in the object's SQLite storage.
 
+## The hourly job
+
+One cron run does everything that is due: it sends mail, repairs what a crash left, prunes, and syncs the Gmail and Outlook mailboxes. D1 allows 1,000 queries per run (a batch counts as one), so the run counts its own (`worker/src/lib/query-budget.ts`) and plans for 950:
+
+- **What people wait on goes first**: sequence emails, the outbox, delayed JMAP sends, newsletters, then missing support cases. Each has its own share of 620 queries, so a busy one does not hold up the next. Backups come next, then pruning and cleanup, starting with another task each hour, so that the same ones are not always cut. All of it together stays within 700.
+- **Mailbox syncs keep at least 250**, and get whatever the rest did not use. With both a Gmail and an Outlook mailbox connected, Gmail may use half. Mailboxes are synced one after another, starting with another one each hour, so a mailbox that keeps failing does not hold up the others. A Gmail history record is read whole or left for the next run, and a busy Outlook Inbox leaves a share to Sent Items.
+- **Each step has a ceiling.** A long step stops between two items when it reaches it, and a step with too few queries left is skipped and logged: `[cron] <step> skipped: query budget`. Nothing is lost: the next run goes on with the work.
+
+In a busy hour that means about 1,100 sequence emails, about 25 outbox retries, or fewer than 50 messages for a mailbox. A backlog drains over the following hours. The one-year mailbox import runs outside this job and counts its queries the same way, per step.
+
 ---
 
 **See also:** [Email providers](email-providers.md) · [Local development](development.md) · [AGENTS.md](../AGENTS.md) for the code-layer conventions

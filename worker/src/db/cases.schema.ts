@@ -183,5 +183,13 @@ export const casePending = sqliteTable("case_pending", {
     .references(() => emails.id, { onDelete: "cascade" }),
   /** Repair attempts that failed; each moves the message back in the queue. */
   tries: integer("tries").notNull().default(0),
+  /**
+   * What a rule asked for the message's case while it had none: its owner
+   * and its snooze. Given to the case this message opens. The owner is a
+   * user's id, without a foreign key: it is checked when it is used, and a
+   * user deleted in between gets nothing.
+   */
+  ruleOwnerId: text("rule_owner_id"),
+  ruleSnoozedUntil: integer("rule_snoozed_until"),
   createdAt: integer("created_at").notNull(),
 });

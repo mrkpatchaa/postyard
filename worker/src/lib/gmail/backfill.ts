@@ -3,6 +3,7 @@ import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { schema } from "../../db/schema";
 import { gmailAccounts } from "../../db/gmail-accounts.schema";
 import { listMessages } from "./api";
+import { SYNCED_MESSAGE_QUERIES, queryBudgetLeft } from "../query-budget";
 import { MESSAGE_FAILED_PREFIX } from "./error-codes";
 import type { GmailAccountRow, HandleMessage } from "./sync";
 
@@ -22,8 +23,8 @@ export const BACKFILL_PAGE_SIZE = 100;
  * starts at the head), which leaves every existing conversation without its
  * past. This walks `messages.list` over a fixed window and feeds each message
  * through the same handler as live mail, in its historical mode: stored read,
- * at its own time, with no notifications, webhooks, forwards or sequence
- * cancellations.
+ * at its own time, with no notifications, webhooks or forwards. A reply in
+ * it stops only the sequences that were running when it was received.
  *
  * THE WINDOW IS PINNED on the first run (`backfillUntil`, `backfillSince`), so
  * pages stay stable across ticks: new mail falls outside `before:` and cannot
@@ -90,7 +91,7 @@ export async function backfillAccount(
     });
 
     while (offset < page.ids.length) {
-      if (handled >= budget) {
+      if (handled >= budget || queryBudgetLeft() < SYNCED_MESSAGE_QUERIES) {
         await save({});
         return { handled, failed: 0, done: false };
       }
