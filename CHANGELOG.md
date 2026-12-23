@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-23
+
+### Upgrading
+
+- `npx postyard@latest upgrade` applies the new migration and deploys. If you deploy from a clone, apply migration `0102` with `yarn db:migrate:prod` **before** deploying: without its table, saved replies cannot be loaded or written. `wrangler.jsonc` needs no change.
+
 ### Added
 
 - **Saved replies.** Type `/` in a reply, a new message or the chat box to insert a short answer at the cursor, with the customer's name filled in; a **Saved replies** button opens the same list. Write them under **Templates → Saved replies**, for one inbox or (admins) for everyone, with `{{first_name|there}}`, `{{name|…}}`, `{{email|…}}` and `{{my_name}}`. The API is `/api/saved-replies`, and `GET /api/people/name?email=` gives the name of the person with exactly that address, from the caller's inboxes. Migration `0102` adds the `saved_replies` table: apply it with `yarn db:migrate:prod` before deploying. See [docs/saved-replies.md](docs/saved-replies.md).
@@ -889,7 +895,8 @@ and admin tooling all changed; the data model is unchanged.
 - Demo deploy mode (`deploy:demo`) for DB-only demo instances.
 - Project scaffolding: Vite build, Vitest tests, Prettier, Husky + lint-staged, TypeScript strict mode.
 
-[Unreleased]: https://github.com/mrkpatchaa/postyard/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/mrkpatchaa/postyard/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/mrkpatchaa/postyard/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/mrkpatchaa/postyard/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/mrkpatchaa/postyard/releases/tag/v1.0.0
 [0.10.0]: https://github.com/choyiny/saasmail/compare/v0.9.0...v0.10.0
