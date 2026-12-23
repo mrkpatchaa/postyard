@@ -7,9 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Saved replies.** Type `/` in a reply, a new message or the chat box to insert a short answer at the cursor, with the customer's name filled in; a **Saved replies** button opens the same list. Write them under **Templates → Saved replies**, for one inbox or (admins) for everyone, with `{{first_name|there}}`, `{{name|…}}`, `{{email|…}}` and `{{my_name}}`. The API is `/api/saved-replies`, and `GET /api/people/name?email=` gives the name of the person with exactly that address, from the caller's inboxes. Migration `0102` adds the `saved_replies` table: apply it with `yarn db:migrate:prod` before deploying. See [docs/saved-replies.md](docs/saved-replies.md).
+
+### Changed
+
+- The message box of a new mail in the Outlook layout says "Write your message" instead of "Type / to insert files and more", which nothing did.
+
 ### Fixed
 
-- **Typing in a block template or campaign.** In text that was already there, typed characters and Enter could be lost, because two copies of the editor's `prosemirror-model` library were installed. There is one now.
+- **Typing in the message editors.** Enter did nothing in replies and new messages, and in a block template or campaign typed characters could be lost as well, because two copies of the editor's `prosemirror-model` library were installed. There is one now.
 
 ## [1.1.0] - 2026-12-23
 

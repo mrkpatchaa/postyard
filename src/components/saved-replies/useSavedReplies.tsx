@@ -35,6 +35,8 @@ export interface SavedReplies {
   failed: boolean;
   setListOpen: (open: boolean) => void;
   insert: (reply: SavedReply) => void;
+  /** The reply as it would go in now. */
+  textOf: (reply: SavedReply) => string;
 }
 
 /**
@@ -124,14 +126,16 @@ export function useSavedReplies(target: SavedRepliesTarget): SavedReplies {
     setSlash(null);
   }, []);
 
-  function put(reply: SavedReply, length: number) {
-    const text = fillSavedReply(reply.body, {
+  const textOf = (reply: SavedReply) =>
+    fillSavedReply(reply.body, {
       name:
         usableName(givenName) ?? (found?.email === email ? found.name : null),
       email: email || null,
       myName: session?.user?.name?.trim() || target.inboxName?.trim() || inbox,
     });
-    boxRef.current?.insert(text, length);
+
+  function put(reply: SavedReply, length: number) {
+    boxRef.current?.insert(textOf(reply), length);
     setSlash(null);
   }
 
@@ -152,6 +156,7 @@ export function useSavedReplies(target: SavedRepliesTarget): SavedReplies {
           replies={matches}
           box={boxRef.current}
           length={slash.length}
+          textOf={textOf}
           onChoose={(reply) => put(reply, slash.length)}
           onDismiss={dismiss}
         />
@@ -160,5 +165,6 @@ export function useSavedReplies(target: SavedRepliesTarget): SavedReplies {
     failed: current !== null && current.replies === null,
     setListOpen,
     insert: (reply) => put(reply, 0),
+    textOf,
   };
 }

@@ -448,6 +448,7 @@ export function InlineComposer({
             replies={savedReplies}
             className="gm-icon-btn gm-sm"
             iconSize={18}
+            align="start"
           />
           <div className="flex-1" />
           <button

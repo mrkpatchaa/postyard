@@ -77,8 +77,7 @@ test.describe.serial("saved replies", () => {
     await box.click();
     await page.keyboard.type("Hello. /refund");
     const menu = page.getByRole("listbox", { name: "Saved replies" });
-    await expect(menu).toBeVisible();
-    await page.keyboard.press("Tab");
+    await menu.getByRole("option", { name: /Refund steps/ }).click();
     await expect(box).toHaveValue(
       "Hello. Hi Alice,\n\nYour refund takes 5 days.",
     );

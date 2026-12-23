@@ -378,7 +378,11 @@ export default function ComposeForm({
             </>
           }
         />
-        <SavedRepliesButton replies={savedReplies} className="ol-btn-subtle" />
+        <SavedRepliesButton
+          replies={savedReplies}
+          className="ol-btn-subtle"
+          align="start"
+        />
         <button type="button" className="ol-btn-subtle" onClick={discard}>
           <Trash2 size={16} aria-hidden />
           Discard

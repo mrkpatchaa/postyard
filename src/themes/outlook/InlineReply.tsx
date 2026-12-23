@@ -418,7 +418,11 @@ export default function InlineReply({
             </>
           }
         />
-        <SavedRepliesButton replies={savedReplies} className="ol-btn-subtle" />
+        <SavedRepliesButton
+          replies={savedReplies}
+          className="ol-btn-subtle"
+          align="start"
+        />
       </div>
     </div>
   );

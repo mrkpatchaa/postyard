@@ -8,8 +8,8 @@ const WIDTH = 340;
 const MAX_HEIGHT = 264;
 const MARGIN = 8;
 
-/** Below the `/`, or above it when there is more room there. */
-function placeAt(anchor: Anchor): React.CSSProperties {
+/** Below the `/`, or above it when it only fits there. */
+function placeAt(anchor: Anchor, height: number): React.CSSProperties {
   // The visual viewport: on a phone, what the keyboard leaves visible.
   const viewport = window.visualViewport;
   const top = viewport?.offsetTop ?? 0;
@@ -17,7 +17,7 @@ function placeAt(anchor: Anchor): React.CSSProperties {
   const width = Math.min(WIDTH, window.innerWidth - 2 * MARGIN);
   const below = bottom - anchor.bottom - 2 * MARGIN;
   const above = anchor.top - top - 2 * MARGIN;
-  const down = below >= MAX_HEIGHT || below >= above;
+  const down = below >= Math.min(height, MAX_HEIGHT) || below >= above;
   return {
     width,
     left: Math.max(
@@ -32,7 +32,14 @@ function placeAt(anchor: Anchor): React.CSSProperties {
 }
 
 /** One reply in the `/` menu and in the button's list. */
-export function SavedReplyRow({ reply }: { reply: SavedReply }) {
+export function SavedReplyRow({
+  reply,
+  text,
+}: {
+  reply: SavedReply;
+  /** What would go in, with the variables filled. */
+  text: string;
+}) {
   return (
     <span className="flex min-w-0 flex-1 flex-col text-left">
       <span className="flex items-baseline gap-3">
@@ -43,7 +50,7 @@ export function SavedReplyRow({ reply }: { reply: SavedReply }) {
           {reply.inbox ?? "Everyone"}
         </span>
       </span>
-      <span className="truncate text-xs text-text-secondary">{reply.body}</span>
+      <span className="truncate text-xs text-text-secondary">{text}</span>
     </span>
   );
 }
@@ -56,22 +63,26 @@ export default function SavedReplyMenu({
   replies,
   box,
   length,
+  textOf,
   onChoose,
   onDismiss,
 }: {
   replies: SavedReply[];
   box: ReplyBox;
   length: number;
+  textOf: (reply: SavedReply) => string;
   onChoose: (reply: SavedReply) => void;
   onDismiss: () => void;
 }) {
   const [active, setActive] = useState(0);
   const index = Math.min(active, replies.length - 1);
   const activeRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const [style, setStyle] = useState<React.CSSProperties>();
 
   useLayoutEffect(() => {
-    const place = () => setStyle(placeAt(box.anchor(length)));
+    const place = () =>
+      setStyle(placeAt(box.anchor(length), menuRef.current?.scrollHeight ?? 0));
     place();
     window.addEventListener("scroll", place, true);
     window.addEventListener("resize", place);
@@ -115,6 +126,7 @@ export default function SavedReplyMenu({
 
   return createPortal(
     <div
+      ref={menuRef}
       role="listbox"
       aria-label="Saved replies"
       style={style}
@@ -137,7 +149,7 @@ export default function SavedReplyMenu({
             i === index && "bg-bg-muted",
           )}
         >
-          <SavedReplyRow reply={reply} />
+          <SavedReplyRow reply={reply} text={textOf(reply)} />
         </button>
       ))}
     </div>,

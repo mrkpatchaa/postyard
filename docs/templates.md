@@ -6,6 +6,8 @@
 
 Create reusable HTML email templates with `{{variable}}` interpolation. Edit templates with a live HTML editor, preview rendered output, and send them via the API or the UI. Top-level variables are automatically extracted and validated before sending — a send that omits one is rejected with `400` rather than mailing a half-rendered template. Templates are scoped to allowed inboxes.
 
+For a short answer dropped into a message you are writing, use a [saved reply](saved-replies.md).
+
 **Validation covers top-level names only.** Names used inside a `{{#section}}`
 body are _not_ validated, because they resolve against the current item at
 render time rather than against what the caller passed. An unresolved name

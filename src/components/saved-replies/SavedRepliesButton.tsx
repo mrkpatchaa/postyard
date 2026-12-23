@@ -16,10 +16,12 @@ export default function SavedRepliesButton({
   replies: saved,
   className = "inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary",
   iconSize = 16,
+  align = "end",
 }: {
   replies: SavedReplies;
   className?: string;
   iconSize?: number;
+  align?: "start" | "end";
 }) {
   // Inserted once the menu has closed: until then it holds the focus.
   const chosen = useRef<SavedReply | null>(null);
@@ -45,7 +47,7 @@ export default function SavedRepliesButton({
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent
-        align="end"
+        align={align}
         collisionPadding={8}
         className="flex max-h-[min(22rem,var(--radix-dropdown-menu-content-available-height))] w-[min(21rem,calc(100vw-1rem))] flex-col overflow-hidden"
         onKeyDown={(e) => {
@@ -75,7 +77,7 @@ export default function SavedRepliesButton({
                 chosen.current = reply;
               }}
             >
-              <SavedReplyRow reply={reply} />
+              <SavedReplyRow reply={reply} text={saved.textOf(reply)} />
             </DropdownMenuItem>
           ))}
         </div>
