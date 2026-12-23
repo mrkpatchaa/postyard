@@ -36,5 +36,9 @@ export default defineConfig({
   optimizeDeps: {
     include: ["@paper-design/shaders-react"],
   },
-  build: {},
+  build: {
+    // The Cloudflare plugin emits and uploads a Worker source map by default when
+    // observability is on. The npm package ships the bundle without one.
+    sourcemap: false,
+  },
 });
