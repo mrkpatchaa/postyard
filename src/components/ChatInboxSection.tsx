@@ -466,6 +466,16 @@ export default function ChatInboxSection({
     );
   }, [replyTarget, group.inbox]);
 
+  // Nothing received yet: the next message goes to the people of the last one
+  // that went out. The server says who they are.
+  const lastSent = useMemo(
+    () => group.emails.find((e) => e.followUpRecipients),
+    [group.emails],
+  );
+  const [followUpTo, ...followUpCc] = lastSent?.followUpRecipients ?? [];
+  const nextTo = replyTarget ? _personEmail : (followUpTo?.email ?? "");
+  const nextCc = replyTarget ? replyCc : followUpCc;
+
   // Build the seed values for the full compose drawer. We pull the most
   // recent received email's recipient list so switching to compose
   // carries the original CC roster + subject through (minus our own
@@ -475,10 +485,10 @@ export default function ChatInboxSection({
         const sender = replyTarget
           ? (senderResolver?.(replyTarget) ?? null)
           : null;
-        const to =
-          sender?.email ?? replyTarget?.fromAddress ?? _personEmail ?? "";
-        const cc = replyCc;
-        const baseSubject = replyTarget?.subject ?? "";
+        const to = sender?.email ?? replyTarget?.fromAddress ?? nextTo;
+        const cc = nextCc;
+        const baseSubject =
+          (replyTarget ?? lastSent ?? group.emails[0])?.subject ?? "";
         const subject =
           baseSubject && !/^re:\s/i.test(baseSubject)
             ? `Re: ${baseSubject}`
@@ -634,8 +644,8 @@ export default function ChatInboxSection({
         <ChatQuickReply
           inboxAddress={group.inbox}
           latestReceivedEmailId={replyTarget?.id ?? null}
-          personEmail={_personEmail}
-          replyCc={replyCc}
+          personEmail={nextTo}
+          replyCc={nextCc}
           replyRecipients={replyTarget?.replyRecipients}
           customer={
             replyTarget &&

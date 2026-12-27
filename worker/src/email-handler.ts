@@ -13,7 +13,7 @@ import {
   domainsOf,
   storeReceivedMessage,
 } from "./lib/inbound/store-received";
-import { splitSubaddress } from "./lib/inbound/subaddress";
+import { splitSubaddress, takesPlusMail } from "./lib/inbound/subaddress";
 import { isBlocked } from "./lib/blocklist";
 import { stopSequencesAnsweredBy } from "./lib/cancel-sequence";
 import {
@@ -197,11 +197,10 @@ export async function ingestParsedEmail(
   if (!inboxIdentity) {
     const { base, detail } = splitSubaddress(envelopeRecipient);
     const baseIdentity = detail === null ? undefined : identityOf(base);
-    const takesPlusMail =
-      baseIdentity?.purpose === "test" ||
-      (baseIdentity?.plusAddresses === 1 &&
-        baseIdentity.source === "cloudflare");
-    if (takesPlusMail && !(await hasInboxMembers(db, envelopeRecipient))) {
+    if (
+      takesPlusMail(baseIdentity) &&
+      !(await hasInboxMembers(db, envelopeRecipient))
+    ) {
       inboxAddress = base;
       recipientDetail = detail;
       inboxIdentity = baseIdentity;

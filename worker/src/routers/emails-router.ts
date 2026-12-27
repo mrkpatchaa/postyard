@@ -114,6 +114,18 @@ export const EmailSchema = z.object({
         "are added to Cc. This instance's own inboxes are left out. Empty " +
         "when the reply simply goes to the sender, and on sent messages.",
     }),
+  followUpRecipients: z
+    .array(CcEntrySchema)
+    .optional()
+    .openapi({
+      description:
+        "On a sent message that went out (status 'sent'): who a further " +
+        "message to the same people goes to, its To addresses and then its " +
+        "Cc. This instance's own addresses are left out, and a blind " +
+        "recipient is never named, so it can be empty. Absent on any other " +
+        "message. Filled on GET /api/emails/by-person/{personId} and " +
+        "GET /api/conversations/{id}/emails.",
+    }),
 });
 
 /**

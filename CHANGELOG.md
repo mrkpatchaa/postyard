@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Writing again before an answer.** In a chat where nothing was received yet, the box and **Open in full compose** write to everyone the last message that went out was addressed to: its To addresses and its Cc, without your own addresses. The box shows who gets the message. A message that is scheduled, canceled, failed or still being retried does not count, and a blind recipient is never written to openly. With nobody left, the box does not send and says so, and the full composer opens with an empty **To**. `GET /api/emails/by-person/{personId}` and `GET /api/conversations/{id}/emails` return these addresses as `followUpRecipients`. See [docs/inboxes.md](docs/inboxes.md#writing-again-before-an-answer).
+
 ## [1.2.0] - 2026-12-23
 
 ### Upgrading

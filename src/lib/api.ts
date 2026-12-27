@@ -146,6 +146,11 @@ export interface Email {
    * simply goes to the sender.
    */
   replyRecipients?: CcEntry[];
+  /**
+   * Sent messages that went out: who a further message to the same people goes
+   * to, To first, without our own addresses. Can be empty.
+   */
+  followUpRecipients?: CcEntry[];
   /** Set when this was a campaign send rather than mail someone wrote. */
   campaignId?: string | null;
   /** Sent messages: bounces and complaints the provider reported. */

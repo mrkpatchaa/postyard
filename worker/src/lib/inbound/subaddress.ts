@@ -17,3 +17,15 @@ export function splitSubaddress(address: string): {
   if (detail === "") return { base: address, detail: null };
   return { base: `${local.slice(0, plus)}${address.slice(at)}`, detail };
 }
+
+/** Whether mail to `local+detail@` lands in this inbox `local@`. */
+export function takesPlusMail(
+  identity:
+    | { purpose: string; plusAddresses: number; source: string }
+    | undefined,
+): boolean {
+  return (
+    identity?.purpose === "test" ||
+    (identity?.plusAddresses === 1 && identity.source === "cloudflare")
+  );
+}

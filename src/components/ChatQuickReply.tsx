@@ -28,12 +28,14 @@ const ATTACHMENT_CAP_BYTES = 25 * 1024 * 1024;
 interface ChatQuickReplyProps {
   inboxAddress: string; // From address, fixed to this section's inbox
   latestReceivedEmailId: string | null; // What we reply to; if null, send as new email
-  personEmail: string; // Recipient address when no reply target exists
+  /** Recipient address when no reply target exists; "" sends nothing. */
+  personEmail: string;
   /**
    * CC list to carry over from the original message — chat bubbles
    * default to "reply-all" semantics so group conversations stay
    * group conversations. Should already be filtered to exclude this
-   * section's own inbox address. Ignored when there's no reply target.
+   * section's own inbox address. Without a reply target, who the last sent
+   * message was copied to.
    */
   replyCc?: CcEntry[];
   /**
@@ -183,7 +185,8 @@ export default function ChatQuickReply({
 
   // The box clears as soon as a message is sent, so a new one can be
   // written (and sent) while the last is still in its undo window.
-  const canSend = text.trim().length > 0 && !overCap;
+  const hasRecipient = !!(latestReceivedEmailId || personEmail);
+  const canSend = hasRecipient && text.trim().length > 0 && !overCap;
   const followsReplyTo = replyRecipients.length > 0 && !replyToSender;
 
   const savedReplies = useSavedReplies({
@@ -245,6 +248,7 @@ export default function ChatQuickReply({
       } else {
         await sendEmail({
           to: personEmail,
+          ...(replyCc && replyCc.length > 0 ? { cc: replyCc } : {}),
           fromAddress: inboxAddress,
           subject: "(no subject)",
           bodyHtml: plainTextToHtml(sentText),
@@ -361,6 +365,19 @@ export default function ChatQuickReply({
           onToggle={setReplyToSender}
           className="mb-2"
         />
+      )}
+      {!latestReceivedEmailId && (
+        <p
+          data-testid="chat-recipients"
+          className="mb-2 break-words text-xs text-text-tertiary"
+        >
+          {hasRecipient
+            ? `To: ${personEmail}`
+            : "There is nobody to write to here. Open in full compose to choose a recipient."}
+          {replyCc && replyCc.length > 0 && (
+            <> · Cc: {replyCc.map((c) => c.email).join(", ")}</>
+          )}
+        </p>
       )}
       <SendingPausedNotice className="mb-2" />
       {files.length > 0 && (

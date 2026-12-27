@@ -9,6 +9,7 @@ import { parseCc, replyToOf } from "../messages/adapters";
 import { queryMessages } from "../messages/query";
 import type { DeliveryProblem } from "../delivery/reads";
 import {
+  addFollowUpRecipients,
   applyReplyGuard,
   ownInboxAddresses,
   replyCandidates,
@@ -46,6 +47,8 @@ export type PersonEmailRow = {
   replyTo: string | null;
   /** Every address a reply would use; see `replyRecipients`. */
   replyRecipients: CcEntry[];
+  /** With `withDelivery`, sent messages that went out; see `addFollowUpRecipients`. */
+  followUpRecipients?: CcEntry[];
   timestamp: number;
   status: string | null;
   campaignId?: string | null;
@@ -63,7 +66,10 @@ export type ListPersonEmailsOptions = {
   customerId?: string;
   page: number;
   limit: number;
-  /** Attach `deliveryProblems` to sent messages (the web timeline). */
+  /**
+   * Attach `deliveryProblems` and `followUpRecipients` to sent messages (the
+   * web timeline).
+   */
   withDelivery?: boolean;
 };
 
@@ -134,6 +140,7 @@ export async function listPersonEmails(
     includeSpam: false,
   });
   await applyReplyGuard(db, pageResult.messages);
+  if (opts.withDelivery) await addFollowUpRecipients(db, pageResult.messages);
 
   const result: PersonEmailRow[] = pageResult.messages.map((message) => ({
     id: message.ref.id,
@@ -152,6 +159,9 @@ export async function listPersonEmails(
     cc: message.cc,
     replyTo: replyTarget(message.replyTo ?? [], message.from?.email),
     replyRecipients: message.replyTo ?? [],
+    ...(message.followUpRecipients
+      ? { followUpRecipients: message.followUpRecipients }
+      : {}),
     timestamp: message.occurredAt,
     status: message.delivery?.status ?? null,
     campaignId: message.source.campaignId,

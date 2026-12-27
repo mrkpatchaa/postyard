@@ -403,6 +403,12 @@ describe("Stage 1A parity fixtures", () => {
             "bodyText": "Second",
             "cc": [],
             "deliveryProblems": [],
+            "followUpRecipients": [
+              {
+                "email": "threader@example.com",
+                "name": "Threader",
+              },
+            ],
             "fromAddress": "support@postyard.test",
             "id": "conv-sent",
             "isRead": null,

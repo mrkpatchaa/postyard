@@ -86,6 +86,30 @@ To see the addresses beforehand, read `replyRecipients` on the message
 (`GET /api/emails/{id}`, MCP `read_email`). The web composers always send
 `recipient`, so a reply never goes to an address they did not show.
 
+## Writing again before an answer
+
+In a chat where nothing was received yet, the box under the messages writes to
+the people of the newest message that went out, campaign and sequence mail
+included, and shows them ("To: bob@acme.com · Cc: carol@acme.com"). **Open in
+full compose** starts with the same people.
+
+- **Who they are**: every To address and every Cc address. The first becomes To
+  and the others are added to Cc.
+- **What counts as gone out**: a message with the status `sent`. One that is
+  scheduled, canceled, failed or still being retried does not count.
+- **Your own addresses are left out**: every inbox of this instance, also one you
+  have no access to, the [plus addresses](#plus-addresses) an inbox takes, and
+  the address of a connected Gmail or Outlook mailbox whose mail lands in an
+  inbox.
+- **A blind recipient is never named.** A message that went to Bcc addresses
+  only leaves nobody to write to.
+- **With nobody left**, the box does not send and says so, and the full composer
+  opens with an empty **To**.
+
+Over the API these addresses are `followUpRecipients` on each sent message that
+went out, in `GET /api/emails/by-person/{personId}` and
+`GET /api/conversations/{id}/emails`.
+
 ## Plus addresses
 
 By default a plus address is an address of its own: `support+orders@` is not

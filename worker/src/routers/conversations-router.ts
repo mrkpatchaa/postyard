@@ -6,7 +6,11 @@ import { json200Response } from "../lib/helpers";
 import { inboxFilter, jsonList } from "../lib/inbox-permissions";
 import { queryMessages } from "../lib/messages/query";
 import { markSeenForViewer } from "../lib/messages/row-state";
-import { applyReplyGuard, replyTarget } from "../lib/reply-recipients";
+import {
+  addFollowUpRecipients,
+  applyReplyGuard,
+  replyTarget,
+} from "../lib/reply-recipients";
 import { EmailSchema } from "./emails-router";
 import type { Variables } from "../variables";
 
@@ -66,6 +70,7 @@ conversationsRouter.openapi(listConversationEmailsRoute, async (c) => {
     withDelivery: true,
   });
   await applyReplyGuard(db, page.messages);
+  await addFollowUpRecipients(db, page.messages);
   const messages = page.messages;
 
   if (messages.length === 0) {
@@ -110,6 +115,9 @@ conversationsRouter.openapi(listConversationEmailsRoute, async (c) => {
     cc: message.cc,
     replyTo: replyTarget(message.replyTo ?? [], message.from?.email),
     replyRecipients: message.replyTo ?? [],
+    ...(message.followUpRecipients
+      ? { followUpRecipients: message.followUpRecipients }
+      : {}),
     timestamp: message.occurredAt,
     attachmentCount: message.attachmentCount ?? 0,
     attachments: message.attachments ?? [],

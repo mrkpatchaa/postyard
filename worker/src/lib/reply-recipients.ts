@@ -1,5 +1,10 @@
 import type { DrizzleD1Database } from "drizzle-orm/d1";
+import { gmailAccounts } from "../db/gmail-accounts.schema";
+import { inboxPermissions } from "../db/inbox-permissions.schema";
+import { outlookAccounts } from "../db/outlook-accounts.schema";
 import { senderIdentities } from "../db/sender-identities.schema";
+import { fallbackInbox, mappedAddresses } from "./gmail/route-inbox";
+import { splitSubaddress, takesPlusMail } from "./inbound/subaddress";
 import type { MailAddress, UnifiedMessage } from "./messages/types";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -81,6 +86,86 @@ export async function applyReplyGuard(
     message.replyTo = replyRecipients(
       replyCandidates(message.replyTo, own, message.inbox),
       message.from?.email,
+    );
+  }
+}
+
+/**
+ * Whether mail to a (lowercased) address comes back to an inbox of this
+ * instance, as inbound routing decides it: the address of an inbox, one with
+ * members, a plus address that an inbox takes, or the own address of a
+ * connected mailbox whose mail lands in an inbox.
+ */
+async function ownAddressTest(db: Db): Promise<(address: string) => boolean> {
+  const [identities, members, gmail, outlook] = await Promise.all([
+    db.select().from(senderIdentities),
+    db.selectDistinct({ email: inboxPermissions.email }).from(inboxPermissions),
+    db
+      .select({ id: gmailAccounts.id, address: gmailAccounts.emailAddress })
+      .from(gmailAccounts),
+    db
+      .select({ id: outlookAccounts.id, address: outlookAccounts.emailAddress })
+      .from(outlookAccounts),
+  ]);
+  const normal = (address: string) => address.trim().toLowerCase();
+  const byAddress = new Map(identities.map((row) => [normal(row.email), row]));
+  const own = new Set([
+    ...byAddress.keys(),
+    ...members.map((row) => normal(row.email)),
+  ]);
+  for (const { id, address } of [...gmail, ...outlook]) {
+    const mapped = mappedAddresses(
+      identities.filter(
+        (row) => row.gmailAccountId === id || row.outlookAccountId === id,
+      ),
+    );
+    if (fallbackInbox(mapped, address)) own.add(normal(address));
+  }
+  return (address) =>
+    own.has(address) ||
+    takesPlusMail(byAddress.get(splitSubaddress(address).base));
+}
+
+/**
+ * The To addresses of a sent message, then its Cc. `to` is the address the
+ * message is filed under: with no To and no Cc it is a blind recipient, which
+ * is never named here.
+ */
+function visibleRecipients(message: UnifiedMessage): MailAddress[] {
+  const others = [...(message.additionalTo ?? []), ...message.cc];
+  const filedUnder = message.to.email.trim().toLowerCase();
+  const blind =
+    others.length === 0 &&
+    (message.bcc ?? []).some(
+      ({ email }) => email.trim().toLowerCase() === filedUnder,
+    );
+  return blind ? [] : [message.to, ...others];
+}
+
+/**
+ * Sets `followUpRecipients` on the sent messages that went out: who a further
+ * message to the same people goes to, without our own addresses. A browser
+ * cannot work this out: a member only knows the inboxes they were granted.
+ */
+export async function addFollowUpRecipients(
+  db: Db,
+  messages: UnifiedMessage[],
+): Promise<void> {
+  const sent = messages.filter(
+    (message) =>
+      message.ref.kind === "sent" && message.delivery?.status === "sent",
+  );
+  if (sent.length === 0) return;
+  const isOwn = await ownAddressTest(db);
+  for (const message of sent) {
+    const seen = new Set([message.inbox.trim().toLowerCase()]);
+    message.followUpRecipients = visibleRecipients(message).filter(
+      ({ email }) => {
+        const address = email.trim().toLowerCase();
+        if (seen.has(address) || isOwn(address)) return false;
+        seen.add(address);
+        return true;
+      },
     );
   }
 }
