@@ -33,7 +33,8 @@ interface ChatQuickReplyProps {
    * CC list to carry over from the original message — chat bubbles
    * default to "reply-all" semantics so group conversations stay
    * group conversations. Should already be filtered to exclude this
-   * section's own inbox address. Ignored when there's no reply target.
+   * section's own inbox address. Without a reply target, who the last sent
+   * message was copied to.
    */
   replyCc?: CcEntry[];
   /**
@@ -245,6 +246,7 @@ export default function ChatQuickReply({
       } else {
         await sendEmail({
           to: personEmail,
+          ...(replyCc && replyCc.length > 0 ? { cc: replyCc } : {}),
           fromAddress: inboxAddress,
           subject: "(no subject)",
           bodyHtml: plainTextToHtml(sentText),
@@ -361,6 +363,17 @@ export default function ChatQuickReply({
           onToggle={setReplyToSender}
           className="mb-2"
         />
+      )}
+      {!latestReceivedEmailId && personEmail && (
+        <p
+          data-testid="chat-recipients"
+          className="mb-2 break-words text-xs text-text-tertiary"
+        >
+          To: {personEmail}
+          {replyCc && replyCc.length > 0 && (
+            <> · Cc: {replyCc.map((c) => c.email).join(", ")}</>
+          )}
+        </p>
       )}
       <SendingPausedNotice className="mb-2" />
       {files.length > 0 && (

@@ -27,6 +27,7 @@ import {
   stripSignatureFromText,
 } from "@/lib/signatures";
 import { useCommonSettings } from "@/lib/default-layout-settings";
+import { recipientsOf } from "@/lib/roster";
 
 interface ChatInboxSectionProps {
   group: ThreadInboxGroup;
@@ -391,7 +392,7 @@ function DaySeparator({ label }: DaySeparatorProps) {
 
 export default function ChatInboxSection({
   group,
-  personEmail: _personEmail,
+  personEmail: participantEmail,
   internalDomains = [],
   senderResolver,
   onOpenHtml,
@@ -459,12 +460,26 @@ export default function ChatInboxSection({
   // CC carried into the inline reply so chat-bubble sends default to
   // "reply-all" — matches the full ReplyComposer's behavior. Strip our
   // own inbox so we don't CC ourselves.
-  const replyCc = useMemo(() => {
+  const receivedCc = useMemo(() => {
     const ownInbox = group.inbox.toLowerCase();
     return (replyTarget?.cc ?? []).filter(
       (c) => c.email.toLowerCase() !== ownInbox,
     );
   }, [replyTarget, group.inbox]);
+
+  // Nothing received yet: the next message goes to the people the last one
+  // went to, not to the first name of the conversation.
+  const lastSent = useMemo(
+    () => group.emails.find((e) => e.type === "sent"),
+    [group.emails],
+  );
+  const followUp = useMemo(
+    () =>
+      !replyTarget && lastSent ? recipientsOf(lastSent, group.inbox) : null,
+    [replyTarget, lastSent, group.inbox],
+  );
+  const _personEmail = followUp?.to || participantEmail;
+  const replyCc = followUp ? followUp.cc : receivedCc;
 
   // Build the seed values for the full compose drawer. We pull the most
   // recent received email's recipient list so switching to compose
@@ -478,7 +493,7 @@ export default function ChatInboxSection({
         const to =
           sender?.email ?? replyTarget?.fromAddress ?? _personEmail ?? "";
         const cc = replyCc;
-        const baseSubject = replyTarget?.subject ?? "";
+        const baseSubject = (replyTarget ?? lastSent)?.subject ?? "";
         const subject =
           baseSubject && !/^re:\s/i.test(baseSubject)
             ? `Re: ${baseSubject}`
