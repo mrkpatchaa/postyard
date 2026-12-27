@@ -49,23 +49,16 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-describe("ChatInboxSection: a group where nothing was received", () => {
+describe("ChatInboxSection: a conversation where nothing was received", () => {
   const onOpenCompose = vi.fn();
-  function open() {
+  beforeEach(() => onOpenCompose.mockClear());
+  /** `emails`: newest first, as the timeline endpoints describe them. */
+  function open(emails: Email[]) {
     render(
       <ChatInboxSection
         group={{
           inbox: "support@acme.dev",
-          emails: [
-            sent("2", {
-              toAddress: "Bob <bob@example.com>, dan@example.com",
-              cc: [
-                { email: "Support@acme.dev" },
-                { email: "carol@example.com", name: "Carol" },
-              ],
-            }),
-            sent("1", {}),
-          ],
+          emails,
           latestTimestamp: 1_790_000_000,
         }}
         // The first of the conversation's participants.
@@ -79,36 +72,72 @@ describe("ChatInboxSection: a group where nothing was received", () => {
       />,
     );
   }
-  const people = {
-    to: "bob@example.com",
-    cc: [
-      { email: "dan@example.com" },
-      { email: "carol@example.com", name: "Carol" },
-    ],
-  };
-
-  it("shows and writes to the people of the last sent message", async () => {
-    open();
-    expect(screen.getByTestId("chat-recipients").textContent).toBe(
-      "To: bob@example.com · Cc: dan@example.com, carol@example.com",
-    );
-    fireEvent.change(screen.getByRole("textbox"), {
-      target: { value: "One more thing" },
-    });
+  const shown = () => screen.getByTestId("chat-recipients").textContent;
+  async function typeAndSend() {
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value: "One more thing" } });
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      fireEvent.keyDown(box, { key: "Enter", metaKey: true });
     });
+  }
+  async function openInFull() {
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("Open in full compose"));
+    });
+    return onOpenCompose.mock.calls[0][0];
+  }
+
+  const older = sent("1", {
+    followUpRecipients: [{ email: "alice@example.com", name: null }],
+  });
+  const toThree = [
+    // Scheduled for later: it has not gone out.
+    sent("3", { toAddress: "eve@example.com", status: "scheduled" }),
+    sent("2", {
+      toAddress: "bob@example.com",
+      cc: [{ email: "help@acme.dev" }, { email: "carol@example.com" }],
+      followUpRecipients: [
+        { email: "bob@example.com", name: "Bob" },
+        { email: "dan@example.com" },
+        { email: "carol@example.com" },
+      ],
+    }),
+    older,
+  ];
+  const people = {
+    to: "bob@example.com",
+    cc: [{ email: "dan@example.com" }, { email: "carol@example.com" }],
+  };
+
+  it("shows and writes to the people of the last message that went out", async () => {
+    open(toThree);
+    expect(shown()).toBe(
+      "To: bob@example.com · Cc: dan@example.com, carol@example.com",
+    );
+    await typeAndSend();
     expect(vi.mocked(sendEmail).mock.calls[0][0]).toMatchObject(people);
   });
 
   it("hands the same people to the full composer", async () => {
-    open();
-    await act(async () => {
-      fireEvent.click(screen.getByLabelText("Open in full compose"));
-    });
-    expect(onOpenCompose.mock.calls[0][0]).toMatchObject({
+    open(toThree);
+    expect(await openInFull()).toMatchObject({
       ...people,
       subject: "Re: Quote",
     });
+  });
+
+  it.each([
+    [
+      "the last message names nobody",
+      [sent("2", { followUpRecipients: [] }), older],
+    ],
+    ["no message went out", [sent("2", { status: "failed" })]],
+  ])("writes to nobody when %s", async (_, emails) => {
+    open(emails);
+    expect(shown()).toMatch(/^There is nobody to write to here/);
+    await typeAndSend();
+    expect(sendEmail).not.toHaveBeenCalled();
+    expect(await openInFull()).toMatchObject({ to: "", cc: [] });
   });
 });

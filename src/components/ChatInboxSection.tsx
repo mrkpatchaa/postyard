@@ -27,7 +27,6 @@ import {
   stripSignatureFromText,
 } from "@/lib/signatures";
 import { useCommonSettings } from "@/lib/default-layout-settings";
-import { recipientsOf } from "@/lib/roster";
 
 interface ChatInboxSectionProps {
   group: ThreadInboxGroup;
@@ -392,7 +391,7 @@ function DaySeparator({ label }: DaySeparatorProps) {
 
 export default function ChatInboxSection({
   group,
-  personEmail: participantEmail,
+  personEmail: _personEmail,
   internalDomains = [],
   senderResolver,
   onOpenHtml,
@@ -460,26 +459,22 @@ export default function ChatInboxSection({
   // CC carried into the inline reply so chat-bubble sends default to
   // "reply-all" — matches the full ReplyComposer's behavior. Strip our
   // own inbox so we don't CC ourselves.
-  const receivedCc = useMemo(() => {
+  const replyCc = useMemo(() => {
     const ownInbox = group.inbox.toLowerCase();
     return (replyTarget?.cc ?? []).filter(
       (c) => c.email.toLowerCase() !== ownInbox,
     );
   }, [replyTarget, group.inbox]);
 
-  // Nothing received yet: the next message goes to the people the last one
-  // went to, not to the first name of the conversation.
+  // Nothing received yet: the next message goes to the people of the last one
+  // that went out. The server says who they are.
   const lastSent = useMemo(
-    () => group.emails.find((e) => e.type === "sent"),
+    () => group.emails.find((e) => e.followUpRecipients),
     [group.emails],
   );
-  const followUp = useMemo(
-    () =>
-      !replyTarget && lastSent ? recipientsOf(lastSent, group.inbox) : null,
-    [replyTarget, lastSent, group.inbox],
-  );
-  const _personEmail = followUp?.to || participantEmail;
-  const replyCc = followUp ? followUp.cc : receivedCc;
+  const [followUpTo, ...followUpCc] = lastSent?.followUpRecipients ?? [];
+  const nextTo = replyTarget ? _personEmail : (followUpTo?.email ?? "");
+  const nextCc = replyTarget ? replyCc : followUpCc;
 
   // Build the seed values for the full compose drawer. We pull the most
   // recent received email's recipient list so switching to compose
@@ -490,10 +485,10 @@ export default function ChatInboxSection({
         const sender = replyTarget
           ? (senderResolver?.(replyTarget) ?? null)
           : null;
-        const to =
-          sender?.email ?? replyTarget?.fromAddress ?? _personEmail ?? "";
-        const cc = replyCc;
-        const baseSubject = (replyTarget ?? lastSent)?.subject ?? "";
+        const to = sender?.email ?? replyTarget?.fromAddress ?? nextTo;
+        const cc = nextCc;
+        const baseSubject =
+          (replyTarget ?? lastSent ?? group.emails[0])?.subject ?? "";
         const subject =
           baseSubject && !/^re:\s/i.test(baseSubject)
             ? `Re: ${baseSubject}`
@@ -649,8 +644,8 @@ export default function ChatInboxSection({
         <ChatQuickReply
           inboxAddress={group.inbox}
           latestReceivedEmailId={replyTarget?.id ?? null}
-          personEmail={_personEmail}
-          replyCc={replyCc}
+          personEmail={nextTo}
+          replyCc={nextCc}
           replyRecipients={replyTarget?.replyRecipients}
           customer={
             replyTarget &&

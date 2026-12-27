@@ -28,7 +28,8 @@ const ATTACHMENT_CAP_BYTES = 25 * 1024 * 1024;
 interface ChatQuickReplyProps {
   inboxAddress: string; // From address, fixed to this section's inbox
   latestReceivedEmailId: string | null; // What we reply to; if null, send as new email
-  personEmail: string; // Recipient address when no reply target exists
+  /** Recipient address when no reply target exists; "" sends nothing. */
+  personEmail: string;
   /**
    * CC list to carry over from the original message — chat bubbles
    * default to "reply-all" semantics so group conversations stay
@@ -184,7 +185,8 @@ export default function ChatQuickReply({
 
   // The box clears as soon as a message is sent, so a new one can be
   // written (and sent) while the last is still in its undo window.
-  const canSend = text.trim().length > 0 && !overCap;
+  const hasRecipient = !!(latestReceivedEmailId || personEmail);
+  const canSend = hasRecipient && text.trim().length > 0 && !overCap;
   const followsReplyTo = replyRecipients.length > 0 && !replyToSender;
 
   const savedReplies = useSavedReplies({
@@ -364,12 +366,14 @@ export default function ChatQuickReply({
           className="mb-2"
         />
       )}
-      {!latestReceivedEmailId && personEmail && (
+      {!latestReceivedEmailId && (
         <p
           data-testid="chat-recipients"
           className="mb-2 break-words text-xs text-text-tertiary"
         >
-          To: {personEmail}
+          {hasRecipient
+            ? `To: ${personEmail}`
+            : "There is nobody to write to here. Open in full compose to choose a recipient."}
           {replyCc && replyCc.length > 0 && (
             <> · Cc: {replyCc.map((c) => c.email).join(", ")}</>
           )}

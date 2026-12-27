@@ -74,6 +74,8 @@ export interface UnifiedMessage {
    * when the query asked for `withReplyTo`.
    */
   replyTo?: MailAddress[];
+  /** Set by `addFollowUpRecipients` on sent messages that went out. */
+  followUpRecipients?: MailAddress[];
   subject: string | null;
   bodyText: string | null;
   bodyHtml: string | null;

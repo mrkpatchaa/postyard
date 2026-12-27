@@ -5,7 +5,7 @@ import type { CcEntry, Email } from "@/lib/api";
  * wrapping the address ("Alice <alice@x.com>") by extracting the
  * angle-bracketed address when present.
  */
-export function parseAddressList(s: string | null | undefined): string[] {
+function parseAddressList(s: string | null | undefined): string[] {
   if (!s) return [];
   return s
     .split(",")
@@ -20,26 +20,6 @@ export function parseAddressList(s: string | null | undefined): string[] {
       return trimmed;
     })
     .filter(Boolean);
-}
-
-/**
- * Who a sent message went to, without our own inbox: a further message in a
- * conversation where nothing was received goes to the same people. `to` is
- * empty when that leaves nobody.
- */
-export function recipientsOf(
-  sent: Email,
-  ownInbox: string,
-): { to: string; cc: CcEntry[] } {
-  const seen = new Set([ownInbox.toLowerCase()]);
-  const all = [
-    ...parseAddressList(sent.toAddress).map((email): CcEntry => ({ email })),
-    ...(sent.cc ?? []),
-  ].filter(({ email }) => {
-    const key = email.toLowerCase();
-    return !seen.has(key) && !!seen.add(key);
-  });
-  return { to: all[0]?.email ?? "", cc: all.slice(1) };
 }
 
 export type SenderResolver = (
