@@ -12,6 +12,7 @@ import {
   outboxRowMaySend,
 } from "../lib/outbox";
 import {
+  sequenceMailAccepted,
   sequenceMailMaySend,
   sequenceMailStopped,
   sequenceMailUnsent,
@@ -488,11 +489,9 @@ outboxRouter.openapi(retryRoute, async (c) => {
       .from(outboxEmails)
       .where(and(eq(outboxEmails.id, id), sql`NOT ${outboxRowMaySend}`));
     if (stopped) return c.json({ error: CAMPAIGN_STOPPED_MESSAGE }, 409);
-    const [accepted] = await db
-      .select({ id: outboxEmails.id })
-      .from(outboxEmails)
-      .where(and(eq(outboxEmails.id, id), sql`NOT ${sequenceMailUnsent}`));
-    if (accepted) return c.json({ error: ALREADY_ACCEPTED }, 409);
+    if (await sequenceMailAccepted(db, id)) {
+      return c.json({ error: ALREADY_ACCEPTED }, 409);
+    }
     const stoppedStep = await sequenceMailStopped(db, id);
     if (stoppedStep) return c.json({ error: stoppedStep }, 409);
     return c.json({ outcome: "pending" as const }, 200);
@@ -536,7 +535,8 @@ const cancelRoute = createRoute({
       content: { "application/json": { schema: ErrorSchema } },
     },
     409: {
-      description: "Send in progress",
+      description:
+        "Send in progress, or the provider already accepted this message",
       content: { "application/json": { schema: ErrorSchema } },
     },
   },
@@ -571,9 +571,14 @@ outboxRouter.openapi(cancelRoute, async (c) => {
     .delete(outboxEmails)
     .where(
       row.status === "failed"
-        ? and(eq(outboxEmails.id, id), eq(outboxEmails.status, "failed"))
+        ? and(
+            eq(outboxEmails.id, id),
+            sequenceMailUnsent,
+            eq(outboxEmails.status, "failed"),
+          )
         : and(
             eq(outboxEmails.id, id),
+            sequenceMailUnsent,
             eq(outboxEmails.status, "pending"),
             or(
               lte(outboxEmails.nextRetryAt, now),
@@ -586,6 +591,9 @@ outboxRouter.openapi(cancelRoute, async (c) => {
     )
     .returning({ id: outboxEmails.id });
   if (deleted.length === 0) {
+    if (await sequenceMailAccepted(db, id)) {
+      return c.json({ error: ALREADY_ACCEPTED }, 409);
+    }
     return c.json(
       { error: "A send attempt is in progress — try again in a moment" },
       409,

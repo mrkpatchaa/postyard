@@ -45,11 +45,23 @@ export const sequenceMailMaySend = sql`COALESCE(${enrollmentStatus}, 'active') =
 /**
  * Whether an outbox row is no step that the provider accepted already: its Sent
  * row is `sent` then, and `recordOlderRetries` ends the row. Goes in the same
- * statement as the claim.
+ * statement as the claim, and as the delete of a cancel.
  */
 export const sequenceMailUnsent = sql`(${outboxEmails.sequenceEmailId} IS NULL OR NOT EXISTS (
   SELECT 1 FROM sent_emails s
   WHERE s.id = ${outboxEmails.sentEmailId} AND s.status = 'sent'))`;
+
+/** Whether the outbox row is a step that the provider accepted already. */
+export async function sequenceMailAccepted(
+  db: Db,
+  outboxId: string,
+): Promise<boolean> {
+  const rows = await db
+    .select({ id: outboxEmails.id })
+    .from(outboxEmails)
+    .where(and(eq(outboxEmails.id, outboxId), sql`NOT ${sequenceMailUnsent}`));
+  return rows.length > 0;
+}
 
 /** Kept on the row, and answered to a manual retry, once that is so. */
 const stoppedMessage = sql<string>`'This message''s sequence enrollment is ' || ${enrollmentStatus} || ', so it is not sent.'`;

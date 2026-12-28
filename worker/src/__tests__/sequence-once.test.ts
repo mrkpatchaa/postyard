@@ -36,7 +36,10 @@ import {
 } from "../lib/outbox";
 import { handleQueueBatch } from "../lib/queue-router";
 import { SENDING_PAUSED_MESSAGE } from "../lib/sending-controls";
-import { settleOlderSteps } from "../lib/sequence-older-steps";
+import {
+  recordOlderRetries,
+  settleOlderSteps,
+} from "../lib/sequence-older-steps";
 import {
   handleScheduled,
   processSequenceEmail,
@@ -440,6 +443,38 @@ describe("a step an older version left in the queue", () => {
     expect(keys).toEqual([]);
     expect(await db.select().from(outboxEmails)).toEqual([row]);
   });
+
+  it.each(["pending", "failed"])(
+    "is not cancelled once its message was accepted, but recorded (%s)",
+    async (status) => {
+      const db = getDb();
+      const { apiKey } = await createTestUser({
+        id: "admin",
+        email: "a@x.test",
+      });
+      await deliver(refusing("quota"));
+      await db.update(sentEmails).set({ status: "sent" });
+      await db.update(outboxEmails).set({ status, nextRetryAt: 1 });
+      const [row] = await db.select().from(outboxEmails);
+
+      const res = await authFetch(`/api/outbox/${row.id}`, {
+        apiKey,
+        method: "DELETE",
+      });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({
+        error: expect.stringContaining("already accepted"),
+      });
+      expect(await db.select().from(outboxEmails)).toEqual([row]);
+      expect(await db.select().from(sentEmails)).toMatchObject([
+        { status: "sent" },
+      ]);
+
+      await recordOlderRetries(db);
+      expect((await step()).status).toBe("sent");
+      expect(await db.select().from(outboxEmails)).toEqual([]);
+    },
+  );
 
   it.each([
     ["hourly run", () => hourly()],
