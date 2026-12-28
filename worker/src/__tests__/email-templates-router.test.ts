@@ -1,4 +1,12 @@
-import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  beforeEach,
+  afterEach,
+  vi,
+} from "vitest";
 import { env } from "cloudflare:workers";
 import worker from "../index";
 import {
@@ -339,17 +347,23 @@ describe("email templates router", () => {
   );
 
   it("gives every update a version of its own, also within one second", async () => {
-    const { updatedAt } = await createTestTemplate({ slug: "welcome" });
-    const versions = [updatedAt];
-    for (const name of ["One", "Two"]) {
-      const res = await authFetch("/api/email-templates/welcome", {
-        apiKey,
-        method: "PUT",
-        body: JSON.stringify({ name }),
-      });
-      versions.push(((await res.json()) as any).updatedAt);
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+    try {
+      let { updatedAt } = await createTestTemplate({ slug: "welcome" });
+      for (const name of ["One", "Two"]) {
+        const res = await authFetch("/api/email-templates/welcome", {
+          apiKey,
+          method: "PUT",
+          body: JSON.stringify({ name }),
+        });
+        expect(res.status).toBe(200);
+        const saved = (await res.json()) as { updatedAt: number };
+        expect(saved.updatedAt).toBeGreaterThan(updatedAt);
+        updatedAt = saved.updatedAt;
+      }
+    } finally {
+      vi.useRealTimers();
     }
-    expect(new Set(versions).size).toBe(3);
   });
 
   describe("DELETE /api/email-templates/:slug", () => {

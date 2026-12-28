@@ -9,7 +9,6 @@ import {
 import { useState } from "react";
 import { InlineComposer, type InlineMode } from "@/themes/gmail/InlineComposer";
 import OutlookInlineReply, {
-  reopenReply,
   takePendingReopen,
   type ReplyInitial,
 } from "@/themes/outlook/InlineReply";
@@ -221,41 +220,42 @@ describe("Gmail layout: the send key", () => {
 // ── Outlook layout ──────────────────────────────────────────────────────
 
 describe("Outlook layout: the send key", () => {
+  function ReplyHost() {
+    const [state, setState] = useState<{
+      open: boolean;
+      initial?: ReplyInitial;
+    }>({ open: true });
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() =>
+            setState({
+              open: true,
+              initial: takePendingReopen("item_1")?.initial,
+            })
+          }
+        >
+          reopen
+        </button>
+        {state.open && (
+          <OutlookInlineReply
+            email={original}
+            mode="reply"
+            itemKey="item_1"
+            counterpart="buyer@example.com"
+            initial={state.initial}
+            onClose={() => setState({ open: false })}
+            onSent={() => {}}
+          />
+        )}
+      </>
+    );
+  }
+
   it("a reply goes to the sender, and its retry after a failure reuses the key", async () => {
     mReply.mockRejectedValueOnce(new Error("network down"));
-    function Host() {
-      const [state, setState] = useState<{
-        open: boolean;
-        initial?: ReplyInitial;
-      }>({ open: true });
-      return (
-        <>
-          <button
-            type="button"
-            onClick={() =>
-              setState({
-                open: true,
-                initial: takePendingReopen("item_1")?.initial,
-              })
-            }
-          >
-            reopen
-          </button>
-          {state.open && (
-            <OutlookInlineReply
-              email={original}
-              mode="reply"
-              itemKey="item_1"
-              counterpart="buyer@example.com"
-              initial={state.initial}
-              onClose={() => setState({ open: false })}
-              onSent={() => {}}
-            />
-          )}
-        </>
-      );
-    }
-    render(<Host />);
+    render(<ReplyHost />);
     await typeBody("first try");
     fireEvent.click(screen.getByTestId("ol-reply-send"));
     await afterWindow();
@@ -272,14 +272,16 @@ describe("Outlook layout: the send key", () => {
     expect(mReply.mock.calls[1]![1]).toMatchObject({ recipient: "sender" });
   });
 
-  it("a reply that comes back opens only for the person who wrote it", () => {
-    const reply = { email: original, mode: "reply" as const };
-    reopenReply("item_1", reply);
-    expect(takePendingReopen("item_1")).toBe(reply);
+  it("a reply that comes back opens only for the person who wrote it", async () => {
+    mReply.mockRejectedValueOnce(new Error("network down"));
+    render(<ReplyHost />);
+    await typeBody("first try");
+    fireEvent.click(screen.getByTestId("ol-reply-send"));
+    await afterWindow();
 
-    reopenReply("item_1", reply);
     endOtherSignIn();
-    expect(takePendingReopen("item_1")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "reopen" }));
+    expect(await screen.findByTestId("editor")).toHaveProperty("value", "");
   });
 
   it("a new message's retry after a failure reuses the key", async () => {

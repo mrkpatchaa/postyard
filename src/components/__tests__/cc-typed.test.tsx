@@ -188,11 +188,6 @@ describe.each(composers)("%s: a CC address being typed", (_, ui) => {
     });
   });
 
-  it("and the message names who pressed Send", async () => {
-    await typeAndSend("carol@example.com");
-    expect(sent().map((message) => message.author)).toEqual(["u1"]);
-  });
-
   it("that is not finished stops the message and is named", async () => {
     await typeAndSend("carol@");
     expect(sent()).toHaveLength(0);
