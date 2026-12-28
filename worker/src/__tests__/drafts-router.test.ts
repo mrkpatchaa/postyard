@@ -224,6 +224,153 @@ describe("drafts router", () => {
     });
   });
 
+  describe("POST /api/drafts/delete-version", () => {
+    const remove = async (key: string, draft: Record<string, unknown>) => {
+      const res = await authFetch("/api/drafts/delete-version", {
+        apiKey: key,
+        method: "POST",
+        body: JSON.stringify(draft),
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { deleted: boolean }).deleted;
+    };
+    const written = {
+      contextKey: "compose",
+      fromAddress: " Support@Example.com",
+      to: "alice@example.com",
+      cc: [{ email: "carol@example.com", name: null }],
+      subject: "Quote",
+      bodyHtml: "<p>First</p>",
+      bodyText: "",
+    };
+
+    const saved = async () => {
+      const res = await save(apiKey, written);
+      return ((await res.json()) as { draft: { updatedAt: number } }).draft;
+    };
+
+    it("deletes the draft while it is that version", async () => {
+      const draft = await saved();
+      const { apiKey: other } = await createTestUser({
+        id: "user-b-version",
+        email: "b-version@example.com",
+      });
+      expect(await remove(other, draft)).toBe(false);
+      expect(await remove(apiKey, draft)).toBe(true);
+      expect(await remove(apiKey, draft)).toBe(false);
+    });
+
+    it("keeps a draft saved over it within the same second", async () => {
+      const draft = await saved();
+      await save(apiKey, { ...written, bodyHtml: "<p>Second</p>" });
+      await getDb().update(drafts).set({ updatedAt: draft.updatedAt });
+      expect(await remove(apiKey, draft)).toBe(false);
+      const [kept] = await getDb().select().from(drafts);
+      expect(kept.bodyHtml).toBe("<p>Second</p>");
+    });
+  });
+
+  describe("a draft by its people", () => {
+    it("is the same version however its Cc is written", async () => {
+      await save(apiKey, {
+        contextKey: "compose",
+        cc: [
+          { name: "Carol", email: "carol@example.com" },
+          { email: "d@x.co" },
+        ],
+      });
+      const res = await authFetch(q("compose"), { apiKey });
+      const { draft } = (await res.json()) as any;
+      const same = {
+        ...draft,
+        cc: [
+          { email: "carol@example.com", name: "Carol" },
+          { email: "d@x.co", name: null },
+        ],
+      };
+      const removed = async (version: unknown) => {
+        const answer = await authFetch("/api/drafts/delete-version", {
+          apiKey,
+          method: "POST",
+          body: JSON.stringify(version),
+        });
+        return ((await answer.json()) as { deleted: boolean }).deleted;
+      };
+      const other = { ...draft, cc: [{ email: "carol@example.com" }] };
+      expect(await removed(other)).toBe(false);
+      expect(await removed(same)).toBe(true);
+    });
+  });
+
+  describe("PUT /api/drafts with the draft it replaces", () => {
+    const replace = async (bodyText: string, replaces: unknown) => {
+      const res = await save(apiKey, {
+        contextKey: "compose",
+        bodyText,
+        replaces,
+      });
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const texts = async () =>
+      (await getDb().select().from(drafts)).map((row) => row.bodyText);
+
+    it("saves over that version, and over no other text", async () => {
+      const first = await replace("one", null);
+      expect(first.status).toBe(200);
+      const second = await replace("one, longer", first.body.draft);
+      expect(second.status).toBe(200);
+
+      for (const stale of [first.body.draft, null]) {
+        const refused = await replace("another text", stale);
+        expect(refused.status).toBe(409);
+        expect(refused.body.code).toBe("DRAFT_CHANGED");
+      }
+      expect(await texts()).toEqual(["one, longer"]);
+    });
+
+    it("takes the same text again: its first answer was lost", async () => {
+      const { body } = await replace("one", null);
+      expect((await replace("one", null)).status).toBe(200);
+      expect((await replace("two", body.draft)).status).toBe(200);
+      expect((await replace("two", body.draft)).status).toBe(200);
+      expect(await texts()).toEqual(["two"]);
+    });
+
+    it("does not bring back a draft that is gone", async () => {
+      const { body } = await replace("one", null);
+      await authFetch(q("compose"), { apiKey, method: "DELETE" });
+      expect((await replace("two", body.draft)).status).toBe(409);
+      expect(await texts()).toEqual([]);
+    });
+
+    it("lets one of two saves at the same time through", async () => {
+      const { body } = await replace("one", null);
+      const answers = await Promise.all([
+        replace("from here", body.draft),
+        replace("from there", body.draft),
+      ]);
+      expect(answers.map((a) => a.status).sort()).toEqual([200, 409]);
+      const [saved] = answers.filter((a) => a.status === 200);
+      expect(await texts()).toEqual([saved.body.draft.bodyText]);
+    });
+  });
+
+  // The page's user signed out, and another one in, in another tab.
+  it("refuses a request that names another user", async () => {
+    const as = (user: string) =>
+      authFetch("/api/drafts", {
+        apiKey,
+        method: "PUT",
+        headers: { "X-Expected-User": user },
+        body: JSON.stringify({ contextKey: "compose", bodyText: "mine" }),
+      });
+    const refused = await as("somebody-else");
+    expect(refused.status).toBe(409);
+    expect(((await refused.json()) as any).code).toBe("OTHER_SIGN_IN");
+    expect(await getDb().select().from(drafts)).toEqual([]);
+    expect((await as(userId)).status).toBe(200);
+  });
+
   describe("per-user isolation", () => {
     it("does not leak one user's draft to another", async () => {
       await save(apiKey, { contextKey: "compose", subject: "User A secret" });

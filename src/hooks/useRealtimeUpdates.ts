@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { announceNewMail } from "@/lib/announce";
 import { dispatchSuggestedReplyReady } from "@/lib/suggested-reply-events";
 import { dispatchExportReady, dispatchImportDone } from "@/lib/export-events";
 import { dispatchInboxRefresh } from "@/lib/inbox-events";
@@ -63,6 +64,7 @@ export function useRealtimeUpdates(
         try {
           const data = JSON.parse(event.data);
           if (data.type === "email_received") {
+            announceNewMail();
             callbackRef.current({
               inbox: typeof data.inbox === "string" ? data.inbox : undefined,
             });

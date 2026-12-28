@@ -5,6 +5,7 @@ import {
   type DoctorReport,
   type DoctorStatus,
 } from "@/lib/api";
+import { Button } from "@/components/ui/button";
 
 const RANK: Record<DoctorStatus, number> = {
   fail: 0,
@@ -20,11 +21,12 @@ const LABEL: Record<DoctorStatus, string> = {
   pass: "OK",
 };
 
+/** The kind of `pt-chip` for each status. */
 const BADGE: Record<DoctorStatus, string> = {
-  fail: "bg-red-600/10 text-red-600",
-  warn: "bg-amber-500/10 text-amber-600",
-  info: "bg-text-primary/5 text-text-secondary",
-  pass: "bg-emerald-600/10 text-emerald-600",
+  fail: "bad",
+  warn: "warn",
+  info: "",
+  pass: "ok",
 };
 
 /** Groups ordered by their worst check, checks inside by status: fail first. */
@@ -142,14 +144,15 @@ export default function SystemSettings() {
               adds the Cloudflare-side checks.
             </p>
           </div>
-          <button
+          <Button
             type="button"
             onClick={runChecks}
             disabled={busy}
-            className="shrink-0 rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background hover:bg-text-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
+            size="sm"
+            className="shrink-0"
           >
             {busy ? "Checking…" : "Run checks"}
-          </button>
+          </Button>
         </div>
 
         {showChecks && report && (
@@ -167,7 +170,7 @@ export default function SystemSettings() {
                       data-status={check.status}
                     >
                       <span
-                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${BADGE[check.status]}`}
+                        className={`pt-chip shrink-0 ${BADGE[check.status]}`}
                       >
                         {LABEL[check.status]}
                       </span>
@@ -191,7 +194,7 @@ export default function SystemSettings() {
       </div>
 
       {error && (
-        <p className="text-xs text-red-600" role="alert">
+        <p className="text-xs text-destructive" role="alert">
           {error}
         </p>
       )}

@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { fetchListMemberships, type ListMembershipSummary } from "@/lib/api";
 
+/** The kind of `pt-chip` for each status. */
 const STATUS_STYLE: Record<ListMembershipSummary["status"], string> = {
-  subscribed: "bg-emerald-500/10 text-emerald-700",
-  unsubscribed: "bg-bg-muted text-text-tertiary",
+  subscribed: "ok",
+  unsubscribed: "",
 };
 
 /**
@@ -41,7 +42,7 @@ export default function PersonListMemberships({ email }: { email: string }) {
         <Link
           key={m.listId}
           to={`/lists/${m.listId}`}
-          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${STATUS_STYLE[m.status]}`}
+          className={`pt-chip wrap ${STATUS_STYLE[m.status]}`}
           title={`${m.listName} — ${m.status}`}
         >
           {m.listName}

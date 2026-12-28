@@ -8,7 +8,7 @@
 // "Mailbox fixture message".
 import type { Page } from "@playwright/test";
 import { test, expect } from "../fixtures/test";
-import { truncateAndReseed } from "../support/reset-db";
+import { seedManyPeople, truncateAndReseed } from "../support/reset-db";
 import { TEST_IDS } from "../support/selectors";
 
 const SUBJECT = "Mailbox fixture message";
@@ -60,5 +60,57 @@ test.describe.serial("inbox row state", () => {
       other.getByTestId(TEST_IDS.mailMessageRow).filter({ hasText: SUBJECT }),
     ).toHaveCount(0);
     await other.close();
+  });
+
+  test("unchecking a row ends Select all: the others only go to Trash", async ({
+    page,
+  }) => {
+    truncateAndReseed();
+    seedManyPeople(45);
+    try {
+      await page.goto("/");
+      await page.getByRole("button", { name: "Table", exact: true }).click();
+      await page
+        .getByRole("checkbox", { name: "Select all on page" })
+        .check({ force: true });
+      // The phone's bar is in the page too.
+      const bar = page.getByTestId("selection-bar").filter({ visible: true });
+      await expect(bar).toContainText("40");
+      await bar.getByTestId("select-all-matching").click();
+      await expect(bar).toContainText("selected (all)");
+
+      // Every row they take is checked, on the next page too.
+      await page.getByRole("button", { name: "Next page" }).click();
+      await expect(
+        page.getByRole("checkbox", { name: "Select Row 041" }),
+      ).toBeChecked();
+      await expect(bar).toContainText("selected (all)");
+      await page.getByRole("button", { name: "Previous page" }).click();
+      await expect(
+        page.getByRole("checkbox", { name: "Select Row 002" }),
+      ).toBeChecked();
+
+      await page
+        .getByRole("checkbox", { name: "Select Row 002" })
+        .uncheck({ force: true });
+      await expect(bar).not.toContainText("selected (all)");
+      await expect(bar).toContainText("39");
+
+      await bar.getByTestId("selection-trash").click();
+      await expect(
+        page.getByText("39 conversations moved to Trash"),
+      ).toBeVisible();
+      await expect
+        .poll(async () => {
+          const res = await page.request.get(
+            "/api/people/grouped?folder=trash&limit=100",
+          );
+          const { data } = (await res.json()) as { data: { id: string }[] };
+          return [data.length, data.some((row) => row.id === "p_row_002")];
+        })
+        .toEqual([39, false]);
+    } finally {
+      truncateAndReseed();
+    }
   });
 });

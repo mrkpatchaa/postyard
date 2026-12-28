@@ -32,6 +32,17 @@ test.describe.serial("audit log", () => {
     await expect(details).toContainText('"key": "brand_name"');
     await expect(details).toContainText(brand);
 
+    // The keyboard closes and opens it as well.
+    const button = row.getByRole("button", { name: /^Details, / });
+    await button.focus();
+    await page.keyboard.press("Enter");
+    await expect(details).toHaveCount(0);
+    await page.keyboard.press("Space");
+    await expect(
+      row.getByRole("button", { name: /^Details, /, expanded: true }),
+    ).toBeFocused();
+    await expect(details).toContainText(brand);
+
     // Narrowing to another group of actions hides it; resetting brings it back.
     await page.getByLabel("Text").fill("no such event anywhere");
     await page.getByRole("button", { name: "Apply filters" }).click();

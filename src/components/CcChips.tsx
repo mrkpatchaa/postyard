@@ -70,7 +70,7 @@ export default function CcChips({
             key={c.email}
             title={c.email}
             className={cn(
-              "inline-flex items-center gap-1 h-5 rounded-full border px-2 text-[11.5px] font-medium leading-none",
+              "inline-flex min-h-5 max-w-full items-center gap-1 wrap-anywhere rounded-full border px-2 text-[11.5px] font-medium leading-none",
               internal
                 ? "border-accent-subtle bg-accent-subtle text-accent-subtle-fg"
                 : "border-border bg-bg-subtle text-text-secondary",
@@ -154,7 +154,7 @@ function ChipPlain({
     <span
       title={entry.email}
       className={cn(
-        "inline-flex items-center h-5 rounded-full border px-2 text-[11.5px] font-medium leading-none",
+        "inline-flex min-h-5 max-w-full items-center wrap-anywhere rounded-full border px-2 text-[11.5px] font-medium leading-none",
         internal
           ? "border-accent-subtle bg-accent-subtle text-accent-subtle-fg"
           : "border-border bg-bg-subtle text-text-secondary",

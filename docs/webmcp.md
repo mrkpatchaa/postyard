@@ -40,6 +40,20 @@ is present, Postyard falls back to loading the
 [`@mcp-b/global`](https://www.npmjs.com/package/@mcp-b/global) polyfill so the
 same tools still register.
 
+The **WebMCP** badge in the top bar shows how many tools are registered in the
+page now, and is hidden when there are none. Browsers only accept tools from a
+page that has its own agent cluster, which Postyard asks for with the
+`Origin-Agent-Cluster: ?1` header (Safari does not give one by default). When
+the browser refuses a tool, the console says why.
+
+If the badge is missing in Safari, open Postyard in a new tab. This happens in
+two cases:
+
+- The tab was already open before Postyard was updated to send the header. A
+  reload does not help: the tab keeps its old setting.
+- You reloaded the page. Safari (seen in 27.3) drops the tools after a reload,
+  even with the header.
+
 ## Safety model
 
 - **Session-scoped.** The agent can only do what the signed-in user's session

@@ -40,7 +40,7 @@ export function inlineDataImages(params: SendEmailParams): SendEmailParams {
       if (!cid) {
         const content = decodeBase64(b64);
         if (!content) return match;
-        cid = `${crypto.randomUUID()}@saasmail`;
+        cid = `${crypto.randomUUID()}@postyard`;
         cidByUri.set(key, cid);
         const type = contentType.toLowerCase();
         const ext = EXTENSIONS[type] ?? type.slice("image/".length);

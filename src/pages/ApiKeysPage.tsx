@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   Dialog,
   DialogContent,
@@ -25,6 +25,8 @@ import type {
 } from "@/lib/api";
 import { useSession } from "@/lib/auth-client";
 import PageHeader, { PageContainer } from "@/components/PageHeader";
+import LoadError from "@/components/LoadError";
+import { failureMessage } from "@/lib/error-message";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -34,29 +36,63 @@ export default function ApiKeysPage() {
   const [keyInfo, setKeyInfo] = useState<ApiKeyInfo | null>(null);
   const [newKey, setNewKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // Whether the user has a key is not known: a new one would replace it.
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [confirmAction, setConfirmAction] = useState<
     "regenerate" | "revoke" | null
   >(null);
 
-  useEffect(() => {
+  function loadKey() {
+    setLoading(true);
     fetchApiKeyInfo()
-      .then((keyRes) => setKeyInfo(keyRes.key))
+      .then((keyRes) => {
+        setKeyInfo(keyRes.key);
+        setLoadFailed(false);
+      })
+      .catch(() => setLoadFailed(true))
       .finally(() => setLoading(false));
-  }, []);
+  }
+
+  useEffect(loadKey, []);
+
+  function askConfirm(action: "regenerate" | "revoke") {
+    setActionError(null);
+    setConfirmAction(action);
+  }
 
   async function handleGenerate() {
-    const res = await generateApiKey();
-    setNewKey(res.key);
-    setKeyInfo({ prefix: res.prefix, createdAt: res.createdAt });
-    setConfirmAction(null);
+    setBusy(true);
+    setActionError(null);
+    try {
+      const res = await generateApiKey();
+      setNewKey(res.key);
+      setKeyInfo({ prefix: res.prefix, createdAt: res.createdAt });
+      setConfirmAction(null);
+    } catch (err) {
+      setActionError(
+        failureMessage(err, "The API key could not be generated."),
+      );
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function handleRevoke() {
-    await revokeApiKey();
-    setKeyInfo(null);
-    setNewKey(null);
-    setConfirmAction(null);
+    setBusy(true);
+    setActionError(null);
+    try {
+      await revokeApiKey();
+      setKeyInfo(null);
+      setNewKey(null);
+      setConfirmAction(null);
+    } catch (err) {
+      setActionError(failureMessage(err, "The API key could not be revoked."));
+    } finally {
+      setBusy(false);
+    }
   }
 
   function handleCopy() {
@@ -70,17 +106,26 @@ export default function ApiKeysPage() {
     <PageContainer>
       <PageHeader
         title="API keys"
-        subtitle="Issue scoped API keys for programmatic access — send email, manage templates, enroll contacts, and query inbox data."
+        subtitle="Your API key acts as you: it can send email, manage templates, enroll contacts and read your inboxes."
       />
 
       <div className="max-w-3xl space-y-5">
-        {loading ? (
-          <div className="pt-card space-y-3 p-5" aria-busy="true">
-            <span className="pt-skel block h-4 w-1/3" />
-            <span className="pt-skel block h-3 w-1/2" />
-          </div>
+        {loading && !loadFailed ? (
+          <KeySkeleton />
         ) : (
           <>
+            {/* "Try again" leaves the webhook form below as it is. */}
+            {loadFailed &&
+              (loading ? (
+                <KeySkeleton />
+              ) : (
+                <LoadError
+                  message="Your API key could not be loaded."
+                  onRetry={loadKey}
+                  className="pt-card"
+                />
+              ))}
+
             {/* Newly generated key — must copy now */}
             {newKey && (
               <div className="rounded-2xl border border-warning-border bg-warning-bg p-4">
@@ -131,7 +176,7 @@ export default function ApiKeysPage() {
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() => setConfirmAction("regenerate")}
+                      onClick={() => askConfirm("regenerate")}
                     >
                       <RefreshCw />
                       Regenerate
@@ -139,7 +184,7 @@ export default function ApiKeysPage() {
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() => setConfirmAction("revoke")}
+                      onClick={() => askConfirm("revoke")}
                       className="text-destructive hover:bg-destructive-subtle"
                     >
                       <Trash2 />
@@ -150,13 +195,20 @@ export default function ApiKeysPage() {
               </div>
             )}
 
-            {!keyInfo && !newKey && (
+            {!loadFailed && !keyInfo && !newKey && (
               <div className="pt-card pt-empty">
                 <span className="ic">
                   <Key size={18} />
                 </span>
                 <p>Generate a key to use the API from your own code.</p>
-                <Button onClick={handleGenerate}>Generate API Key</Button>
+                <Button onClick={handleGenerate} disabled={busy}>
+                  Generate API Key
+                </Button>
+                {actionError && (
+                  <p role="alert" className="text-[13px] text-destructive">
+                    {actionError}
+                  </p>
+                )}
               </div>
             )}
 
@@ -179,12 +231,12 @@ export default function ApiKeysPage() {
                 <p className="mt-3 text-[13px] text-text-secondary">
                   The key acts as your user account. See the{" "}
                   <a
-                    href="/swagger-ui"
+                    href="/doc"
                     className="font-medium text-accent-subtle-fg underline-offset-2 hover:underline"
                   >
-                    API docs
+                    API description
                   </a>{" "}
-                  for available endpoints.
+                  (OpenAPI, JSON) for the available endpoints.
                 </p>
               </div>
             </section>
@@ -197,7 +249,7 @@ export default function ApiKeysPage() {
       {/* Confirmation dialog */}
       <Dialog
         open={confirmAction !== null}
-        onOpenChange={() => setConfirmAction(null)}
+        onOpenChange={() => !busy && setConfirmAction(null)}
       >
         <DialogContent>
           <DialogHeader>
@@ -212,11 +264,21 @@ export default function ApiKeysPage() {
               ? "This will invalidate your current key and generate a new one. Any integrations using the old key will stop working."
               : "This will permanently delete your API key. Any integrations using it will stop working."}
           </p>
+          {actionError && (
+            <p role="alert" className="text-[13px] text-destructive">
+              {actionError}
+            </p>
+          )}
           <div className="mt-2 flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setConfirmAction(null)}>
+            <Button
+              variant="outline"
+              onClick={() => setConfirmAction(null)}
+              disabled={busy}
+            >
               Cancel
             </Button>
             <Button
+              disabled={busy}
               variant={confirmAction === "revoke" ? "destructive" : "default"}
               onClick={
                 confirmAction === "regenerate" ? handleGenerate : handleRevoke
@@ -228,6 +290,15 @@ export default function ApiKeysPage() {
         </DialogContent>
       </Dialog>
     </PageContainer>
+  );
+}
+
+function KeySkeleton() {
+  return (
+    <div className="pt-card space-y-3 p-5" aria-busy="true">
+      <span className="pt-skel block h-4 w-1/3" />
+      <span className="pt-skel block h-3 w-1/2" />
+    </div>
   );
 }
 
@@ -271,7 +342,14 @@ function WebhookSection() {
     at: number;
     reason: string | null;
   } | null>(null);
+  // Saving an empty form would switch off a webhook that did not load: the
+  // form is off until the settings were read once. The ref keeps a second
+  // answer from replacing what was typed since the first.
+  const [configLoaded, setConfigLoaded] = useState(false);
+  const configRead = useRef(false);
+  const [configFailed, setConfigFailed] = useState(false);
   const [deliveries, setDeliveries] = useState<WebhookDeliveryInfo[]>([]);
+  const [deliveriesFailed, setDeliveriesFailed] = useState(false);
   const [testEvent, setTestEvent] = useState<WebhookEvent>("message.received");
   const [secret, setSecret] = useState(""); // blank = unchanged on save
   const [busy, setBusy] = useState(false);
@@ -299,14 +377,29 @@ function WebhookSection() {
 
   function loadDeliveries() {
     fetchWebhookDeliveries(20)
-      .then((res) => setDeliveries(res.deliveries))
-      .catch(() => {});
+      .then((res) => {
+        setDeliveries(res.deliveries);
+        setDeliveriesFailed(false);
+      })
+      .catch(() => setDeliveriesFailed(true));
+  }
+
+  function loadConfig() {
+    fetchWebhookConfig()
+      .then((cfg) => {
+        if (configRead.current) return;
+        configRead.current = true;
+        applyConfig(cfg);
+        setConfigLoaded(true);
+        setConfigFailed(false);
+      })
+      .catch(() => {
+        if (!configRead.current) setConfigFailed(true);
+      });
   }
 
   useEffect(() => {
-    fetchWebhookConfig()
-      .then(applyConfig)
-      .catch(() => {});
+    loadConfig();
     loadDeliveries();
   }, []);
 
@@ -324,8 +417,10 @@ function WebhookSection() {
       applyConfig(await enableWebhook());
       setSuccess("Delivery events re-enabled.");
       loadDeliveries();
-    } catch {
-      setError("Failed to re-enable the delivery events.");
+    } catch (err) {
+      setError(
+        failureMessage(err, "The delivery events could not be re-enabled."),
+      );
     } finally {
       setBusy(false);
     }
@@ -348,8 +443,8 @@ function WebhookSection() {
       applyConfig(cfg);
       setSecret("");
       setSuccess(cfg.url ? "Webhook saved." : "Webhook disabled.");
-    } catch {
-      setError("Failed to save webhook.");
+    } catch (err) {
+      setError(failureMessage(err, "The webhook could not be saved."));
     } finally {
       setBusy(false);
     }
@@ -364,8 +459,8 @@ function WebhookSection() {
       setHasSecret(cfg.hasSecret);
       setSecret("");
       setSuccess("Signing secret cleared.");
-    } catch {
-      setError("Failed to clear secret.");
+    } catch (err) {
+      setError(failureMessage(err, "The signing secret could not be cleared."));
     } finally {
       setBusy(false);
     }
@@ -381,11 +476,23 @@ function WebhookSection() {
           ? `Test delivered (HTTP ${res.status}).`
           : `Test failed: ${res.error ?? `HTTP ${res.status}`}.`,
       );
-    } catch {
-      setTestResult("Test failed: request error.");
+    } catch (err) {
+      setTestResult(failureMessage(err, "Test failed: request error."));
     } finally {
       setBusy(false);
     }
+  }
+
+  const locked = busy || !configLoaded;
+
+  if (configFailed) {
+    return (
+      <LoadError
+        message="The webhook settings could not be loaded."
+        onRetry={loadConfig}
+        className="pt-card"
+      />
+    );
   }
 
   return (
@@ -423,7 +530,7 @@ function WebhookSection() {
               {paused.reason ? `: ${paused.reason}` : ""}. Nothing is sent, new
               inbound messages included, until you re-enable it.
             </span>
-            <Button size="sm" onClick={onEnable} disabled={busy}>
+            <Button size="sm" onClick={onEnable} disabled={locked}>
               Re-enable
             </Button>
           </div>
@@ -438,11 +545,11 @@ function WebhookSection() {
           </label>
           <Input
             id="webhook-url"
-            type="text"
+            type="url"
             value={url}
             onChange={(e) => setUrl(e.target.value)}
             placeholder="https://your-automation/webhook"
-            disabled={busy}
+            disabled={locked}
             className="font-code"
           />
         </div>
@@ -460,7 +567,7 @@ function WebhookSection() {
                 <input
                   type="checkbox"
                   checked={events.includes(event)}
-                  disabled={busy}
+                  disabled={locked}
                   onChange={(e) => toggleEvent(event, e.target.checked)}
                 />
                 <code className="font-code text-text-primary">{event}</code>
@@ -486,14 +593,14 @@ function WebhookSection() {
             placeholder={
               hasSecret ? "•••••••• (set — leave blank to keep)" : "none"
             }
-            disabled={busy}
+            disabled={locked}
             className="max-w-sm"
           />
           {hasSecret && (
             <button
               type="button"
               onClick={onClearSecret}
-              disabled={busy}
+              disabled={locked}
               className="text-xs text-text-secondary hover:text-text-primary hover:underline disabled:opacity-60"
             >
               Clear secret
@@ -533,7 +640,7 @@ function WebhookSection() {
         )}
 
         <div className="mt-5 flex flex-wrap items-center gap-2">
-          <Button onClick={onSave} disabled={busy}>
+          <Button onClick={onSave} disabled={locked}>
             {busy ? "Saving…" : "Save"}
           </Button>
           <label htmlFor="webhook-test-event" className="sr-only">
@@ -543,7 +650,7 @@ function WebhookSection() {
             id="webhook-test-event"
             value={testEvent}
             onChange={(e) => setTestEvent(e.target.value as WebhookEvent)}
-            disabled={busy}
+            disabled={locked}
             className="font-code h-8 rounded-md border border-border bg-card px-2 text-xs text-text-primary"
           >
             {WEBHOOK_EVENTS.map((event) => (
@@ -555,7 +662,7 @@ function WebhookSection() {
           <Button
             variant="outline"
             onClick={onTest}
-            disabled={busy || !url.trim()}
+            disabled={locked || !url.trim()}
           >
             Send test
           </Button>
@@ -565,7 +672,13 @@ function WebhookSection() {
           <p className="text-[13px] font-medium text-text-primary">
             Recent deliveries
           </p>
-          {deliveries.length === 0 ? (
+          {deliveriesFailed ? (
+            <LoadError
+              message="The deliveries could not be loaded."
+              onRetry={loadDeliveries}
+              className="py-6"
+            />
+          ) : deliveries.length === 0 ? (
             <p className="mt-1 text-xs text-text-tertiary">
               No deliveries yet.
             </p>

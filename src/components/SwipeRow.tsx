@@ -13,6 +13,7 @@ const MAX = 150;
  * clearly moved sideways.
  */
 export default function SwipeRow({
+  rowKey,
   className,
   innerClassName,
   children,
@@ -21,6 +22,8 @@ export default function SwipeRow({
   archived,
   starred,
 }: {
+  /** The row's `data-key`: see `focusedRowKey`. */
+  rowKey: string;
   className?: string;
   innerClassName?: string;
   children: ReactNode;
@@ -43,6 +46,7 @@ export default function SwipeRow({
 
   return (
     <li
+      data-key={rowKey}
       className={cn("relative overflow-hidden", className)}
       style={enabled ? { touchAction: "pan-y" } : undefined}
       onPointerDown={(e) => {

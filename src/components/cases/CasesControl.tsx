@@ -84,7 +84,7 @@ export default function CasesControl({ inbox, onChange }: Props) {
 
   return (
     <div className="mt-2 max-w-[220px] space-y-1">
-      <label className="flex items-center gap-2 text-[11px] font-medium text-text-secondary">
+      <label className="flex items-center gap-2 text-[11px] font-medium text-text-secondary pointer-coarse:min-h-11">
         <button
           type="button"
           role="switch"

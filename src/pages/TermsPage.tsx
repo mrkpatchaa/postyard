@@ -2,7 +2,10 @@ import LegalLayout from "@/components/LegalLayout";
 
 export default function TermsPage() {
   return (
-    <LegalLayout title="Terms of Service" lastUpdated="December 20, 2026">
+    <LegalLayout
+      title="Postyard software terms"
+      lastUpdated="December 27, 2026"
+    >
       <p>
         <strong>Postyard</strong> is open-source self-hosted email
         infrastructure. These terms apply to your use of the Postyard source
@@ -37,11 +40,13 @@ export default function TermsPage() {
 
       <h2>2. Self-hosted, no central service</h2>
       <p>
-        Every Postyard deployment runs entirely inside <strong>your</strong>{" "}
-        Cloudflare account, using your own bindings (D1, R2, Queues, Durable
-        Objects, Email Routing) and any optional outbound provider you
-        configure. The Postyard project does not operate any backend that
-        receives, stores, or processes email on your behalf.
+        Every Postyard deployment runs in <strong>your</strong> Cloudflare
+        account, using your own bindings (D1, R2, Queues, Durable Objects, Email
+        Routing). It also exchanges data with the services that you or your
+        members set up: mail providers, connected Gmail or Outlook mailboxes, an
+        AI provider, a webhook, forwarding addresses and connected apps. The
+        Postyard project does not operate any backend that receives, stores, or
+        processes email on your behalf.
       </p>
       <p>This means the project maintainers cannot:</p>
       <ul>

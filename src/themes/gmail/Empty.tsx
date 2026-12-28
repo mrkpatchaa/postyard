@@ -11,6 +11,7 @@ import {
   Trash2,
 } from "lucide-react";
 import type { ReactNode } from "react";
+import { FOLDER_EMPTY, UNREAD_EMPTY } from "@/lib/folder-empty";
 import { negatedOperators, type ListState } from "./lib";
 
 /** Calm, Gmail-style empty states per folder. */
@@ -22,8 +23,8 @@ export function EmptyState({
   onCompose: () => void;
 }) {
   let icon: ReactNode = <Inbox size={40} />;
-  let title = "Your inbox is empty";
-  let body: ReactNode = "New mail sent to any of your inboxes shows up here.";
+  let title = "";
+  let body: ReactNode = "";
 
   if (state.q || state.from || state.attachment) {
     icon = <Search size={40} />;
@@ -48,25 +49,18 @@ export function EmptyState({
     title = "There are no conversations with this label";
     body = `Mail sent to ${state.label} will appear here.`;
   } else if (state.unread) {
-    title = "No unread mail";
-    body = "You're all caught up.";
+    ({ title, body } = UNREAD_EMPTY);
   } else {
+    ({ title, body } = FOLDER_EMPTY[state.folder] ?? FOLDER_EMPTY.inbox);
     switch (state.folder) {
       case "starred":
         icon = <Star size={40} />;
-        title = "No starred messages";
-        body =
-          "Stars let you give conversations a special status to make them easier to find. To star one, click the star outline beside any conversation.";
         break;
       case "snoozed":
         icon = <Clock size={40} />;
-        title = "Nothing snoozed";
-        body =
-          "Snoozed conversations leave your inbox and come back to the top at the time you choose.";
         break;
       case "sent":
         icon = <SendHorizontal size={40} />;
-        title = "No sent messages";
         body = (
           <>
             <button
@@ -81,27 +75,15 @@ export function EmptyState({
         break;
       case "drafts":
         icon = <StickyNote size={40} />;
-        title = "You don't have any saved drafts";
-        body =
-          "Saving a draft lets you keep a reply you aren't ready to send yet.";
         break;
       case "sequenced":
         icon = <ListTodo size={40} />;
-        title = "No sequenced conversations";
-        body =
-          "People enrolled in a sequence show up here while their follow-ups are scheduled.";
         break;
       case "trash":
         icon = <Trash2 size={40} />;
-        title = "No conversations in Trash";
-        body =
-          "Deleted conversations wait here until you empty Trash or delete them forever. New mail brings a conversation back.";
         break;
       case "archive":
         icon = <Archive size={40} />;
-        title = "Nothing archived";
-        body =
-          "Archived conversations stay out of your inbox until someone replies.";
         break;
       case "all":
         title = "No conversations";

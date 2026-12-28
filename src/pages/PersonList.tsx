@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, type MouseEventHandler, type ReactNode } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -16,13 +16,17 @@ import {
   type GroupedConversation,
 } from "@/lib/api";
 import GroupRow from "@/components/GroupRow";
+import { AvatarCheckbox, avatarsAway } from "@/components/RowCheckbox";
 import SwipeRow from "@/components/SwipeRow";
+import UnreadBadge, { UnreadBadgeSpace } from "@/components/UnreadBadge";
+import ListError from "@/components/ListError";
 import {
   MailActionButtons,
   MailRowMenu,
   type MailActionHandlers,
 } from "@/components/MailActions";
 import { avatarColor, initials } from "@/lib/avatar";
+import { itemKey } from "@/hooks/useMailList";
 import { usePullToRefresh } from "@/hooks/usePullToRefresh";
 
 interface PersonListProps {
@@ -41,6 +45,8 @@ interface PersonListProps {
   isAdmin?: boolean;
   selectedIds?: Set<string>;
   onToggleSelected?: (id: string) => void;
+  selectedConversationIds?: Set<string>;
+  onToggleSelectedConversation?: (id: string) => void;
   onMarkPersonRead?: (id: string) => void;
   onMarkConversationRead?: (id: string) => void;
   /**
@@ -60,7 +66,16 @@ interface PersonListProps {
    */
   mailActions?: (item: GroupedItem) => MailActionHandlers;
   /** Shown when the list is empty (depends on the folder). */
-  emptyMessage?: string;
+  empty?: { title: string; body: string };
+  /** The last load failed: said in place of the empty text, or above the rows. */
+  error?: boolean;
+  onRetry?: () => void;
+  /** Stands above the rows (unsent messages, in Drafts). */
+  above?: ReactNode;
+  /** `above` has something: an empty list doesn't say that it is empty. */
+  hideEmpty?: boolean;
+  /** Around the rows: drops the second click of a double click. */
+  onRowsClickCapture?: MouseEventHandler;
 }
 
 function formatTime(ts: number) {
@@ -81,7 +96,11 @@ function formatTime(ts: number) {
   if (diffH < 24 * 7) {
     return date.toLocaleDateString([], { weekday: "short" });
   }
-  return date.toLocaleDateString([], { month: "short", day: "numeric" });
+  return date.toLocaleDateString([], {
+    month: "short",
+    day: "numeric",
+    year: date.getFullYear() === now.getFullYear() ? undefined : "numeric",
+  });
 }
 
 export default function PersonList({
@@ -98,12 +117,19 @@ export default function PersonList({
   isAdmin,
   selectedIds,
   onToggleSelected,
+  selectedConversationIds,
+  onToggleSelectedConversation,
   onMarkPersonRead,
   onMarkConversationRead,
   onRefresh,
   compact = false,
   mailActions,
-  emptyMessage,
+  empty,
+  error = false,
+  onRetry,
+  above,
+  hideEmpty = false,
+  onRowsClickCapture,
 }: PersonListProps) {
   // Mobile pull-to-refresh on the scrollable list. No-op when onRefresh isn't
   // provided (e.g. the handler is wired through from InboxPage).
@@ -122,6 +148,8 @@ export default function PersonList({
     (it): it is GroupedPerson => it.type === "person",
   );
   void persons; // eslint shut-up; we use it conceptually below
+  const anySelected =
+    (selectedIds?.size ?? 0) + (selectedConversationIds?.size ?? 0) > 0;
 
   const showingRange = useMemo(() => {
     if (total === 0) return "0";
@@ -178,22 +206,24 @@ export default function PersonList({
               pullDistance === 0 ? "transform 0.2s ease-out" : undefined,
           }}
         >
+          {error && items.length > 0 && <ListError hasRows onRetry={onRetry} />}
+          {above}
           {loading && items.length === 0 ? (
             <ListSkeleton compact={compact} />
-          ) : items.length === 0 ? (
+          ) : error && items.length === 0 ? (
+            <ListError hasRows={false} onRetry={onRetry} />
+          ) : items.length === 0 && hideEmpty ? null : items.length === 0 ? (
             <div className="pt-empty py-20">
               <p className="font-medium text-text-primary">
-                {emptyMessage ?? "No conversations here"}
+                {empty?.title ?? "No conversations here"}
               </p>
-              <p className="text-[13px]">
-                Try a different search, or wait for new mail.
-              </p>
+              {empty?.body && <p className="text-[13px]">{empty.body}</p>}
             </div>
           ) : (
             <ul
+              onClickCapture={onRowsClickCapture}
               className={cn(
-                // Clear the phone's floating Compose button.
-                "pb-24 sm:pb-0",
+                "fab-room",
                 loading && "opacity-60 transition-opacity",
               )}
             >
@@ -206,6 +236,9 @@ export default function PersonList({
                       isSelected={selectedConversationId === item.id}
                       onSelect={() => onSelectConversation(item)}
                       onMarkRead={onMarkConversationRead}
+                      isChecked={selectedConversationIds?.has(item.id) ?? false}
+                      anySelected={anySelected}
+                      onToggleSelected={onToggleSelectedConversation}
                       compact={compact}
                       actions={mailActions?.(item)}
                     />
@@ -215,7 +248,6 @@ export default function PersonList({
                 const isSelected = selectedPersonId === person.id;
                 const isChecked = selectedIds?.has(person.id) ?? false;
                 const selectionMode = selectedIds !== undefined;
-                const anySelected = (selectedIds?.size ?? 0) > 0;
                 const color = avatarColor(person.email);
                 const display = person.name || person.email;
                 const unread = person.unreadCount > 0;
@@ -229,6 +261,7 @@ export default function PersonList({
                 return (
                   <SwipeRow
                     key={person.id}
+                    rowKey={itemKey(person)}
                     className="group border-b border-border-subtle"
                     innerClassName={cn(
                       "transition-colors",
@@ -256,74 +289,39 @@ export default function PersonList({
                       />
                     )}
 
+                    {selectionMode && !compact && (
+                      <AvatarCheckbox
+                        shown={anySelected}
+                        checked={isChecked}
+                        onChange={() => onToggleSelected?.(person.id)}
+                        label={`Select ${display}`}
+                      />
+                    )}
                     <button
                       data-testid="person-row"
+                      data-open-row
                       data-person-id={person.id}
                       onClick={() => onSelectPerson(person)}
                       aria-current={isSelected ? "true" : undefined}
                       className={cn(
                         "flex w-full items-center gap-3 py-[calc(var(--sm-row-pad)+1px)] pl-4 pr-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/50",
                         compact && "justify-center px-2",
+                        hasMenu && "[@media(hover:none)]:pr-12",
                       )}
                     >
-                      {/* Avatar slot. On hover (or while anything is
-                          selected) the avatar turns into a checkbox. */}
+                      {/* Avatar slot, under the checkbox. */}
                       <span className="relative flex h-9 w-9 shrink-0 items-center justify-center">
                         <span
                           className={cn(
                             "flex h-9 w-9 items-center justify-center rounded-full text-[12px] font-semibold",
                             selectionMode &&
                               !compact &&
-                              (anySelected || isChecked
-                                ? "hidden"
-                                : "[@media(hover:hover)]:group-hover:hidden"),
+                              avatarsAway(anySelected),
                           )}
                           style={{ backgroundColor: color.bg, color: color.fg }}
                         >
                           {initials(person.name, person.email)}
                         </span>
-                        {selectionMode && !compact && (
-                          <span
-                            role="checkbox"
-                            aria-checked={isChecked}
-                            aria-label={`Select ${display}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onToggleSelected?.(person.id);
-                            }}
-                            className={cn(
-                              "h-9 w-9 cursor-pointer items-center justify-center",
-                              anySelected || isChecked
-                                ? "flex"
-                                : "hidden [@media(hover:hover)]:group-hover:flex",
-                            )}
-                          >
-                            <span
-                              className={cn(
-                                "flex h-[18px] w-[18px] items-center justify-center rounded-[5px] border transition-colors",
-                                isChecked
-                                  ? "border-accent bg-accent text-accent-foreground"
-                                  : "border-border-strong bg-card hover:border-text-tertiary",
-                              )}
-                            >
-                              {isChecked && (
-                                <svg
-                                  className="h-3 w-3"
-                                  viewBox="0 0 12 12"
-                                  fill="none"
-                                >
-                                  <path
-                                    d="M2.5 6.5L4.75 8.75L9.5 4"
-                                    stroke="currentColor"
-                                    strokeWidth="1.8"
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                  />
-                                </svg>
-                              )}
-                            </span>
-                          </span>
-                        )}
                         {compact && unread && (
                           <span
                             className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[9.5px] font-semibold text-accent-foreground ring-2 ring-card"
@@ -371,7 +369,7 @@ export default function PersonList({
                                 ? "font-semibold text-accent-subtle-fg"
                                 : "text-text-tertiary",
                               hasMenu &&
-                                "[@media(hover:hover)]:group-hover:opacity-0 [@media(hover:none)]:mr-8",
+                                "[@media(hover:hover)]:group-hover:opacity-0",
                             )}
                           >
                             {person.pinned && (
@@ -432,42 +430,36 @@ export default function PersonList({
                               aria-label="Has attachment"
                             />
                           )}
-                          {/* Click the unread badge to mark all read. */}
                           {unread && (
-                            <span
-                              role="button"
-                              tabIndex={0}
-                              data-testid="person-unread-badge"
-                              title="Mark all as read (Shift+I)"
-                              aria-label={`${person.unreadCount} unread. Mark all as read`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onMarkPersonRead?.(person.id);
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" || e.key === " ") {
-                                  e.preventDefault();
-                                  e.stopPropagation();
-                                  onMarkPersonRead?.(person.id);
-                                }
-                              }}
-                              className="group/badge tabular flex h-[18px] min-w-[18px] shrink-0 cursor-pointer items-center justify-center rounded-full bg-accent px-1.5 text-[11px] font-semibold text-accent-foreground transition-transform active:scale-95"
-                            >
-                              <span className="group-hover/badge:hidden">
-                                {person.unreadCount}
-                              </span>
-                              <CheckCheck
-                                size={12}
-                                className="hidden group-hover/badge:block"
-                              />
-                            </span>
+                            <UnreadBadgeSpace count={person.unreadCount} />
                           )}
                         </div>
                       </div>
                     </button>
 
+                    {/* Click the unread badge to mark all read. */}
+                    {unread && !compact && (
+                      <UnreadBadge
+                        testId="person-unread-badge"
+                        count={person.unreadCount}
+                        onMarkRead={() => onMarkPersonRead?.(person.id)}
+                        className={cn(
+                          "group/badge transition-transform active:scale-95",
+                          hasMenu && "[@media(hover:none)]:right-12",
+                        )}
+                      >
+                        <span className="group-hover/badge:hidden">
+                          {person.unreadCount}
+                        </span>
+                        <CheckCheck
+                          size={12}
+                          className="hidden group-hover/badge:block"
+                        />
+                      </UnreadBadge>
+                    )}
+
                     {hasMenu && (
-                      <div className="absolute bottom-1.5 right-2 flex items-center gap-0.5">
+                      <div className="absolute bottom-1.5 right-2 flex items-center gap-0.5 [@media(hover:none)]:inset-y-0 [@media(hover:none)]:right-0">
                         {/* Desktop hover bar */}
                         <div className="hidden rounded-lg bg-card/95 shadow-card ring-1 ring-border [@media(hover:hover)]:group-hover:flex [@media(hover:hover)]:group-has-[:focus-visible]:flex">
                           <MailActionButtons
@@ -486,7 +478,7 @@ export default function PersonList({
                         <MailRowMenu
                           state={person}
                           handlers={handlers}
-                          className="-mr-1.5 -mt-0.5 h-10 w-10 [@media(hover:hover)]:hidden"
+                          className="h-11 w-11 [@media(hover:hover)]:hidden"
                         />
                       </div>
                     )}
@@ -503,7 +495,7 @@ export default function PersonList({
           <button
             onClick={() => onPageChange(Math.max(1, page - 1))}
             disabled={page <= 1}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary disabled:opacity-30 disabled:hover:bg-transparent"
+            className="flex h-8 w-8 items-center justify-center rounded-lg pointer-coarse:size-11 text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary disabled:opacity-30 disabled:hover:bg-transparent"
             aria-label="Previous page"
           >
             <ChevronLeft size={15} />
@@ -514,7 +506,7 @@ export default function PersonList({
           <button
             onClick={() => onPageChange(Math.min(totalPages, page + 1))}
             disabled={page >= totalPages}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary disabled:opacity-30 disabled:hover:bg-transparent"
+            className="flex h-8 w-8 items-center justify-center rounded-lg pointer-coarse:size-11 text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary disabled:opacity-30 disabled:hover:bg-transparent"
             aria-label="Next page"
           >
             <ChevronRight size={15} />

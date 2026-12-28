@@ -1,5 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { env, exports } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
 import { makeSignature } from "better-auth/crypto";
 import { convertArrayToReadableStream, MockLanguageModelV4 } from "ai/test";
 import { tool, type UIMessage } from "ai";
@@ -10,10 +11,11 @@ import {
   toolApprovalUpdate,
 } from "agents/chat";
 import worker from "../index";
-import { sessions } from "../db/auth.schema";
+import { sessions, users } from "../db/auth.schema";
 import { inboxPermissions } from "../db/inbox-permissions.schema";
 import { senderIdentities } from "../db/sender-identities.schema";
 import { inboxConversationState } from "../db/inbox-conversation-state.schema";
+import { eq } from "drizzle-orm";
 import { z } from "zod";
 import {
   buildMailAgentInstructions,
@@ -22,6 +24,7 @@ import {
   prepareApprovalMessages,
   runMailAgentChat,
   streamMailAgentTurn,
+  type MailAgent,
   type AgentApprovalLedger,
   type AgentApprovalLedgerEntry,
 } from "../agent/mail-agent";
@@ -221,6 +224,89 @@ describe("agent session runtime", () => {
     );
 
     expect(response.status).toBe(403);
+  });
+
+  it("does not reach another user's chat through the caller's own", async () => {
+    const alice = await createTestUser({
+      id: "agent-sub-alice",
+      email: "agent-sub-alice@example.com",
+    });
+    const bob = await createTestUser({
+      id: "agent-sub-bob",
+      email: "agent-sub-bob@example.com",
+    });
+    const openChat = async (apiKey: string) => {
+      const res = await authFetch("/api/agent/sessions", {
+        method: "POST",
+        apiKey,
+        body: "{}",
+      });
+      return ((await res.json()) as { instanceName: string }).instanceName;
+    };
+    const aliceChat = await openChat(alice.apiKey);
+    const bobChat = await openChat(bob.apiKey);
+    await runInDurableObject(
+      env.MAIL_AGENT.get(env.MAIL_AGENT.idFromName(bobChat)),
+      (agent) =>
+        (agent as unknown as MailAgent).persistMessages([
+          {
+            id: "bob-message",
+            role: "user",
+            parts: [{ type: "text", text: "Only for Bob" }],
+          },
+        ]),
+    );
+    const own = await authFetch(`/agents/mail-agent/${bobChat}/get-messages`, {
+      apiKey: bob.apiKey,
+    });
+    expect(await own.text()).toContain("Only for Bob");
+
+    const throughAlice = `/agents/mail-agent/${aliceChat}/sub/mail-agent/${bobChat}`;
+    const read = await authFetch(`${throughAlice}/get-messages`, {
+      apiKey: alice.apiKey,
+    });
+    // A socket opened there would run its turns as Bob.
+    const socket = await authFetch(throughAlice, {
+      apiKey: alice.apiKey,
+      headers: { Upgrade: "websocket" },
+    });
+    expect([read.status, socket.status]).toEqual([404, 404]);
+    expect(await read.json()).toEqual({ error: "Not found" });
+    expect(socket.webSocket).toBeFalsy();
+  });
+
+  it("does not open another user's chat named in a sub-agent header", async () => {
+    const alice = await createTestUser({
+      id: "agent-header-alice",
+      email: "agent-header-alice@example.com",
+    });
+    await createTestUser({
+      id: "agent-header-bob",
+      email: "agent-header-bob@example.com",
+    });
+    const created = await authFetch("/api/agent/sessions", {
+      method: "POST",
+      apiKey: alice.apiKey,
+      body: "{}",
+    });
+    const { instanceName: aliceChat } = (await created.json()) as {
+      instanceName: string;
+    };
+    const bobChat = "u-agent-header-bob-s-one";
+    const path = `/agents/mail-agent/${aliceChat}`;
+
+    // The agents library sets this header itself after `onBeforeSubAgent`,
+    // and believes one that comes from outside.
+    const res = await authFetch(path, {
+      apiKey: alice.apiKey,
+      headers: {
+        Upgrade: "websocket",
+        "x-cf-agents-subagent-url": `http://localhost${path}/sub/mail-agent/${bobChat}`,
+      },
+    });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "Not found" });
+    expect(res.webSocket).toBeFalsy();
   });
 
   it("runs a turn without lifecycle props when the session row exists", async () => {
@@ -568,7 +654,7 @@ describe("agent session runtime", () => {
         ]),
       }),
     });
-    const response = await runMailAgentChat({
+    const answer: Parameters<typeof runMailAgentChat>[0] = {
       db,
       env: {
         BETTER_AUTH_SECRET: (env as any).BETTER_AUTH_SECRET as string,
@@ -591,7 +677,9 @@ describe("agent session runtime", () => {
       persistMessages: async () => {
         throw new Error("valid ledger restoration must not rewrite transcript");
       },
-    });
+    };
+
+    const response = await runMailAgentChat(answer);
     const streamed = await response.text();
 
     expect(streamed).not.toContain('"type":"error"');
@@ -670,7 +758,7 @@ describe("agent session runtime", () => {
         persisted = nextMessages;
       },
     });
-    await response.text();
+    await expect(response.text()).rejects.toThrow("This approval expired.");
 
     const repairedPart = persisted?.[1]?.parts[0] as
       | {
@@ -880,7 +968,7 @@ describe("agent session runtime", () => {
     expect(await db.select().from(inboxConversationState)).toHaveLength(0);
   });
 
-  it("rejects a turn after its agent session is deleted", async () => {
+  it("rejects a turn after its agent session is deleted or its user is banned", async () => {
     const alice = await createTestUser({
       id: "agent-deleted-alice",
       email: "agent-deleted-alice@example.com",
@@ -895,32 +983,40 @@ describe("agent session runtime", () => {
       instanceName: string;
     };
 
+    const expectTurnRefused = async () => {
+      const model = new MockLanguageModelV4();
+      const response = await runMailAgentChat({
+        db: getDb(),
+        env: {
+          BETTER_AUTH_SECRET: (env as any).BETTER_AUTH_SECRET as string,
+        },
+        instanceName: session.instanceName,
+        messages: [
+          {
+            id: "user-refused-turn",
+            role: "user",
+            parts: [{ type: "text", text: "Are you there?" }],
+          },
+        ],
+        modelOverride: model,
+      });
+      expect(response.status).toBe(404);
+      expect(response.body).toBeNull();
+      expect(model.doStreamCalls).toHaveLength(0);
+    };
+    const setBanned = (banned: boolean) =>
+      getDb().update(users).set({ banned }).where(eq(users.id, alice.userId));
+
+    await setBanned(true);
+    await expectTurnRefused();
+    await setBanned(false);
+
     const deleteRes = await authFetch(`/api/agent/sessions/${session.id}`, {
       method: "DELETE",
       apiKey: alice.apiKey,
     });
     expect(deleteRes.status).toBe(200);
-
-    const response = await runMailAgentChat({
-      db: getDb(),
-      env: {
-        BETTER_AUTH_SECRET: (env as any).BETTER_AUTH_SECRET as string,
-      },
-      instanceName: session.instanceName,
-      messages: [
-        {
-          id: "user-after-delete",
-          role: "user",
-          parts: [{ type: "text", text: "Are you there?" }],
-        },
-      ],
-      modelOverride: new MockLanguageModelV4(),
-    });
-
-    expect(response.status).toBe(404);
-    expect(await response.json()).toEqual({
-      error: "Agent session not found",
-    });
+    await expectTurnRefused();
   });
 
   it("requires a passkey for session-cookie agent requests when the gate is on", async () => {
@@ -1450,9 +1546,7 @@ describe("agent model loop", () => {
       messages: staleMessages,
       modelOverride: shouldNotRunModel,
     });
-    const expiredBody = await expiredResponse.text();
-
-    expect(expiredBody).toContain(
+    await expect(expiredResponse.text()).rejects.toThrow(
       "This approval expired. Ask the agent again.",
     );
     expect(shouldNotRunModel.doStreamCalls).toHaveLength(0);

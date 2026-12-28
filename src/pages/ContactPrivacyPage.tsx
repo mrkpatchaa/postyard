@@ -2,6 +2,7 @@ import { useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import { eraseContact, exportContact, type ContactExport } from "@/lib/api";
 import PageHeader, { PageContainer } from "@/components/PageHeader";
+import { Button } from "@/components/ui/button";
 
 function formatDate(ts: number | null): string {
   return ts ? new Date(ts * 1000).toLocaleString() : "—";
@@ -93,13 +94,9 @@ export default function ContactPrivacyPage() {
               className="w-full rounded-[6px] border border-border bg-card px-3 py-2 text-sm"
             />
           </label>
-          <button
-            type="submit"
-            disabled={busy}
-            className="rounded-[8px] bg-text-primary px-4 py-2 text-sm font-medium text-background disabled:opacity-50"
-          >
+          <Button type="submit" disabled={busy}>
             {busy ? "Looking up…" : "Look up"}
-          </button>
+          </Button>
         </form>
 
         {status && <p className="text-xs text-text-secondary">{status}</p>}
@@ -160,7 +157,7 @@ export default function ContactPrivacyPage() {
               <button
                 onClick={handleErase}
                 disabled={busy}
-                className="inline-flex items-center gap-1.5 rounded-[6px] px-3 py-2 text-xs font-medium text-red-600 ring-1 ring-border hover:bg-red-500/5 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-[6px] px-3 py-2 text-xs font-medium text-destructive ring-1 ring-border hover:bg-destructive-subtle disabled:opacity-50"
               >
                 <ShieldAlert size={12} />
                 Erase this address

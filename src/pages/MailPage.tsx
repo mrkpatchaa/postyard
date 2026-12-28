@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import {
   useNavigate,
   useOutletContext,
@@ -6,6 +7,8 @@ import {
   useSearchParams,
 } from "react-router-dom";
 import { nanoid } from "nanoid";
+import LoadError from "@/components/LoadError";
+import SingleLettersOff from "@/components/SingleLettersOff";
 import MailFolderRail, {
   SYSTEM_FOLDERS,
 } from "@/components/mail/MailFolderRail";
@@ -37,12 +40,28 @@ import {
   type Stats,
 } from "@/lib/api";
 import type { ComposePrefill } from "@/pages/ComposeModal";
+import { useAnnounceResults, useAnnounceSelected } from "@/lib/announce";
+import { useSingleLetterShortcuts } from "@/lib/default-layout-settings";
+import {
+  focusRow,
+  focusedRowKey,
+  isSingleKey,
+  keyTargets,
+  mailKeysOff,
+  pressesControl,
+} from "@/lib/shortcuts";
 import { showToast } from "@/lib/toast";
 import { type SystemFolder, useMailMessages } from "@/hooks/useMailMessages";
 import { useCaseInboxes } from "@/hooks/useCaseCounts";
 import { useAgentContext } from "@/agent/AgentContext";
 
 type MobilePane = "folders" | "list" | "reader";
+const NO_SIDE_FAILED = { folders: false, assignees: false, ai: false };
+
+/** How long the typing in the search field pauses before the search runs. */
+const SEARCH_WAIT_MS = 250;
+
+type FolderChange = (folders: Mailbox[]) => Mailbox[];
 
 interface MailOutletContext {
   onCompose: (prefill?: ComposePrefill, contextKey?: string) => void;
@@ -71,12 +90,33 @@ export default function MailPage() {
   }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const [stats, setStats] = useState<Stats | null>(null);
+  const [statsFailed, setStatsFailed] = useState(false);
   const [mailboxes, setMailboxes] = useState<Mailbox[]>([]);
+  // The folder changes made here since the open inbox's list was asked for: its
+  // answer may be older than they are.
+  const folderChanges = useRef<{ inbox?: string; made: FolderChange[] }>({
+    made: [],
+  });
+  // Whether `mailboxes` is an answer: empty may be a failed load.
+  const [foldersLoaded, setFoldersLoaded] = useState(false);
   const [assignees, setAssignees] = useState<InboxAssignee[]>([]);
-  // Whether a model is configured, for "File with AI".
-  const [aiConfigured, setAiConfigured] = useState(false);
+  // Whether a model is configured, for "File with AI"; null until known.
+  const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
+  // What the page could not load besides the messages, and how often each was
+  // asked for again.
+  const [sideFailed, setSideFailed] = useState(NO_SIDE_FAILED);
+  const [sideAttempts, setSideAttempts] = useState({
+    folders: 0,
+    assignees: 0,
+    ai: 0,
+  });
+  const markSide = (part: keyof typeof NO_SIDE_FAILED, failed: boolean) =>
+    setSideFailed((current) => ({ ...current, [part]: failed }));
   const [drafts, setDrafts] = useState<DraftListItem[]>([]);
   const [draftsLoading, setDraftsLoading] = useState(false);
+  const [draftsFailed, setDraftsFailed] = useState(false);
+  // Bumped by "Try again".
+  const [draftsAttempt, setDraftsAttempt] = useState(0);
   // A mail-client draft shown read-only.
   const [previewDraft, setPreviewDraft] = useState<DraftListItem | null>(null);
   const [mobilePane, setMobilePane] = useState<MobilePane>(
@@ -87,6 +127,7 @@ export default function MailPage() {
     searchParams.get("m"),
   );
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const singleLetters = useSingleLetterShortcuts();
   const [replyRequestKey, setReplyRequestKey] = useState(0);
   const { publish: publishAgentContext, clear: clearAgentContext } =
     useAgentContext();
@@ -127,20 +168,14 @@ export default function MailPage() {
     [stats],
   );
 
-  useEffect(() => {
+  function loadStats() {
+    setStatsFailed(false);
     fetchStats()
       .then(setStats)
-      .catch(() =>
-        setStats({
-          totalPeople: 0,
-          totalEmails: 0,
-          unreadCount: 0,
-          recipients: [],
-          inboxUnread: {},
-          senderIdentities: [],
-        }),
-      );
-  }, []);
+      .catch(() => setStatsFailed(true));
+  }
+
+  useEffect(loadStats, []);
 
   useEffect(() => {
     if (!stats) return;
@@ -167,20 +202,60 @@ export default function MailPage() {
 
   useEffect(() => {
     if (!inbox || !allowedInboxes.includes(inbox)) return;
+    let cancelled = false;
+    // The rail must not offer another inbox's folders while this one loads.
+    // "Try again" keeps the ones made here since.
+    if (folderChanges.current.inbox !== inbox) setMailboxes([]);
+    folderChanges.current = { inbox, made: [] };
+    setFoldersLoaded(false);
+    const show = (rows: Mailbox[]) => {
+      setMailboxes(
+        folderChanges.current.made.reduce((list, change) => change(list), rows),
+      );
+    };
     fetchMailboxes(inbox)
-      .then(setMailboxes)
-      .catch(() => setMailboxes([]));
-  }, [allowedInboxes, inbox]);
+      .then((rows) => {
+        if (cancelled) return;
+        show(rows);
+        setFoldersLoaded(true);
+        markSide("folders", false);
+      })
+      .catch(() => {
+        if (!cancelled) markSide("folders", true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [allowedInboxes, inbox, sideAttempts.folders]);
+
+  function changeFolders(change: FolderChange) {
+    // A request can end after the person has opened another inbox.
+    if (folderChanges.current.inbox !== inbox) return;
+    folderChanges.current.made.push(change);
+    setMailboxes(change);
+  }
 
   useEffect(() => {
     if (!inbox || !allowedInboxes.includes(inbox)) {
       setAssignees([]);
       return;
     }
+    let cancelled = false;
     fetchInboxAssignees(inbox)
-      .then(setAssignees)
-      .catch(() => setAssignees([]));
-  }, [allowedInboxes, inbox]);
+      .then((rows) => {
+        if (cancelled) return;
+        setAssignees(rows);
+        markSide("assignees", false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAssignees([]);
+        markSide("assignees", true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [allowedInboxes, inbox, sideAttempts.assignees]);
 
   useEffect(() => {
     if (selectedRef) setMobilePane("reader");
@@ -190,18 +265,15 @@ export default function MailPage() {
     if (systemFolder !== "drafts" || !inbox) return;
     let cancelled = false;
     setDraftsLoading(true);
+    setDraftsFailed(false);
     fetchDraftList({ inbox, includeMailClient: true })
       .then((result) => {
         if (!cancelled) setDrafts(result.drafts);
       })
-      .catch((error) => {
+      .catch(() => {
         if (cancelled) return;
         setDrafts([]);
-        showToast({
-          kind: "error",
-          message: "Couldn’t load drafts",
-          description: error instanceof Error ? error.message : undefined,
-        });
+        setDraftsFailed(true);
       })
       .finally(() => {
         if (!cancelled) setDraftsLoading(false);
@@ -209,7 +281,7 @@ export default function MailPage() {
     return () => {
       cancelled = true;
     };
-  }, [inbox, systemFolder]);
+  }, [inbox, systemFolder, draftsAttempt]);
 
   function updateSearch(value: string) {
     setSearchParams(
@@ -224,12 +296,13 @@ export default function MailPage() {
     );
   }
 
-  function selectMessage(ref: string) {
+  function selectMessage(ref: string, reply = false) {
     setKeyboardRef(ref);
     setSearchParams(
       (previous) => {
         const next = new URLSearchParams(previous);
         next.set("m", ref);
+        if (reply) next.set("reply", "1");
         return next;
       },
       { replace: true },
@@ -311,28 +384,65 @@ export default function MailPage() {
   }
 
   const caseInboxes = useCaseInboxes();
+  // The search that is asked for: what is typed, once the typing pauses. In
+  // another folder it is asked for at once.
+  const view = [inbox, mailboxId, systemFolder].join("|");
+  const [searched, setSearched] = useState({ view, query });
+  if (searched.view !== view) setSearched({ view, query });
+  useEffect(() => {
+    const timer = setTimeout(
+      () =>
+        setSearched((current) =>
+          current.query === query ? current : { ...current, query },
+        ),
+      SEARCH_WAIT_MS,
+    );
+    return () => clearTimeout(timer);
+  }, [query]);
   const mail = useMailMessages({
     inbox,
     allowedInboxes,
     mailboxId,
     systemFolder,
-    query,
+    query: searched.query,
     selectedRef,
     onClearSelected: clearSelection,
   });
 
   useEffect(() => {
     fetchAgentStatus()
-      .then((status) => setAiConfigured(status.configured))
-      .catch(() => setAiConfigured(false));
-  }, []);
+      .then((status) => {
+        setAiConfigured(status.configured);
+        markSide("ai", false);
+      })
+      .catch(() => markSide("ai", true));
+  }, [sideAttempts.ai]);
+
+  const sideMissing = [
+    sideFailed.folders && "folders",
+    sideFailed.assignees && "people to assign",
+    sideFailed.ai && "AI setting",
+  ].filter(Boolean);
+
+  function retrySide() {
+    setSideAttempts((current) => ({
+      folders: current.folders + Number(sideFailed.folders),
+      assignees: current.assignees + Number(sideFailed.assignees),
+      ai: current.ai + Number(sideFailed.ai),
+    }));
+  }
 
   // Why "File with AI" cannot run here, or null when it can.
-  const aiFileUnavailable = !aiConfigured
-    ? "No AI model is configured on this server"
-    : mailboxes.some((mailbox) => mailbox.aiDescription)
-      ? null
-      : "Describe what belongs in a folder first (edit a folder)";
+  const aiFileUnavailable =
+    aiConfigured === null
+      ? "The AI setting is not loaded"
+      : !aiConfigured
+        ? "No AI model is configured on this server"
+        : mailboxes.some((mailbox) => mailbox.aiDescription)
+          ? null
+          : !foldersLoaded
+            ? "The folders are not loaded"
+            : "Describe what belongs in a folder first (edit a folder)";
 
   async function fileMessagesWithAi(refs: string[]) {
     const received = refs.filter((ref) => ref.startsWith("received:"));
@@ -368,6 +478,13 @@ export default function MailPage() {
 
   const selectedMessages = mail.messages.filter((message) =>
     selectedRefs.has(message.ref),
+  );
+  useAnnounceSelected(selectedMessages.length);
+  useAnnounceResults(
+    query.trim(),
+    mail.loading || mail.loadFailed || searched.query !== query,
+    mail.messages.length,
+    !!mail.nextCursor,
   );
   const allSelected =
     mail.messages.length > 0 &&
@@ -492,31 +609,21 @@ export default function MailPage() {
   }, [mail.selectedMessage, searchParams, setSearchParams]);
 
   useEffect(() => {
-    function keepsItsKeys(target: EventTarget | null): boolean {
-      if (!(target instanceof HTMLElement)) return false;
-      const tag = target.tagName;
-      return (
-        tag === "INPUT" ||
-        tag === "TEXTAREA" ||
-        tag === "SELECT" ||
-        target.isContentEditable ||
-        // In an open menu, letters jump to its items.
-        Boolean(target.closest("[contenteditable='true'],[role='menu']"))
-      );
-    }
-
     function handleKeyDown(event: KeyboardEvent) {
-      if (
-        event.target instanceof HTMLElement &&
-        event.target.closest("[data-agent-panel]")
-      ) {
-        return;
-      }
-      if (keepsItsKeys(event.target)) return;
+      if (mailKeysOff(event)) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (event.shiftKey && event.key !== "?" && event.key !== "#") return;
+      if (isSingleKey(event) && !singleLetters.current) return;
+      if (pressesControl(event)) return;
 
-      const currentRef = keyboardRef ?? selectedRef;
+      const { one: targetMessage } = keyTargets(
+        mail.messages,
+        (message) => message.ref,
+        mail.selectedMessage,
+      );
+
+      // Where j and k go on from. Never what a key acts on.
+      const currentRef = focusedRowKey() ?? keyboardRef ?? selectedRef;
       const currentIndex = currentRef
         ? mail.messages.findIndex((message) => message.ref === currentRef)
         : -1;
@@ -534,15 +641,15 @@ export default function MailPage() {
                 currentIndex < 0 ? mail.messages.length - 1 : currentIndex - 1,
                 0,
               );
-        setKeyboardRef(mail.messages[nextIndex]?.ref ?? null);
-        setMobilePane("list");
+        const nextRef = mail.messages[nextIndex]!.ref;
+        // On a phone the list may be hidden until now.
+        flushSync(() => {
+          setKeyboardRef(nextRef);
+          setMobilePane("list");
+        });
+        focusRow(nextRef);
         return;
       }
-
-      const targetMessage =
-        mail.messages.find(
-          (message) => message.ref === (keyboardRef ?? selectedRef),
-        ) ?? null;
 
       if (event.key === "Enter" || event.key === "o") {
         if (!targetMessage) return;
@@ -581,14 +688,9 @@ export default function MailPage() {
         return;
       }
       if (event.key === "r") {
-        if (
-          !mail.selectedMessage ||
-          mail.selectedMessage.direction !== "inbound"
-        ) {
-          return;
-        }
+        if (!targetMessage || targetMessage.direction !== "inbound") return;
         event.preventDefault();
-        setReplyRequestKey((current) => current + 1);
+        selectMessage(targetMessage.ref, true);
         return;
       }
       if (event.key === "?") {
@@ -599,8 +701,21 @@ export default function MailPage() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [keyboardRef, mail.messages, mail.selectedMessage, selectedRef]);
+  }, [
+    keyboardRef,
+    mail.messages,
+    mail.selectedMessage,
+    selectedRef,
+    singleLetters,
+  ]);
 
+  // A link or the browser's Back can drop the message without clearSelection().
+  // The list is also where a failed load says so.
+  const pane =
+    mobilePane === "reader" &&
+    (!selectedRef || systemFolder === "drafts" || mail.loadFailed)
+      ? "list"
+      : mobilePane;
   const currentMailbox = mailboxId
     ? (mailboxes.find((mailbox) => mailbox.id === mailboxId) ?? null)
     : null;
@@ -608,6 +723,16 @@ export default function MailPage() {
     currentMailbox?.name ??
     SYSTEM_FOLDERS.find((entry) => entry.id === systemFolder)?.label ??
     "Mail";
+
+  if (statsFailed) {
+    return (
+      <LoadError
+        message="Your inboxes could not be loaded."
+        onRetry={loadStats}
+        className="flex-1"
+      />
+    );
+  }
 
   if (stats && allowedInboxes.length === 0) {
     return (
@@ -634,13 +759,25 @@ export default function MailPage() {
 
   return (
     <>
-      <div className="mx-auto flex min-h-0 w-full max-w-[1600px] flex-1 px-0 pb-3 pt-2 sm:px-4 md:px-6">
+      {sideMissing.length > 0 && (
+        <LoadError
+          message={`Could not be loaded: ${sideMissing.join(", ")}.`}
+          onRetry={retrySide}
+          inline
+          className="mx-auto w-full max-w-[1600px]"
+        />
+      )}
+      <div
+        data-reading={pane === "reader" ? "" : undefined}
+        className="mx-auto flex min-h-0 w-full max-w-[1600px] flex-1 px-0 pb-3 pt-2 sm:px-4 md:px-6"
+      >
         <div className="flex min-h-[420px] flex-1 overflow-hidden bg-card sm:rounded-[8px] sm:ring-1 sm:ring-border">
           <MailFolderRail
-            visible={mobilePane === "folders"}
+            visible={pane === "folders"}
             inbox={inbox}
             senderIdentities={stats.senderIdentities}
             mailboxes={mailboxes}
+            mailboxesLoaded={foldersLoaded}
             mailboxId={mailboxId}
             systemFolder={systemFolder}
             onInboxChange={(nextInbox) => {
@@ -651,10 +788,13 @@ export default function MailPage() {
             onOpenSystemFolder={openSystemFolder}
             onOpenMailbox={openMailbox}
             onMailboxCreated={(mailbox) =>
-              setMailboxes((current) => [...current, mailbox])
+              changeFolders((current) => [
+                ...current.filter((item) => item.id !== mailbox.id),
+                mailbox,
+              ])
             }
             onMailboxUpdated={(mailbox) =>
-              setMailboxes((current) =>
+              changeFolders((current) =>
                 current.map((item) =>
                   item.id === mailbox.id ? mailbox : item,
                 ),
@@ -676,7 +816,7 @@ export default function MailPage() {
                   }
                 }
               }
-              setMailboxes((current) =>
+              changeFolders((current) =>
                 current.filter((mailbox) => !removed.has(mailbox.id)),
               );
               if (mailboxId && removed.has(mailboxId)) {
@@ -689,9 +829,11 @@ export default function MailPage() {
           {systemFolder === "drafts" ? (
             <>
               <MailDraftList
-                visible={mobilePane === "list"}
+                visible={pane === "list"}
                 drafts={drafts}
                 loading={draftsLoading}
+                loadFailed={draftsFailed}
+                onRetry={() => setDraftsAttempt((n) => n + 1)}
                 onBackToFolders={() => setMobilePane("folders")}
                 onOpenDraft={openDraft}
                 onDeleteDraft={(draft) => void removeDraft(draft)}
@@ -716,7 +858,7 @@ export default function MailPage() {
             </>
           ) : (
             <MailMessageList
-              visible={mobilePane === "list"}
+              visible={pane === "list"}
               currentFolderLabel={currentFolderLabel}
               systemFolder={systemFolder}
               query={query}
@@ -724,7 +866,9 @@ export default function MailPage() {
               onShowCampaignSendsChange={mail.setShowCampaignSends}
               showNewMessages={mail.showNewMessages}
               listScrollRef={mail.listScrollRef}
-              loading={mail.loading}
+              loading={mail.loading || searched.query !== query}
+              loadFailed={mail.loadFailed}
+              onRetry={() => void mail.loadMessages(null, false)}
               loadingMore={mail.loadingMore}
               messages={mail.messages}
               assignees={assignees}
@@ -816,7 +960,7 @@ export default function MailPage() {
 
           {systemFolder !== "drafts" && (
             <MailReadingPane
-              visible={mobilePane === "reader"}
+              visible={pane === "reader"}
               selectedRef={selectedRef}
               selectedMessage={mail.selectedMessage}
               actionBusyRef={mail.actionBusyRef}
@@ -868,10 +1012,11 @@ export default function MailPage() {
               Shortcuts work while focus is outside form fields and editors.
             </DialogDescription>
           </DialogHeader>
+          <SingleLettersOff onNavigate={() => setShortcutsOpen(false)} />
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
             {[
               ["j / k", "Next / previous message"],
-              ["Enter / o", "Open message"],
+              ["Enter or o", "Open message"],
               ["u", "Back to list"],
               ["x", "Toggle selection"],
               ["e", "Archive"],

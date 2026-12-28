@@ -21,11 +21,10 @@ import {
   saveDraft,
   deleteDraft,
   publishDraft,
-  type Draft,
-  type DraftInput,
   type Email,
 } from "@/lib/api";
 import { showToast, type ToastInit } from "@/lib/toast";
+import { draftTable } from "@/test/draft-table";
 
 /**
  * Draft slots and Undo Send in the three layouts (see docs/appearance.md,
@@ -76,25 +75,8 @@ const mSend = vi.mocked(sendEmail);
 const mReply = vi.mocked(replyToEmail);
 const mToast = vi.mocked(showToast);
 
-/** The drafts table, one row per slot, versioned like the server's. */
-const rows = new Map<string, Draft>();
-let clock = 1000;
-function putDraft(input: DraftInput): Draft {
-  const row: Draft = {
-    id: `d_${input.contextKey}`,
-    contextKey: input.contextKey,
-    fromAddress: input.fromAddress ?? null,
-    toAddress: input.to ?? null,
-    cc: input.cc ?? null,
-    subject: input.subject ?? null,
-    bodyHtml: input.bodyHtml ?? null,
-    bodyText: input.bodyText ?? null,
-    replyToEmailId: input.replyToEmailId ?? null,
-    updatedAt: ++clock,
-  };
-  rows.set(input.contextKey, row);
-  return row;
-}
+const table = draftTable();
+const { rows, put: putDraft } = table;
 
 const original: Email = {
   id: "em_1",
@@ -126,17 +108,9 @@ beforeEach(() => {
       recipients: ["support@acme.dev"],
       senderIdentities: [],
     } as never);
-  vi.mocked(fetchDraft)
-    .mockReset()
-    .mockImplementation(async (key) => rows.get(key) ?? null);
-  vi.mocked(saveDraft)
-    .mockReset()
-    .mockImplementation(async (input) => putDraft(input));
-  vi.mocked(deleteDraft)
-    .mockReset()
-    .mockImplementation(async (key) => {
-      rows.delete(key);
-    });
+  vi.mocked(fetchDraft).mockReset().mockImplementation(table.fetchDraft);
+  vi.mocked(saveDraft).mockReset().mockImplementation(table.saveDraft);
+  vi.mocked(deleteDraft).mockReset().mockImplementation(table.deleteDraft);
   vi.mocked(publishDraft)
     .mockReset()
     .mockResolvedValue({ status: "published" } as never);

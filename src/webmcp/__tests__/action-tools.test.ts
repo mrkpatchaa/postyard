@@ -81,7 +81,11 @@ describe("action tools", () => {
       sig,
     );
     expect(deps.bridge.openCompose).toHaveBeenCalledWith(
-      expect.objectContaining({ to: "bob@ext.com", subject: "Hi" }),
+      expect.objectContaining({
+        to: "bob@ext.com",
+        subject: "Hi",
+        written: true,
+      }),
     );
     expect(res.content[0].text.toLowerCase()).toContain("review");
   });

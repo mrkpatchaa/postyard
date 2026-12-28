@@ -5,7 +5,10 @@ import tailwindcss from "@tailwindcss/vite";
 import { cloudflare } from "@cloudflare/vite-plugin";
 import { buildStampPlugin } from "./scripts/build-stamp.mjs";
 
-export default defineConfig({
+export default defineConfig(({ command, isPreview }) => ({
+  // The Worker leaves the Content-Security-Policy out of the pages of the
+  // development server (worker/src/index.ts). A build always has it.
+  define: { __VITE_DEV_SERVER__: command === "serve" && !isPreview },
   server: {
     host: "::",
     port: 8080,
@@ -41,4 +44,4 @@ export default defineConfig({
     // observability is on. The npm package ships the bundle without one.
     sourcemap: false,
   },
-});
+}));

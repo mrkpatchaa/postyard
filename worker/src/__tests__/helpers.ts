@@ -245,20 +245,24 @@ export async function createTestAttachment(
 /** Create a test email template. */
 export async function createTestTemplate(
   opts: {
+    id?: string;
     slug?: string;
     name?: string;
     subject?: string;
     bodyHtml?: string;
+    /** Its inbox; omit for a global template. */
+    fromAddress?: string | null;
   } = {},
 ) {
   const db = getDb();
   const now = Math.floor(Date.now() / 1000);
   const template = {
-    id: `tmpl-${opts.slug ?? "welcome"}`,
+    id: opts.id ?? `tmpl-${opts.slug ?? "welcome"}`,
     slug: opts.slug ?? "welcome",
     name: opts.name ?? "Welcome",
     subject: opts.subject ?? "Hello {{name}}",
     bodyHtml: opts.bodyHtml ?? "<p>Hi {{name}}, welcome!</p>",
+    fromAddress: opts.fromAddress ?? null,
     createdAt: now,
     updatedAt: now,
   };
@@ -380,4 +384,87 @@ export async function withQueryBudget<T>(
     fn(budget.env),
   );
   return { result: result as T, used: budget.used() };
+}
+
+/**
+ * Give a list `count` subscribed members, in two statements: row by row,
+ * filling a list to its limit would take minutes.
+ */
+export async function fillList(listId: string, count: number) {
+  const numbers = `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)`;
+  await env.DB.batch([
+    env.DB.prepare(
+      `${numbers} INSERT INTO contacts (id, email, created_at, updated_at)
+       SELECT 'fill-c-' || i, 'fill' || i || '@example.com', 1, 1 FROM n`,
+    ).bind(count),
+    env.DB.prepare(
+      `${numbers} INSERT INTO list_members
+         (id, list_id, contact_id, email, status, source, consent_source, created_at)
+       SELECT 'fill-m-' || i, ?2, 'fill-c-' || i, 'fill' || i || '@example.com',
+         'subscribed', 'api', 'api', 1 FROM n`,
+    ).bind(count, listId),
+  ]);
+}
+
+/**
+ * Runs `fn` while another write lands right before the `nth` statement that
+ * matches `pattern`: after everything the code read for it, and before it runs.
+ * Fails when no such statement ran.
+ */
+export async function withWriteBefore<T>(
+  pattern: RegExp,
+  other: () => Promise<unknown>,
+  fn: () => Promise<T>,
+  nth = 1,
+): Promise<T> {
+  const real = env.DB;
+  const originals = new WeakMap<object, D1PreparedStatement>();
+  const matching = new WeakSet<object>();
+  let seen = 0;
+  const before = async (statement: object) => {
+    if (!matching.has(statement)) return;
+    seen += 1;
+    if (seen === nth) await other();
+  };
+  const wrap = (statement: D1PreparedStatement, matches: boolean) => {
+    const proxy: D1PreparedStatement = new Proxy(statement, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (typeof value !== "function") return value;
+        if (prop === "bind") {
+          return (...args: unknown[]) => wrap(target.bind(...args), matches);
+        }
+        return async (...args: unknown[]) => {
+          await before(proxy);
+          return value.apply(target, args);
+        };
+      },
+    });
+    originals.set(proxy, statement);
+    if (matches) matching.add(proxy);
+    return proxy;
+  };
+  const target = env as { DB: D1Database };
+  target.DB = new Proxy(real, {
+    get(db, prop) {
+      const value = Reflect.get(db, prop, db);
+      if (prop === "prepare") {
+        return (query: string) => wrap(db.prepare(query), pattern.test(query));
+      }
+      if (prop === "batch") {
+        return async (statements: D1PreparedStatement[]) => {
+          for (const statement of statements) await before(statement);
+          return db.batch(statements.map((s) => originals.get(s) ?? s));
+        };
+      }
+      return typeof value === "function" ? value.bind(db) : value;
+    },
+  });
+  try {
+    const result = await fn();
+    if (seen < nth) throw new Error(`No statement matched ${pattern}`);
+    return result;
+  } finally {
+    target.DB = real;
+  }
 }

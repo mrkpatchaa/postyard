@@ -51,6 +51,8 @@ import { EmptyFolder, ShimmerRows, rowSubject, rowTitle } from "./MessageList";
 import { useMailUi } from "./actions";
 import ActionSheet from "./ActionSheet";
 import { snoozePresets } from "@/hooks/useMailList";
+import { canArchiveRow, SENT_ONLY_HINT } from "@/lib/archive-rows";
+import UnsentDrafts from "@/components/UnsentDrafts";
 import { SnoozeDialog, SnoozeMenuItems } from "./Snooze";
 import {
   FILTER_LABELS,
@@ -122,7 +124,12 @@ function MobileRow({
   const o = useOutlook();
   const ui = useMailUi();
   const side = dx > 0 ? "right" : "left";
-  const action: SwipeAction = dx > 0 ? o.swipeRight : o.swipeLeft;
+  // Archive and snooze do nothing on a row with only sent mail.
+  const swipeFor = (act: SwipeAction): SwipeAction =>
+    (act === "archive" || act === "snooze") && !canArchiveRow(item)
+      ? "none"
+      : act;
+  const action = swipeFor(dx > 0 ? o.swipeRight : o.swipeLeft);
   const swipeLabel = (act: SwipeAction) =>
     act === "flag"
       ? item.starred
@@ -188,8 +195,9 @@ function MobileRow({
   function finishSwipe(finalDx: number) {
     const out = swipeOutcome(finalDx, width);
     setAnimating(true);
-    const act =
-      out === "right" ? o.swipeRight : out === "left" ? o.swipeLeft : "none";
+    const act = swipeFor(
+      out === "right" ? o.swipeRight : out === "left" ? o.swipeLeft : "none",
+    );
     if (act === "none") {
       setDx(0);
       setTimeout(() => setAnimating(false), 200);
@@ -599,7 +607,7 @@ function MobileConversation({
   const [sheet, setSheet] = useState<null | "actions" | "reply" | "snooze">(
     null,
   );
-  const conv = useConversation(item, mail.label);
+  const conv = useConversation(item, mail);
   const [replyState, setReplyState] = useState<ReplyState | null>(null);
   const { senderIdentities } = useIdentities();
   const subject = conv.emails[0]?.subject?.trim() || rowSubject(item);
@@ -616,9 +624,9 @@ function MobileConversation({
     senderIdentities.find((s) => s.email === inbox)?.displayName || inbox;
 
   useEffect(() => {
-    if (item.unreadCount > 0) mail.ops.markRead([item]);
+    if (conv.ready && item.unreadCount > 0) conv.markOpened();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [item.type, item.id]);
+  }, [item.type, item.id, conv.ready]);
 
   const back = () => mail.openItem(null);
 
@@ -629,13 +637,15 @@ function MobileConversation({
           <ArrowLeft size={22} />
         </IconButton>
         <div className="flex-1" />
-        <IconButton
-          label="Archive"
-          size="lg"
-          onClick={() => mail.ops.archive([item])}
-        >
-          <Archive size={21} />
-        </IconButton>
+        {canArchiveRow(item) && (
+          <IconButton
+            label="Archive"
+            size="lg"
+            onClick={() => mail.ops.archive([item])}
+          >
+            <Archive size={21} />
+          </IconButton>
+        )}
         <IconButton
           label="Delete"
           size="lg"
@@ -653,7 +663,7 @@ function MobileConversation({
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="px-4 pb-2 pt-1">
-          <h1 className="text-[22px] font-semibold leading-tight text-text-primary">
+          <h1 className="wrap-anywhere text-[22px] font-semibold leading-tight text-text-primary">
             {subject}
           </h1>
           {inbox && (
@@ -667,9 +677,13 @@ function MobileConversation({
           loading={conv.loading}
           error={conv.error}
           reload={() => void conv.reload(true)}
+          hasOlder={conv.hasOlder}
+          olderState={conv.olderState}
+          onLoadOlder={conv.loadOlder}
           conversationView={o.conversationView}
           onCompose={(p) => o.openCompose(p)}
           onBlock={() => void mail.ops.block(item)}
+          canBlock={mail.canBlock}
           variant="mobile"
           replyState={null}
           setReplyState={setReplyState}
@@ -708,6 +722,7 @@ function MobileConversation({
             id: "snooze",
             label: "Snooze",
             icon: <Clock size={20} />,
+            hidden: !canArchiveRow(item),
             onSelect: () => setTimeout(() => setSheet("snooze"), 50),
           },
           {
@@ -735,6 +750,7 @@ function MobileConversation({
             id: "archive",
             label: "Archive",
             icon: <Archive size={20} />,
+            hidden: !canArchiveRow(item),
             onSelect: () => mail.ops.archive([item]),
           },
           {
@@ -748,7 +764,7 @@ function MobileConversation({
             id: "block",
             label: "Block sender",
             icon: <Ban size={20} />,
-            hidden: item.type !== "person",
+            hidden: !mail.canBlock || item.type !== "person",
             onSelect: () => void mail.ops.block(item),
           },
           {
@@ -907,6 +923,7 @@ export default function MobileMail({ mail }: { mail: OutlookMail }) {
     [rows, mail.selected],
   );
   const anyUnread = selectedItems.some((i) => i.unreadCount > 0);
+  const archiveOff = !selectedItems.some(canArchiveRow);
   const otherUnread = mail.otherUnreadCount;
 
   const act = (fn: () => void) => {
@@ -934,7 +951,7 @@ export default function MobileMail({ mail }: { mail: OutlookMail }) {
         <header className="ol-m-header">
           <button
             type="button"
-            className="ol-m-avatar-btn"
+            className="ol-m-avatar-btn tap relative"
             aria-label="Open folders and settings"
             onClick={() => o.setDrawerOpen(true)}
           >
@@ -1047,6 +1064,7 @@ export default function MobileMail({ mail }: { mail: OutlookMail }) {
             />
           </div>
         )}
+        <UnsentDrafts unsent={mail.unsent} onOpen={mail.openUnsent} />
         {mail.list.loading && mail.allItems.length === 0 ? (
           <ShimmerRows mobile count={9} />
         ) : mail.list.error ? (
@@ -1060,7 +1078,7 @@ export default function MobileMail({ mail }: { mail: OutlookMail }) {
               Try again
             </button>
           </div>
-        ) : rows.length === 0 ? (
+        ) : rows.length === 0 && mail.hideEmpty ? null : rows.length === 0 ? (
           <EmptyFolder
             title={
               mail.showFocusTabs && mail.focusTab === "other" ? "Other" : title
@@ -1068,19 +1086,21 @@ export default function MobileMail({ mail }: { mail: OutlookMail }) {
             q={mail.q}
           />
         ) : (
-          rows.map((it) => (
-            <MobileRow
-              key={itemKey(it)}
-              item={it}
-              mail={mail}
-              selecting={selecting}
-              selected={mail.selected.has(itemKey(it))}
-              onLongPress={(row) => {
-                setSelecting(true);
-                mail.setSelected(new Set([itemKey(row)]));
-              }}
-            />
-          ))
+          <div className="contents" onClickCapture={mail.onRowsClickCapture}>
+            {rows.map((it) => (
+              <MobileRow
+                key={itemKey(it)}
+                item={it}
+                mail={mail}
+                selecting={selecting}
+                selected={mail.selected.has(itemKey(it))}
+                onLongPress={(row) => {
+                  setSelecting(true);
+                  mail.setSelected(new Set([itemKey(row)]));
+                }}
+              />
+            ))}
+          </div>
         )}
         {mail.hasMore && (
           <div ref={sentinel} className="flex justify-center py-4">
@@ -1109,7 +1129,10 @@ export default function MobileMail({ mail }: { mail: OutlookMail }) {
         <nav className="ol-m-actionbar" aria-label="Selection actions">
           <button
             type="button"
-            disabled={!selectedItems.length}
+            disabled={archiveOff}
+            title={
+              selectedItems.length && archiveOff ? SENT_ONLY_HINT : undefined
+            }
             onClick={() => act(() => mail.ops.archive(selectedItems))}
           >
             <Archive size={22} aria-hidden />
@@ -1182,6 +1205,7 @@ export default function MobileMail({ mail }: { mail: OutlookMail }) {
           initialError={o.compose.error}
           onReopen={(p, x) => o.openCompose(p, x)}
           onClose={o.closeCompose}
+          registerLeave={o.registerLeave}
           variant="mobile"
         />
       )}
@@ -1200,6 +1224,7 @@ export default function MobileMail({ mail }: { mail: OutlookMail }) {
             id: "snooze",
             label: "Snooze",
             icon: <Clock size={20} />,
+            hidden: archiveOff,
             onSelect: () => {
               ui.requestSnooze(selectedItems);
               exitSelect();

@@ -98,6 +98,7 @@ describe("sendWebhook", () => {
     expect(init?.method).toBe("POST");
     const headers = new Headers(init?.headers);
     expect(headers.get("Content-Type")).toBe("application/json");
+    expect(headers.get("User-Agent")).toBe("Postyard-Webhook/1");
     expect(headers.get("X-SaaSMail-Event")).toBe("message.received");
     const expectedSig = await signWebhookBody(init?.body as string, "shh");
     expect(headers.get("X-SaaSMail-Signature")).toBe(expectedSig);

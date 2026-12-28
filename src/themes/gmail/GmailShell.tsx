@@ -38,15 +38,22 @@ import {
   type MailCategory,
   type Stats,
 } from "@/lib/api";
-import { onInboxRefresh } from "@/lib/inbox-events";
+import { onDraftsChanged, onInboxRefresh } from "@/lib/inbox-events";
+import { fetchUnsentDrafts } from "@/lib/unsent-drafts";
+import { useCopyOwner } from "@/lib/use-copy-owner";
 import { useBranding } from "@/lib/branding";
-import { signOut, useSession } from "@/lib/auth-client";
+import { useSession } from "@/lib/auth-client";
+import { useSignOut } from "@/lib/use-sign-out";
 import { usePreferences } from "@/lib/preferences";
+import { useKeyHint } from "@/lib/default-layout-settings";
+import { withKey } from "@/lib/shortcuts";
 import { AgentToggleButton } from "@/agent/AgentPanelToggle";
 import {
   FORK_ADMIN_LINKS,
   FORK_PAGE_TITLES,
 } from "@/components/shell/fork-nav";
+import LiveRegion from "@/components/shell/LiveRegion";
+import SkipLink from "@/components/shell/SkipLink";
 import { useForkWorkspaceLinks } from "@/components/shell/useWorkspaceLinks";
 import { cn } from "@/lib/utils";
 import "./gmail.css";
@@ -129,17 +136,6 @@ function useAppItems() {
     { to: "/blocklist", label: "Blocklist", icon: ShieldBan },
     { to: "/settings", label: "Settings", icon: Settings },
   ];
-}
-
-function useSignOut() {
-  const navigate = useNavigate();
-  return useCallback(async () => {
-    try {
-      await signOut();
-    } finally {
-      navigate("/login");
-    }
-  }, [navigate]);
 }
 
 function AppsMenu() {
@@ -453,6 +449,7 @@ const PAGE_TITLES: Array<[string, string]> = [
 ];
 
 export default function GmailShell({ children, onCompose }: ThemeShellProps) {
+  const keyHint = useKeyHint();
   const location = useLocation();
   const isMobile = useIsMobile();
   const isWide = useMediaQuery("(min-width: 1024px)");
@@ -468,6 +465,9 @@ export default function GmailShell({ children, onCompose }: ThemeShellProps) {
   const [drawer, setDrawer] = useState(false);
   const [accountSheet, setAccountSheet] = useState(false);
   const [quick, setQuick] = useState(false);
+  const owner = useCopyOwner();
+  const ownerRef = useRef(owner);
+  ownerRef.current = owner;
   const [shortcuts, setShortcuts] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const hoverTimer = useRef<number | undefined>(undefined);
@@ -487,10 +487,13 @@ export default function GmailShell({ children, onCompose }: ThemeShellProps) {
       fetchGroupedPeople({ drafts: true, limit: 1 })
         .then((r) => r.total)
         .catch(() => 0),
+      fetchUnsentDrafts(ownerRef.current)
+        .then((list) => list.length)
+        .catch(() => 0),
       fetchOutboxCount()
         .then((r) => r.pending)
         .catch(() => 0),
-    ]).then(([tabs, drafts, outbox]) => {
+    ]).then(([tabs, drafts, unsent, outbox]) => {
       if (id !== countsReq.current) return;
       const cats: MailCategory[] = [
         "primary",
@@ -503,7 +506,7 @@ export default function GmailShell({ children, onCompose }: ThemeShellProps) {
         inboxUnread: view.tabs
           ? unread("primary")
           : cats.reduce((n, c) => n + unread(c), 0),
-        drafts,
+        drafts: drafts + unsent,
         outbox,
         categories: Object.fromEntries(cats.map((c) => [c, unread(c)])),
         categoriesNew: Object.fromEntries(
@@ -530,6 +533,7 @@ export default function GmailShell({ children, onCompose }: ThemeShellProps) {
       loadCounts();
     });
   }, [loadStats, loadCounts]);
+  useEffect(() => onDraftsChanged(loadCounts), [loadCounts]);
 
   // Close sheets on navigation.
   useEffect(() => {
@@ -564,12 +568,6 @@ export default function GmailShell({ children, onCompose }: ThemeShellProps) {
     PAGE_TITLES.find(([p]) => location.pathname.startsWith(p))?.[1] ?? "";
   const showMobileBar = isMobile && !(onInbox && inboxMounted);
 
-  useEffect(() => {
-    if (!onInbox) {
-      document.title = pageTitle ? `${pageTitle} - ${brandName}` : brandName;
-    }
-  }, [onInbox, pageTitle, brandName]);
-
   const expanded = !rail || railHover;
 
   return (
@@ -578,6 +576,8 @@ export default function GmailShell({ children, onCompose }: ThemeShellProps) {
         className="gm-root flex h-dvh flex-col overflow-hidden"
         data-testid="gmail-shell"
       >
+        <SkipLink />
+        <LiveRegion />
         {!isMobile && (
           <header className="flex h-16 flex-none items-center gap-2 pl-2 pr-3">
             <div className="flex w-[232px] min-w-0 flex-none items-center gap-1">
@@ -615,7 +615,9 @@ export default function GmailShell({ children, onCompose }: ThemeShellProps) {
                 <GmMenuItem
                   icon={<Keyboard size={20} />}
                   onSelect={() => setShortcuts(true)}
-                  trailing={<kbd className="gm-kbd">?</kbd>}
+                  trailing={
+                    keyHint("?") && <kbd className="gm-kbd">{keyHint("?")}</kbd>
+                  }
                 >
                   Keyboard shortcuts
                 </GmMenuItem>
@@ -708,7 +710,7 @@ export default function GmailShell({ children, onCompose }: ThemeShellProps) {
                     data-collapsed={!expanded ? "true" : undefined}
                     onClick={() => onCompose()}
                     aria-label="Compose"
-                    title="Compose (c)"
+                    title={withKey("Compose", keyHint("c"))}
                     data-testid="gmail-compose"
                   >
                     <Pencil size={22} />
@@ -725,8 +727,10 @@ export default function GmailShell({ children, onCompose }: ThemeShellProps) {
           )}
 
           <main
+            id="pt-main"
+            tabIndex={-1}
             className={cn(
-              "flex min-h-0 min-w-0 flex-1 flex-col",
+              "flex min-h-0 min-w-0 flex-1 flex-col outline-none",
               !isMobile && "pb-4 pr-4",
             )}
           >

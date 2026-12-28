@@ -23,6 +23,8 @@ The two are linked, never merged. `contacts.personId` is filled in only when a `
 | `GET /api/lists/{id}/members/export`  | Streamed CSV                                                 |
 | `POST /api/lists/{id}/members/import` | Async CSV import; returns a job id                           |
 
+`GET /api/lists` and `GET /api/campaigns` answer 50 rows at a time (`limit`, up to 100), newest first: send a page's `nextCursor` back as `cursor` to read the next one, until it is `null`. Treat the cursor as opaque; a malformed one is refused with `400`.
+
 Two rules hold everywhere:
 
 - **Removing a member is a status change.** The row carries `consentSource`, `consentAt` and (for imports) `importJobId` — it is the answer to "why do we have this address?", and deleting it destroys that answer along with the membership.
@@ -37,6 +39,10 @@ Only an authenticated member of your team can put an address on a list: one at a
 To take signups on your own website, post them from your backend to `POST /api/lists/{id}/members` with an [API key](users-and-api-keys.md). Keep the key on the server, and do any bot protection and confirmation you need before calling it.
 
 Earlier versions had public subscribe forms with double opt-in. They were removed because the public endpoint could put back on a list someone who had unsubscribed. Members who joined through a form keep their membership and now show `api` as their source, with the time they confirmed as their consent time (or a later consent, if they left and joined again); members who never confirmed were deleted.
+
+A list holds at most 10,000 subscribed members; unsubscribed ones do not count. The limit covers adding an address, subscribing a former member again, the agent's `add_to_list` and CSV imports. On a full list, `POST /api/lists/{id}/members` answers `422` with the reason and creates no contact; adding an address that is subscribed already still succeeds. When several calls compete for the last places, a refused address can still leave a contact that is on no list; the limit itself holds. An import runs to its end and leaves out the rows that no longer fit: the job counts them in `listFullCount` (and in `skippedCount`), and the list page says how many there were.
+
+The one exception is the [undo button](#unsubscribe) on the unsubscribe page, which never fails because the list filled up meanwhile. The list can then hold a few members more than the limit, and a campaign to it is refused with its reason until someone is removed.
 
 ## Campaigns
 
@@ -63,24 +69,44 @@ the content and carries a `{{variable}}` send contract.
 A campaign with an empty body is refused at send time rather than mailing a
 blank page to a list.
 
+On a draft, **Preview**, **Send test**, **Schedule** and **Send now** save the
+text on the screen first, so what goes out is what you see. If the save fails,
+the page says why and does nothing else. "Unsaved changes" next to **Save**
+means the editor holds text that is not saved yet. If the campaign was changed
+somewhere else since you opened it (another tab, another member), these buttons
+stop and say so: reload to see that text, or press **Save** to keep yours.
+
+To send yourself a copy, press **Test send**, change the address if it should
+not go to your own, and press **Send test**. A test is one real mail to that
+address: it reaches nobody on the list and does not count in the statistics.
+
+**Send now** asks first, with the subject, the list's name and the number of
+subscribed members it goes to. **Cancel campaign** asks first when the draft
+holds unsaved text, because a cancelled campaign cannot be edited.
+
 A campaign moves through a small, explicit state machine. Anything not listed is a `409` — a campaign is real mail to real people, so an unspecified transition fails loudly rather than doing something plausible.
 
-| Action             | Allowed from                                            |
-| ------------------ | ------------------------------------------------------- |
-| edit, delete       | `draft`                                                 |
-| send               | `draft`, `scheduled`, `overdue`                         |
-| schedule           | `draft`, `scheduled`                                    |
-| cancel             | `draft`, `scheduled`, `overdue`, `preparing`, `sending` |
-| retry              | `stalled`, `completed_with_failures`                    |
-| preview, test-send | `draft`, `scheduled`, `overdue`                         |
+| Action             | Allowed from                                                       |
+| ------------------ | ------------------------------------------------------------------ |
+| edit               | `draft`                                                            |
+| delete             | `draft`, `cancelled` without recipients                            |
+| send               | `draft`, `scheduled`, `overdue`                                    |
+| schedule           | `draft`, `scheduled`                                               |
+| cancel             | `draft`, `scheduled`, `overdue`, `preparing`, `sending`, `stalled` |
+| retry              | `stalled`, `completed_with_failures`                               |
+| preview, test-send | `draft`, `scheduled`, `overdue`                                    |
+
+**A cancelled campaign can be deleted while it has no recipients.** Once it has prepared or sent mail it stays: its recipients are the record of who received what, and `DELETE /api/campaigns/{id}` answers `409`.
+
+**An action applies to the campaign you were looking at.** If it was sent, cancelled, moved to another list's inbox or deleted in the meantime, the action does nothing and answers `409` or `404` (`403` when the campaign is no longer in one of your inboxes). Once a campaign is cancelled no more recipients are prepared, a recipient still in the queue is not sent to, and a message that waits in the [outbox](sending.md) for a retry is not sent either: it ends as failed there, with the reason, and its recipient counts as permanently failed. A message whose send was already under way at that moment may still go out, and mail the provider accepted cannot be recalled.
 
 **Content is frozen on send.** Leaving `draft` snapshots the subject, HTML, text and from-address. Editing or deleting the source template afterwards cannot change mail that is already going out — otherwise a half-sent campaign delivers two different emails under one name.
 
-**Fan-out is resumable.** The coordinator enqueues one page of recipients at a time and only advances its cursor after both the inserts and the queue publish succeed. A duplicate queue delivery is harmless: each recipient is claimed with a single atomic `UPDATE … RETURNING`, so a second delivery finds nothing to claim and stops.
+**Fan-out is resumable.** The coordinator enqueues one page of recipients at a time and only advances its cursor after both the inserts and the queue publish succeed. A duplicate queue delivery is harmless: each recipient is claimed with a single atomic `UPDATE … RETURNING`, so a second delivery finds nothing to claim and stops. A campaign that has not moved for 24 hours is marked `stalled`, and it goes on by itself when its next page of recipients arrives after all; once everything is delivered it becomes `sent`.
 
 **A crash between "provider accepted" and "we wrote it down" self-heals.** The outbox row is held in `bookkeeping_pending` rather than deleted, and the hourly pass finishes the bookkeeping. It never re-sends: the retry path only ever looks at `pending` rows.
 
-A campaign that finishes with permanently-rejected recipients ends in `completed_with_failures`, not `sent`. `POST /retry` re-attempts only the recoverable ones.
+A campaign that finishes with permanently-rejected recipients ends in `completed_with_failures`, not `sent`. `POST /retry` re-attempts only the recoverable ones, and leaves a message that is in the [outbox](sending.md) to the outbox. On a campaign that stopped before the end of its list it also goes on with the rest of the list, and `message` in the answer says what was done, or why there was nothing to do.
 
 ### Scheduling
 

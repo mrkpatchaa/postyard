@@ -16,7 +16,8 @@ type State =
   | { kind: "suppressed"; email: string; scope: Scope }
   | { kind: "subscribed"; email: string; scope: Scope }
   | { kind: "undoExpired"; email: string }
-  | { kind: "error" };
+  | { kind: "invalid" }
+  | { kind: "unchecked" };
 
 /**
  * Public, unauthenticated unsubscribe landing page.
@@ -33,18 +34,25 @@ export default function UnsubscribePage() {
   const [params] = useSearchParams();
   const token = params.get("token") ?? "";
   const [state, setState] = useState<State>({ kind: "loading" });
+  const [attempt, setAttempt] = useState(0);
   const [undoLoading, setUndoLoading] = useState(false);
+  const [undoFailed, setUndoFailed] = useState(false);
 
   useEffect(() => {
     if (!token) {
-      setState({ kind: "error" });
+      setState({ kind: "invalid" });
       return;
     }
     let cancelled = false;
     const url = `/api/unsubscribe?token=${encodeURIComponent(token)}&source=user-link`;
     fetch(url, { method: "POST" })
       .then(async (r) => {
-        if (!r.ok) throw new Error("invalid");
+        // Only a refusal is about the link; anything else may pass.
+        if (r.status === 400 || r.status === 401) {
+          if (!cancelled) setState({ kind: "invalid" });
+          return;
+        }
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
         const body = (await r.json()) as { email: string; scope: Scope };
         if (cancelled) return;
         setState({
@@ -55,16 +63,17 @@ export default function UnsubscribePage() {
       })
       .catch(() => {
         if (cancelled) return;
-        setState({ kind: "error" });
+        setState({ kind: "unchecked" });
       });
     return () => {
       cancelled = true;
     };
-  }, [token]);
+  }, [token, attempt]);
 
   async function handleResubscribe() {
     if (!token) return;
     setUndoLoading(true);
+    setUndoFailed(false);
     try {
       const url = `/api/unsubscribe/undo?token=${encodeURIComponent(token)}`;
       const r = await fetch(url, { method: "POST" });
@@ -78,7 +87,10 @@ export default function UnsubscribePage() {
         );
         return;
       }
-      if (!r.ok) return;
+      if (!r.ok) {
+        setUndoFailed(true);
+        return;
+      }
       const body = (await r.json()) as { email: string; scope: Scope };
       setState({
         kind: "subscribed",
@@ -87,6 +99,7 @@ export default function UnsubscribePage() {
       });
     } catch {
       // Leave the page in `suppressed` so the user can retry.
+      setUndoFailed(true);
     } finally {
       setUndoLoading(false);
     }
@@ -137,6 +150,11 @@ export default function UnsubscribePage() {
                   {undoLoading ? "Updating…" : "Re-subscribe"}
                 </Button>
               </div>
+              {undoFailed && (
+                <p role="alert" className="mt-3 text-[13px] text-destructive">
+                  That did not work. Try again.
+                </p>
+              )}
               <p className="mt-4 text-xs text-text-tertiary">
                 Changed your mind? Re-subscribing only restores delivery — it
                 doesn't sign you up for anything new.
@@ -175,7 +193,33 @@ export default function UnsubscribePage() {
             </>
           )}
 
-          {state.kind === "error" && (
+          {state.kind === "unchecked" && (
+            <>
+              <h1 className="text-[18px] font-semibold leading-tight tracking-[-0.015em] text-text-primary">
+                Something went wrong
+              </h1>
+              <p
+                role="alert"
+                className="mt-3 text-[14px] leading-relaxed text-text-secondary"
+              >
+                We could not check this link. Try again in a minute.
+              </p>
+              <div className="mt-6">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    setState({ kind: "loading" });
+                    setAttempt((n) => n + 1);
+                  }}
+                >
+                  Try again
+                </Button>
+              </div>
+            </>
+          )}
+
+          {state.kind === "invalid" && (
             <>
               <h1 className="text-[18px] font-semibold leading-tight tracking-[-0.015em] text-text-primary">
                 This unsubscribe link is invalid or expired

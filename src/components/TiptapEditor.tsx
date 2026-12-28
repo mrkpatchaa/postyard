@@ -16,6 +16,8 @@ interface TiptapEditorProps {
    */
   onUpdate: (html: string, text: string) => void;
   placeholder?: string;
+  /** What a screen reader calls the text area. */
+  ariaLabel?: string;
   className?: string;
   /** Override the default 2 MB per-image cap. */
   maxImageBytes?: number;
@@ -87,6 +89,7 @@ export default function TiptapEditor({
   content,
   onUpdate,
   placeholder: placeholderText,
+  ariaLabel = "Message",
   className,
   maxImageBytes = DEFAULT_MAX_IMAGE_BYTES,
   autoFocus = false,
@@ -132,7 +135,13 @@ export default function TiptapEditor({
     editorProps: {
       attributes: {
         class: "notion-editor focus:outline-none",
+        "aria-multiline": "true",
+        "aria-label": ariaLabel,
       },
+      // ⌘/Ctrl + Enter sends the message (its composer listens for it): it
+      // adds no line, also when the message stays.
+      handleKeyDown: (_view, event) =>
+        event.key === "Enter" && (event.metaKey || event.ctrlKey),
       handleDrop(view, event, _slice, moved) {
         // Let tiptap handle drags within the document (node moves).
         if (moved) return false;
@@ -431,7 +440,7 @@ export default function TiptapEditor({
           <button
             type="button"
             onClick={() => setImageError(null)}
-            className="ml-2 underline opacity-70 hover:opacity-100"
+            className="ml-2 underline"
           >
             Dismiss
           </button>

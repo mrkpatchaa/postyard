@@ -1,7 +1,6 @@
 import { recordFailedSignIn } from "./auth/audit-hooks";
 import { OpenAPIHono } from "@hono/zod-openapi";
 import { routeAgentRequest } from "agents";
-import { swaggerUI } from "@hono/swagger-ui";
 import { cors } from "hono/cors";
 import { logger } from "hono/logger";
 import { injectDb } from "./db/middleware";
@@ -44,6 +43,7 @@ import { invitesRouter } from "./routers/invites-router";
 import { userRouter } from "./routers/user-router";
 import { apiKeysRouter } from "./routers/api-keys-router";
 import { sequencesRouter } from "./routers/sequences-router";
+import { settleOlderSteps } from "./lib/sequence-older-steps";
 import { handleScheduled } from "./lib/sequence-processor";
 import { handleQueueBatch } from "./lib/queue-router";
 import { processOutbox } from "./lib/outbox";
@@ -109,6 +109,7 @@ import type { Variables } from "./variables";
 import type { MiddlewareHandler } from "hono";
 import { injectAllowedInboxes } from "./middleware/inject-allowed-inboxes";
 import { requirePasskey } from "./middleware/require-passkey";
+import { endStaleImpersonation } from "./middleware/end-stale-impersonation";
 import { authRoutePasskeyGate } from "./middleware/auth-route-passkey-gate";
 import { passkeys } from "./db/auth.schema";
 import { isDevEnvironment } from "./lib/is-dev";
@@ -120,7 +121,16 @@ import {
   bearerAuthSecurityScheme,
   openapiInfoDescription,
 } from "./lib/openapi-auth";
+import { NOT_WHILE_IMPERSONATING } from "./lib/impersonation";
+import {
+  isLimitedPublicPath,
+  limitApiKeyCall,
+  limitPublicCall,
+} from "./lib/api-rate-limit";
+import { clientAddress, withClientAddress } from "./lib/client-address";
+import { documentRateLimit } from "./lib/openapi-rate-limit";
 import { resolveRequestAuth } from "./lib/request-auth";
+import { safeRequestLine } from "./lib/request-log";
 import { authorizeMailAgentRequest } from "./agent/auth";
 
 const app = new OpenAPIHono<{
@@ -139,8 +149,25 @@ app.openAPIRegistry.registerComponent(
 );
 
 // Middleware
+// First: better-auth reads the client's address from the headers by itself.
+app.use("*", (c, next) => {
+  c.req.raw = withClientAddress(c.req.raw);
+  return next();
+});
 app.use("*", injectDb);
-app.use("*", logger());
+app.use(
+  "*",
+  logger((line, ...rest) => console.log(safeRequestLine(line), ...rest)),
+);
+// Registered before every route, so it covers the HTML of all of them.
+app.use("*", async (c, next) => {
+  await next();
+  const res = applyHtmlHeaders(c.res);
+  if (res === c.res) return;
+  // Cleared first, or Hono copies the response once more to merge the headers.
+  c.res = undefined;
+  c.res = res;
+});
 // Every HTTP request starts as an anonymous audit actor; the authenticated
 // boundaries below (and MCP, JMAP) replace it with who is really acting.
 app.use("*", (c, next) => runWithAudit(anonymousHttpActor(c.req.raw), next));
@@ -187,6 +214,23 @@ function isPasskeyExemptPath(path: string): boolean {
   return path === "/api/user/passkeys";
 }
 
+// What an admin acting as a member may not create or open: what would keep
+// working after the impersonation has ended (a live-updates connection is
+// checked only when it opens), and the member's mail agent, chats and all.
+// `path` is the one Hono routes by.
+function refusedWhileImpersonating(method: string, path: string): boolean {
+  if (path === "/api/notifications/stream") return true;
+  if (path.startsWith("/api/agent/")) return true;
+  return (
+    method === "POST" &&
+    (path === "/api/api-keys" || path === "/api/notifications/subscribe")
+  );
+}
+
+// An admin acting as a member: refused once that is over, limited until then.
+// Before every other guard, or one of those would answer for it.
+app.use("/api/auth/*", endStaleImpersonation);
+
 // Block email+password sign-in for users who have already registered a
 // passkey. Runs BEFORE the catch-all BetterAuth handler so we get first look
 // at the request. The body is read via a clone so BetterAuth can still parse
@@ -220,12 +264,9 @@ app.post("/api/auth/sign-in/email", async (c, next) => {
   if (pkRows.length > 0) {
     // Counted like an attempt, or this answer could be used without limit to
     // find which addresses have an account with a passkey.
-    const address =
-      c.req.header("cf-connecting-ipv6") ??
-      c.req.header("cf-connecting-ip") ??
-      "no-ip";
+    const ip = clientAddress(c.req.raw.headers);
     const limit = await d1RateLimitStorage(db, () => true).consume(
-      `${address}|/sign-in/email`,
+      `${ip ?? "no-ip"}|/sign-in/email`,
       { window: 10, max: 3 },
     );
     if (!limit.allowed) {
@@ -272,11 +313,36 @@ app.all("/api/auth/*", (c) => {
 // the MailAgent routing hooks so agent traffic cannot drift onto a second auth
 // implementation.
 app.use("/api/*", async (c, next) => {
-  if (isUnauthenticatedPath(c.req.path)) return next();
+  if (isUnauthenticatedPath(c.req.path)) {
+    return (await limitPublicCall(c)) ?? next();
+  }
 
   const resolved = await resolveRequestAuth(c.req.raw, c.env, c.get("db"));
   if (!resolved) {
     return c.json({ error: "Unauthorized" }, 401);
+  }
+  if (resolved.authMethod === "apiKey") {
+    const refused = await limitApiKeyCall(c, resolved.user.id);
+    if (refused) return refused;
+  }
+  if (
+    resolved.impersonatedBy &&
+    refusedWhileImpersonating(c.req.method, c.req.path)
+  ) {
+    return c.json(NOT_WHILE_IMPERSONATING, 403);
+  }
+
+  // A composer names whose text it sends or saves. The cookies are the
+  // browser's, and another tab can have signed someone else in.
+  const expected = c.req.header("x-expected-user");
+  if (expected && expected !== resolved.user.id) {
+    return c.json(
+      {
+        error: "Another account has signed in.",
+        code: "OTHER_SIGN_IN",
+      },
+      409,
+    );
   }
 
   c.set("user", resolved.user);
@@ -409,6 +475,14 @@ app.route("/api", bootstrapRouter);
 // therefore perform their own session/API-key, passkey, and inbox checks.
 registerJmapRoutes(app);
 
+// The calls the `/api/*` middleware above limits.
+documentRateLimit(
+  app,
+  (path) =>
+    path.startsWith("/api/") &&
+    (!isUnauthenticatedPath(path) || isLimitedPublicPath(path)),
+);
+
 // MCP endpoint + OAuth discovery. Registered before the SPA catch-all so
 // `/.well-known/*` isn't served index.html. `/mcp` authenticates with OAuth
 // bearer tokens via mcpHandler rather than the session/API-key pipeline, and
@@ -423,7 +497,10 @@ app.all("/agents/mail-agent/*", async (c) => {
   const authorize = (
     request: Request,
     route: { className: string; name: string },
-  ) => authorizeMailAgentRequest(request, route, c.env, c.get("db"));
+  ) =>
+    authorizeMailAgentRequest(request, route, c.env, c.get("db"), (userId) =>
+      limitApiKeyCall(c, userId),
+    );
 
   const response = await routeAgentRequest(c.req.raw, c.env, {
     onBeforeConnect: authorize,
@@ -435,8 +512,10 @@ app.all("/agents/mail-agent/*", async (c) => {
 // Public: what `yarn postyard install` reads to recognise an installation.
 app.route("/", installRouter);
 
-// Swagger UI
-app.get("/swagger-ui", swaggerUI({ url: "/doc" }));
+// The description of the API, as JSON. There is no page that shows it: the usual
+// ones run a script from another host with the rights of this site. The old
+// address of that page leads here.
+app.get("/swagger-ui", (c) => c.redirect("/doc"));
 app.doc("/doc", {
   openapi: "3.0.0",
   info: {
@@ -446,27 +525,75 @@ app.doc("/doc", {
   },
 });
 
-// Adds `Permissions-Policy: tools=(self)` to document (HTML) responses so the
-// browser enables the WebMCP API for in-page AI agents. Other assets (JS,
-// CSS, images, etc.) pass through untouched. Exported (rather than inlined in
-// the handler below) so it can be unit-tested directly — the `ASSETS` binding
-// doesn't serve real files in the vitest-plugin test environment (the
-// `dist/client` directory is empty there), so exercising this via an actual
-// `GET /` request isn't possible in tests.
-export function applyPermissionsPolicyToHtml(res: Response): Response {
-  const contentType = res.headers.get("Content-Type") ?? "";
-  if (contentType.includes("text/html")) {
+// A page runs the scripts this site serves and no other: none in the page
+// itself, none from another host. Only this site may show it in a frame. It
+// says nothing about images, styles, connections and forms: mail has images and
+// styles of its own, and the sign-in of a connected app returns to that app.
+const PAGE_SECURITY = {
+  "Content-Security-Policy":
+    "script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
+  "X-Frame-Options": "SAMEORIGIN",
+};
+
+/** True under `vite dev` only: `vite.config.ts` sets the constant. */
+const isDevServer = () =>
+  typeof __VITE_DEV_SERVER__ !== "undefined" && __VITE_DEV_SERVER__;
+
+/** By the media type alone: its case and its parameters do not matter. */
+const isHtml = (res: Response) =>
+  res.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() ===
+  "text/html";
+
+// Adds headers to document (HTML) responses: PAGE_SECURITY, and these.
+// `X-Robots-Tag` keeps an install out of search engines, as the tag in
+// index.html does. Two are for the in-page WebMCP tools:
+// `Permissions-Policy: tools=(self)` enables the API, and
+// `Origin-Agent-Cluster: ?1` is what Safari needs to accept the tools. Safari
+// goes by the first page a tab loads from the origin, so every HTML answer of
+// the Worker needs it, not only the app's: a middleware at the top of this file
+// applies this to all of them. Other answers (JS, JSON, streams, WebSocket
+// upgrades) pass through untouched. Exported so it can be unit-tested directly:
+// the `ASSETS` binding doesn't serve real files in the vitest-plugin test
+// environment (the `dist/client` directory is empty there), so an actual
+// `GET /` request returns no HTML in tests.
+export function applyHtmlHeaders(res: Response): Response {
+  if (isHtml(res)) {
     const withHeader = new Response(res.body, res);
     withHeader.headers.set("Permissions-Policy", "tools=(self)");
+    withHeader.headers.set("Origin-Agent-Cluster", "?1");
+    withHeader.headers.set("X-Robots-Tag", "noindex, nofollow");
+    // Vite's development server puts a script of its own in the page.
+    if (!isDevServer()) {
+      for (const [name, value] of Object.entries(PAGE_SECURITY)) {
+        // An answer with its own rule (a stored file) keeps it.
+        if (!withHeader.headers.has(name)) withHeader.headers.set(name, value);
+      }
+    }
     return withHeader;
   }
   return res;
 }
 
-// SPA fallback
+// An API address without a route is not a page of the app. The middleware above
+// has already asked for a sign-in where one is needed.
+app.all("/api/*", (c) => c.json({ error: "Not found" }, 404));
+
+/** Folders of `dist/client`: they hold files only, never a page of the app. */
+const ASSET_FOLDERS = /^\/(assets|favicon|fonts)\//;
+/** `/mail/<address>` and `/inbox/<address>`: the end is not a file extension. */
+const INBOX_PATH = /^\/(mail|inbox)\/[^/]*(@|%40)[^/]*$/i;
+
+// SPA fallback. The assets answer the app's page for any path they do not
+// have, which is right for a page address and wrong for a file: `/nope.png`
+// must not be a page with status 200.
 app.all("*", async (c) => {
   const res = await c.env.ASSETS.fetch(c.req.raw);
-  return applyPermissionsPolicyToHtml(res);
+  const { path } = c.req;
+  const isFile =
+    ASSET_FOLDERS.test(path) ||
+    (/\.[a-z0-9]+$/i.test(path) && !INBOX_PATH.test(path));
+  if (isFile && isHtml(res) && res.ok) return c.text("Not found", 404);
+  return res;
 });
 
 export default {
@@ -636,6 +763,13 @@ const BACKUP_STEP: CronStep = {
  * busy hours does not always cut the same ones; none needs another before it.
  */
 const HOUSEKEEPING_STEPS: CronStep[] = [
+  // Not with the deliveries: it sends nothing. At most 8 queries a step.
+  {
+    name: "older sequence steps",
+    max: 100,
+    min: 10,
+    run: (_env, db) => settleOlderSteps(db),
+  },
   {
     name: "JMAP pruning",
     max: 1,

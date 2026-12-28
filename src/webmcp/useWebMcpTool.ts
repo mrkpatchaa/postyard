@@ -16,17 +16,17 @@ export function useWebMcpTools(
   useEffect(() => {
     if (!enabled) return;
     const unregisters: Array<() => void> = [];
-    let cancelled = false;
+    const cancel = new AbortController();
     Promise.all(
       descriptors.map((d) =>
-        registerTool(d).then((u) => {
-          if (cancelled) u();
+        registerTool(d, cancel.signal).then((u) => {
+          if (cancel.signal.aborted) u();
           else unregisters.push(u);
         }),
       ),
     );
     return () => {
-      cancelled = true;
+      cancel.abort();
       unregisters.forEach((u) => u());
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -31,7 +31,7 @@ interface ConversationDetailProps {
    * thread — the chat section computes a prefill (from + to + cc +
    * subject) so the drawer opens with the reply context applied.
    */
-  onOpenCompose?: (prefill?: ComposePrefill) => void;
+  onOpenCompose?: (prefill?: ComposePrefill, contextKey?: string) => void;
   /** Star / pin / archive / snooze state and handlers for the header. */
   mailState?: MailStateLike;
   mailActions?: MailActionHandlers;
@@ -211,18 +211,18 @@ export default function ConversationDetail({
     <div className="flex h-full min-h-0 flex-col">
       {/* Conversation header — names, inbox and meta; actions on the right. */}
       <div className="shrink-0 border-b border-border bg-card px-4 py-3 sm:px-5">
-        <div className="flex items-start gap-3">
+        <div className="flex items-start gap-3 pointer-coarse:flex-wrap">
           {onBack && (
             <button
               type="button"
               onClick={onBack}
               aria-label="Back to list"
-              className="-ml-1.5 mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-text-secondary hover:bg-bg-muted hover:text-text-primary"
+              className="-ml-1.5 mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-text-secondary hover:bg-bg-muted hover:text-text-primary pointer-coarse:-my-0.5 pointer-coarse:size-11"
             >
               <ArrowLeft size={17} />
             </button>
           )}
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 pointer-coarse:basis-1/2">
             <h2 className="flex items-center gap-2 truncate text-[17px] font-semibold leading-snug tracking-[-0.015em] text-text-primary">
               <Users size={16} className="shrink-0 text-text-secondary" />
               <span className="truncate">
@@ -244,7 +244,7 @@ export default function ConversationDetail({
             <MailActionButtons
               state={mailState}
               handlers={mailActions}
-              className="-mr-1 shrink-0"
+              className="-mr-1 shrink-0 pointer-coarse:-my-2 pointer-coarse:ml-auto"
             />
           )}
         </div>
@@ -277,6 +277,7 @@ export default function ConversationDetail({
           key={conversation.id}
           group={group}
           personEmail={conversation.participants[0]?.email ?? ""}
+          conversationKey={conversation.id}
           internalDomains={internalDomains}
           senderResolver={(e) => {
             if (e.type === "sent") return null; // bubble shows "You"

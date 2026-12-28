@@ -1,0 +1,112 @@
+/* The app's styles for the HTML of a message. src/components/MailHtml.tsx puts
+   this sheet in front of the message, inside a shadow root of its own, where
+   the sheets of the page do not reach. Colours and fonts come in by
+   inheritance and through the --sm-* variables, so themes and dark mode work.
+   Each "look" is an attribute of the <body> around the message. */
+@import "tailwindcss/preflight.css" layer(base);
+
+@layer base {
+  /* Preflight resets text on :host. The message takes it from the page. */
+  :host {
+    line-height: inherit;
+    font-family: inherit;
+    font-feature-settings: inherit;
+    font-variation-settings: inherit;
+  }
+  code,
+  kbd,
+  samp,
+  pre {
+    font-family: var(--default-mono-font-family, monospace);
+  }
+  table {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.05ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* In a layer: a message's own rule wins over these. */
+@layer looks {
+  [data-look="thread"] p {
+    margin-block: 0.375rem;
+  }
+
+  [data-look="modal"] blockquote {
+    border-left: 2px solid var(--sm-email-line);
+    padding-left: 0.75rem;
+  }
+  [data-look="modal"] p {
+    margin-block: 0.5rem;
+  }
+
+  /* The bubble opens the message, so its links are not for clicking. */
+  [data-look="chat"] * {
+    max-width: 100%;
+  }
+  [data-look="chat"] a {
+    pointer-events: none;
+  }
+  [data-look="chat"] table {
+    width: 100% !important;
+    table-layout: fixed !important;
+  }
+}
+
+[data-look="gmail"] img {
+  max-width: 100%;
+  height: auto;
+}
+[data-look="gmail"] a {
+  color: var(--sm-accent);
+}
+[data-look="gmail"] blockquote {
+  margin: 0 0 0 8px;
+  padding-left: 8px;
+  border-left: 1px solid var(--sm-line-2);
+  color: var(--sm-muted);
+}
+[data-look="gmail"] p {
+  margin: 0 0 0.6em;
+}
+[data-look="gmail"] table {
+  max-width: 100%;
+}
+
+[data-look="outlook"] p {
+  margin: 0 0 0.75em;
+}
+[data-look="outlook"] a {
+  color: var(--sm-accent);
+  text-decoration: underline;
+}
+[data-look="outlook"] img {
+  max-width: 100%;
+  height: auto;
+}
+[data-look="outlook"] blockquote {
+  margin: 0.5em 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--sm-line-2);
+  color: var(--sm-muted);
+}
+[data-look="outlook"] ul {
+  list-style: disc;
+  padding-left: 1.5em;
+}
+[data-look="outlook"] ol {
+  list-style: decimal;
+  padding-left: 1.5em;
+}
+[data-look="outlook"] table {
+  max-width: 100%;
+}

@@ -13,3 +13,14 @@ export function sanitizeEmailHtml(html: string): string {
     ADD_ATTR: ["target"],
   });
 }
+
+/**
+ * For HTML the app shows (src/lib/mail-box.ts): the controls of a form
+ * go and their text stays. A reply or a forward uses sanitizeEmailHtml.
+ */
+export function sanitizeForDisplay(html: string): string {
+  return DOMPurify.sanitize(html, {
+    ADD_ATTR: ["target"],
+    FORBID_TAGS: ["form", "input", "button", "select", "textarea"],
+  });
+}

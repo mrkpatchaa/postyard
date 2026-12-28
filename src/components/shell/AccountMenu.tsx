@@ -20,7 +20,8 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { signOut, useSession } from "@/lib/auth-client";
+import { useSession } from "@/lib/auth-client";
+import { useSignOut } from "@/lib/use-sign-out";
 import { usePreferences } from "@/lib/preferences";
 import { initials } from "@/lib/avatar";
 import type { ColorMode, UiTheme } from "@/lib/api";
@@ -41,6 +42,7 @@ const MODES: Array<{ id: ColorMode; label: string; icon: typeof Sun }> = [
 export default function AccountMenu() {
   const navigate = useNavigate();
   const { data: session } = useSession();
+  const signOut = useSignOut();
   const user = session?.user;
   const { uiTheme, colorMode, setPreferences } = usePreferences();
 
@@ -121,7 +123,7 @@ export default function AccountMenu() {
           <DropdownMenuSeparator />
           <DropdownMenuItem
             data-testid="logout-button"
-            onSelect={() => signOut()}
+            onSelect={() => void signOut()}
             className="text-destructive focus:bg-destructive-subtle focus:text-destructive [&>svg]:text-destructive"
           >
             <LogOut /> Sign out

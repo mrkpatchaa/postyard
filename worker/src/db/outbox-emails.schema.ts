@@ -53,8 +53,9 @@ export const outboxEmails = sqliteTable(
     transactional: integer("transactional").notNull().default(0),
     /**
      * pending (awaiting retry) | failed (terminal, kept for the tab) |
-     * bookkeeping_pending (owned rows only: the provider ACCEPTED the message
-     * and the row is being held until the owner's own bookkeeping completes).
+     * bookkeeping_pending (owned rows and sequence steps only: the provider
+     * ACCEPTED the message and the row is being held until the bookkeeping of
+     * its owner, or of the step, completes).
      *
      * A `bookkeeping_pending` row must never be re-sent — the message is
      * already delivered. The retry processor resolves it by re-running only the
@@ -70,6 +71,11 @@ export const outboxEmails = sqliteTable(
      * campaign sweep, records the id recipients actually got.
      */
     deliveredMessageId: text("delivered_message_id"),
+    /**
+     * The provider's own id of an accepted sequence step, for its Sent row's
+     * `resend_id`. Set on a `bookkeeping_pending` row only.
+     */
+    providerMessageId: text("provider_message_id"),
     /** Unix seconds; the processor picks up pending rows with next_retry_at <= now. */
     nextRetryAt: integer("next_retry_at"),
     createdAt: integer("created_at").notNull(),

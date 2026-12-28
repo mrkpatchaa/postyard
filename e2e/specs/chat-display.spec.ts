@@ -10,7 +10,7 @@ import { TEST_IDS } from "../support/selectors";
 test.describe.serial("chat-mode display (support@)", () => {
   test.beforeAll(() => truncateAndReseed());
 
-  test("renders bubbles without subject headers and with inline composer", async ({
+  test("shows the subject once above the bubbles, and an inline composer", async ({
     page,
   }) => {
     // Navigate to the inbox and select Alice
@@ -35,16 +35,13 @@ test.describe.serial("chat-mode display (support@)", () => {
     // body_html is <p>I can't log in.</p> and <p>Tried that, still broken.</p>
     await expect(bubbles.first()).toContainText("login");
 
-    // Chat mode does NOT render subjects as visible UI headers.
-    // The subjects "Help with login" / "Re: Help with login" should not appear
-    // as standalone text elements (they appear only as tooltip titles on the wrapper).
-    // We check they are not visible as heading/paragraph text.
-    await expect(
-      page.getByRole("heading", { name: /Help with login/i }),
-    ).not.toBeVisible();
-    await expect(
-      page.getByRole("heading", { name: /Re: Help with login/i }),
-    ).not.toBeVisible();
+    // "Help with login" and "Re: Help with login" are one subject.
+    await expect(page.getByTestId("chat-subject")).toHaveText([
+      "Help with login",
+    ]);
+    await expect(page.getByTestId("chat-replying-to")).toHaveText(
+      "Replying to alice@customers.test: Help with login",
+    );
 
     // Inline composer: ChatQuickReply renders a textarea with placeholder "Type a reply…"
     const composer = page.getByPlaceholder(/Type a reply/i);

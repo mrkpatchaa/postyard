@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import type { Email } from "@/lib/api";
 import { itemTitle } from "@/hooks/useMailList";
+import { canArchiveRow, SENT_ONLY_HINT } from "@/lib/archive-rows";
 import { cn } from "@/lib/utils";
 import type { ComposePrefill } from "@/pages/ComposeModal";
 import { useOutlook } from "./context";
@@ -46,6 +47,8 @@ function MultiSelected({ mail }: { mail: OutlookMail }) {
   const items = mail.selectedItems;
   const onSnoozeCustom = () => ui.requestSnooze(items);
   const anyUnread = items.some((i) => i.unreadCount > 0);
+  const archiveOff = !items.some(canArchiveRow);
+  const offTitle = archiveOff ? SENT_ONLY_HINT : undefined;
   return (
     <div className="ol-reading-empty">
       <div className="ol-stack" aria-hidden>
@@ -67,6 +70,8 @@ function MultiSelected({ mail }: { mail: OutlookMail }) {
         <button
           type="button"
           className="ol-btn-outline"
+          disabled={archiveOff}
+          title={offTitle}
           onClick={() => mail.ops.archive(items)}
         >
           <Archive size={16} aria-hidden /> Archive
@@ -107,8 +112,13 @@ function MultiSelected({ mail }: { mail: OutlookMail }) {
           <Pin size={16} aria-hidden /> Pin
         </button>
         <Menu>
-          <MenuTrigger asChild>
-            <button type="button" className="ol-btn-outline">
+          <MenuTrigger asChild disabled={archiveOff}>
+            <button
+              type="button"
+              className="ol-btn-outline"
+              disabled={archiveOff}
+              title={offTitle}
+            >
               <Clock size={16} aria-hidden /> Snooze
             </button>
           </MenuTrigger>
@@ -141,7 +151,7 @@ export default function ReadingPane({
 }) {
   const o = useOutlook();
   const item = mail.selected.size > 1 ? null : mail.openedItem;
-  const conv = useConversation(item, mail.label);
+  const conv = useConversation(item, mail);
   const { senderIdentities } = useIdentities();
   const [replyState, setReplyState] = useState<ReplyState | null>(null);
 
@@ -149,12 +159,12 @@ export default function ReadingPane({
   // opens by itself when a folder loads stays unread until you act on it.
   const autoOpened = !!item && mail.autoKey === `${item.type}:${item.id}`;
   useEffect(() => {
-    if (item && item.unreadCount > 0 && !autoOpened) {
-      const t = setTimeout(() => mail.ops.markRead([item]), 600);
+    if (item && conv.ready && item.unreadCount > 0 && !autoOpened) {
+      const t = setTimeout(conv.markOpened, 600);
       return () => clearTimeout(t);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [item?.type, item?.id, autoOpened]);
+  }, [item?.type, item?.id, autoOpened, conv.ready]);
 
   if (o.compose) {
     return (
@@ -166,6 +176,7 @@ export default function ReadingPane({
           initialError={o.compose.error}
           onReopen={(p, x) => o.openCompose(p, x)}
           onClose={o.closeCompose}
+          registerLeave={o.registerLeave}
           variant="pane"
         />
       </div>
@@ -202,6 +213,9 @@ export default function ReadingPane({
   const nameOf = (addr: string) =>
     senderIdentities.find((s) => s.email === addr)?.displayName || addr;
 
+  // In a window of its own nothing else names the page.
+  const Subject = mail.popout ? "h1" : "h2";
+
   return (
     <div className="ol-reading">
       <div className="ol-reading-head">
@@ -216,7 +230,7 @@ export default function ReadingPane({
           </button>
         )}
         <div className="min-w-0 flex-1">
-          <h1 className="ol-subject">{subject}</h1>
+          <Subject className="ol-subject">{subject}</Subject>
           <div className="mt-1 flex flex-wrap gap-1.5">
             {inboxes.slice(0, 4).map((r) => (
               <span key={r} className="ol-cat" title={r}>
@@ -283,9 +297,13 @@ export default function ReadingPane({
           loading={conv.loading}
           error={conv.error}
           reload={() => void conv.reload(true)}
+          hasOlder={conv.hasOlder}
+          olderState={conv.olderState}
+          onLoadOlder={conv.loadOlder}
           conversationView={o.conversationView}
           onCompose={(p: ComposePrefill) => o.openCompose(p)}
           onBlock={() => void mail.ops.block(item)}
+          canBlock={mail.canBlock}
           replyState={replyState}
           setReplyState={setReplyState}
         />

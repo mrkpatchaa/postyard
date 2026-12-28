@@ -88,7 +88,7 @@ export interface FolderListProps {
   touch?: boolean;
 }
 
-function Row({
+export function Row({
   icon,
   label,
   count,
@@ -182,7 +182,7 @@ function Row({
   );
 }
 
-function Section({
+export function Section({
   title,
   icon,
   open,

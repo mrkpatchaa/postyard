@@ -215,8 +215,9 @@ count, and relative last-match time. Move controls send the complete ordered id
 list to the reorder endpoint. Creating and editing rules uses the same condition
 and action limits as the API; folder moves, assignments, and auto-replies are disabled until a
 specific inbox scope is selected. Server validation errors stay inline in the
-editor, and a zero-condition rule is explicitly called out as matching every
-message in its scope.
+editor. A new rule starts with no action chosen, and Save asks for at least one.
+A rule without a condition is called out as matching every message in its
+scope, and Save asks you to confirm it.
 
 **Screenshot (list, described):** an Automations page with ordered rows. Each row
 has a name and inbox badge on the left, condition and action summaries below,

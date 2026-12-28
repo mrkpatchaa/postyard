@@ -76,6 +76,16 @@ export function execLocalSql(sql: string): void {
   );
 }
 
+/** More people than one page of the list, newest first: Row 001, Row 002, … */
+export function seedManyPeople(count: number): void {
+  const numbers = `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count})`;
+  const at = "CAST(strftime('%s','now') AS INTEGER) + 1000 - i";
+  execLocalSql(
+    `INSERT INTO people (id, email, name, last_email_at, unread_count, total_count, created_at, updated_at) ${numbers} SELECT printf('p_row_%03d', i), printf('row%03d@customers.test', i), printf('Row %03d', i), ${at}, 0, 1, ${at}, ${at} FROM n; ` +
+      `INSERT INTO emails (id, person_id, recipient, subject, body_text, message_id, is_read, received_at, created_at) ${numbers} SELECT printf('e_row_%03d', i), printf('p_row_%03d', i), 'support@e2e.test', printf('Subject %03d', i), 'hello', printf('mid_row_%03d', i), 1, ${at}, ${at} FROM n`,
+  );
+}
+
 /**
  * Wipe only BetterAuth user/session/account tables while leaving inboxes,
  * people, and emails intact.  Safe to call while the dev server is running

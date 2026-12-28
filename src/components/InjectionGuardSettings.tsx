@@ -51,7 +51,7 @@ export default function InjectionGuardSettings() {
         agent is told not to act on it. Suggested replies always check.
       </p>
       {error && (
-        <p role="alert" className="mt-3 text-xs text-red-600">
+        <p role="alert" className="mt-3 text-xs text-destructive">
           {error}
         </p>
       )}

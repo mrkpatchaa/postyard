@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { Link, NavLink, useLocation } from "react-router-dom";
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { useSession } from "@/lib/auth-client";
@@ -67,6 +68,25 @@ export default function Rail({ drawer }: { drawer: boolean }) {
     ? links
     : [...links, ...ADMIN_LINKS.filter((l) => l.id === "blocklist")];
 
+  // Keep the current page in sight. Only this list scrolls: scrollIntoView
+  // would also move the page while the drawer is out of the window.
+  const listRef = useRef<HTMLElement>(null);
+  const rows = workspace.length + inboxes.length + (isAdmin ? 1 : 0);
+  useEffect(() => {
+    const list = listRef.current;
+    // The inbox's own row, or the view above it when that row is not there.
+    const on = [...(list?.querySelectorAll("[aria-current],.on") ?? [])]
+      .reverse()
+      .find((el) => el.getBoundingClientRect().height > 0);
+    if (!list || !on) return;
+    const box = list.getBoundingClientRect();
+    const row = on.getBoundingClientRect();
+    const fade = 24; // the mask at the end of the list
+    if (row.top < box.top) list.scrollTop -= box.top - row.top + fade;
+    else if (row.bottom > box.bottom - fade)
+      list.scrollTop += row.bottom - box.bottom + fade;
+  }, [pathname, search, rows, shut]);
+
   return (
     <aside
       className={`snav${shut ? " shut" : ""}`}
@@ -80,7 +100,7 @@ export default function Rail({ drawer }: { drawer: boolean }) {
         <span className="brand-wordmark">{brandName}</span>
       </Link>
 
-      <nav className="snav-list">
+      <nav className="snav-list" ref={listRef}>
         <div className="snav-sec">
           <div className="snav-head">Mail</div>
           {MAIL_VIEWS.map((v) => {
@@ -91,7 +111,7 @@ export default function Rail({ drawer }: { drawer: boolean }) {
                 <Link
                   to={mailViewHref(v)}
                   title={shut ? v.label : undefined}
-                  className={`snav-item${on && !(v.id === "inbox" && inboxParam) ? " on" : ""}`}
+                  className={`snav-item${on && !(v.id === "inbox" && inboxParam && !shut && inboxes.length > 1) ? " on" : ""}`}
                   aria-current={on ? "page" : undefined}
                 >
                   <span className="snav-ic">

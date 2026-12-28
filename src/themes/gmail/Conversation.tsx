@@ -44,9 +44,14 @@ import {
   type Stats,
 } from "@/lib/api";
 import { sanitizeEmailHtml } from "@/lib/sanitize-html";
+import MailHtml from "@/components/MailHtml";
+import { PRINT_BOX, printMail } from "@/lib/mail-box";
 import { useSession } from "@/lib/auth-client";
 import { showToast } from "@/lib/toast";
 import { copyMessageLink, messageDomId } from "@/lib/message-link";
+import { receivedIds, type Timeline } from "@/lib/timeline";
+import { useTimeline } from "@/hooks/useTimeline";
+import OlderMessages from "@/components/OlderMessages";
 import { onEmailSent } from "@/lib/email-events";
 import { onInboxRefresh } from "@/lib/inbox-events";
 import { itemTitle } from "@/hooks/useMailList";
@@ -60,6 +65,9 @@ import ImageAttachments, {
 } from "@/components/ImageAttachments";
 import type { ComposePrefill } from "@/pages/ComposeModal";
 import { cn } from "@/lib/utils";
+import { canArchiveRow } from "@/lib/archive-rows";
+import { useKeyHint } from "@/lib/default-layout-settings";
+import { withKey } from "@/lib/shortcuts";
 import {
   CATEGORIES,
   CATEGORY_LABELS,
@@ -73,7 +81,11 @@ import {
   type ConversationHandle,
   type RowActions,
 } from "./actions";
-import { InlineComposer, type InlineMode } from "./InlineComposer";
+import {
+  InlineComposer,
+  type InlineContent,
+  type InlineMode,
+} from "./InlineComposer";
 import { useCommonSettings } from "./state";
 import {
   Avatar,
@@ -119,32 +131,31 @@ interface Party {
 
 /** Print messages in a clean window, like Gmail's "Print all". */
 function printEmails(list: Email[], subject: string) {
-  const w = window.open("", "_blank", "width=820,height=900");
-  if (!w) return;
+  const messages: string[] = [];
   const parts = list
     .map((e) => {
       const who =
         e.type === "sent"
           ? `${e.fromAddress ?? ""} → ${e.toAddress ?? ""}`
           : `${e.fromAddress ?? ""} → ${e.recipient ?? ""}`;
+      if (e.bodyHtml) messages.push(e.bodyHtml);
       const body = e.bodyHtml
-        ? sanitizeEmailHtml(e.bodyHtml)
+        ? PRINT_BOX
         : `<pre>${escapeHtml(e.bodyText ?? "")}</pre>`;
       return `<section><div class="h"><b>${escapeHtml(who)}</b><span>${escapeHtml(
         formatFullDate(e.timestamp),
       )}</span></div><div class="s">${escapeHtml(e.subject ?? "")}</div>${body}</section>`;
     })
     .join("");
-  w.document.write(
-    `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(
-      subject,
-    )}</title><style>body{font:14px/1.5 Roboto,Arial,sans-serif;color:#202124;margin:32px}h1{font-size:20px;font-weight:400;border-bottom:1px solid #ccc;padding-bottom:8px}section{border-bottom:1px solid #e0e0e0;padding:12px 0}.h{display:flex;justify-content:space-between;font-size:13px}.s{color:#5f6368;font-size:12px;margin-bottom:8px}img{max-width:100%}pre{white-space:pre-wrap;font:inherit}</style></head><body><h1>${escapeHtml(
-      subject,
-    )}</h1>${parts}</body></html>`,
-  );
-  w.document.close();
-  w.focus();
-  window.setTimeout(() => w.print(), 300);
+  printMail({
+    title: escapeHtml(subject),
+    pageStyle:
+      "body{font:14px/1.5 Roboto,Arial,sans-serif;color:#202124;margin:32px}.h{display:flex;justify-content:space-between;font-size:13px}.s{color:#5f6368;font-size:12px;margin-bottom:8px}section{isolation:isolate}",
+    textStyle:
+      "h1{font-size:20px;font-weight:400;border-bottom:1px solid #ccc;padding-bottom:8px}section{border-bottom:1px solid #e0e0e0;padding:12px 0}img{max-width:100%}pre{white-space:pre-wrap;font:inherit}",
+    page: `<h1>${escapeHtml(subject)}</h1>${parts}`,
+    messages,
+  });
 }
 
 /* ── Message card ──────────────────────────────────────────────────── */
@@ -182,10 +193,6 @@ function MessageCard({
   const to = isSent ? email.toAddress : email.recipient;
   const rel = relativeTime(email.timestamp);
   const { images, files } = splitAttachments(email.attachments);
-  const html = useMemo(
-    () => (expanded && email.bodyHtml ? sanitizeEmailHtml(email.bodyHtml) : ""),
-    [expanded, email.bodyHtml],
-  );
   const pad = mobile ? "px-4" : "pl-4 pr-6";
 
   if (!expanded) {
@@ -380,9 +387,10 @@ function MessageCard({
 
       <div className={cn("mt-3", !mobile && "pl-[52px]")}>
         {email.bodyHtml ? (
-          <div
+          <MailHtml
+            look="gmail"
             className="gm-msg-body"
-            dangerouslySetInnerHTML={{ __html: html }}
+            html={email.bodyHtml}
           />
         ) : (
           <div className="gm-msg-body whitespace-pre-wrap">
@@ -422,10 +430,19 @@ function MessageCard({
   );
 }
 
+interface ConversationPage extends Timeline {
+  participants: Party[];
+}
+
 /* ── Conversation view ─────────────────────────────────────────────── */
+
+/** A person's messages per page (group conversations load in full). */
+const PAGE = 100;
 
 interface Props {
   item: GroupedItem;
+  /** Opened from the Trash folder: show the trashed messages. */
+  inTrash?: boolean;
   stats: Stats | null;
   act: RowActions;
   onBack: () => void;
@@ -440,6 +457,8 @@ interface Props {
   handleRef?: MutableRefObject<ConversationHandle | null>;
   /** Called after any change that should reload the list. */
   onChanged: () => void;
+  /** Called after messages here were marked unread, before `onChanged`. */
+  onMarkedUnread: () => void;
   /** Message id from a #m= deep link to expand and scroll to. */
   focusMessageId?: string | null;
   /** Start a reply / forward once loaded (from the row menu). */
@@ -452,6 +471,7 @@ interface Props {
 
 export default function Conversation({
   item,
+  inTrash,
   stats,
   act,
   onBack,
@@ -463,6 +483,7 @@ export default function Conversation({
   pane,
   handleRef,
   onChanged,
+  onMarkedUnread,
   focusMessageId,
   initialAction,
   onActionDone,
@@ -472,7 +493,22 @@ export default function Conversation({
   const { data: session } = useSession();
   const [common] = useCommonSettings();
   const me = session?.user;
-  const [emails, setEmails] = useState<Email[] | null>(null);
+  const timeline = useTimeline<ConversationPage>({
+    findId: focusMessageId,
+    onOlder: (pages) => {
+      const older = pages.flatMap((p) => p.emails);
+      setShowAll(true);
+      // The cursor is an index, and these come in before it.
+      setMsgCursor((i) => (i < 0 ? i : i + older.length));
+      if (item.type === "person") act.markShown(item, receivedIds(older));
+    },
+  });
+  const { loadFirst, reset } = timeline;
+  // Oldest first here.
+  const emails = useMemo(
+    () => (timeline.loaded ? [...timeline.emails].reverse() : null),
+    [timeline.loaded, timeline.emails],
+  );
   const [participants, setParticipants] = useState<Party[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -485,60 +521,73 @@ export default function Conversation({
   const [inline, setInline] = useState<{
     mode: InlineMode;
     targetId: string;
+    /** A message that came back (Undo, or a failed send). */
+    initial?: InlineContent;
+    /** Counts those, so that each one opens a fresh box. */
+    reopens?: number;
   } | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const [msgCursor, setMsgCursor] = useState(-1);
   const [deleting, setDeleting] = useState<Email | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const markedRef = useRef<string | null>(null);
+  const focusedRef = useRef(false);
 
-  const load = useCallback(async () => {
-    try {
-      if (item.type === "person") {
-        const res = await fetchPersonEmails(item.id, { limit: 200 });
-        return { emails: res.emails, participants: [] as Party[] };
+  const trashedMail = inTrash || !!item.trashedAt;
+  const load = useCallback(
+    async (cursor?: string): Promise<ConversationPage> => {
+      try {
+        if (item.type === "person") {
+          const res = await fetchPersonEmails(item.id, {
+            limit: PAGE,
+            cursor,
+            trashed: trashedMail,
+          });
+          return { ...res, participants: [] };
+        }
+        const res = await fetchConversationEmails(item.id);
+        return {
+          emails: res.emails,
+          participants: res.conversation.participants.map((p) => ({
+            name: p.name,
+            email: p.email,
+          })),
+        };
+      } catch (e) {
+        throw e instanceof Error ? e : new Error("Could not load conversation");
       }
-      const res = await fetchConversationEmails(item.id);
-      return {
-        emails: res.emails,
-        participants: res.conversation.participants.map((p) => ({
-          name: p.name,
-          email: p.email,
-        })),
-      };
-    } catch (e) {
-      throw e instanceof Error ? e : new Error("Could not load conversation");
-    }
-  }, [item.type, item.id]);
+    },
+    [item.type, item.id, trashedMail],
+  );
 
-  // A refetch started for one conversation must not land on another
-  // (a reply would then target the wrong person's email).
-  const currentKey = useRef("");
-  currentKey.current = `${item.type}:${item.id}`;
+  // An answer for another conversation is dropped (`useTimeline`): a reply
+  // would then target the wrong person's email.
   const refetch = useCallback(() => {
-    const startedFor = currentKey.current;
-    load()
-      .then((r) => {
-        if (startedFor !== currentKey.current) return;
-        setEmails([...r.emails].sort((a, b) => a.timestamp - b.timestamp));
-        setParticipants(r.participants);
-      })
+    loadFirst(load)
+      .then((r) => r && setParticipants(r.participants))
       .catch(() => {});
-  }, [load]);
+  }, [load, loadFirst]);
 
   // Initial load for this conversation.
   useEffect(() => {
     let cancelled = false;
-    setEmails(null);
+    reset();
+    focusedRef.current = false;
     setError(null);
     setShowAll(false);
     setReplyTo(null);
     setInline(null);
     setMsgCursor(-1);
-    load()
+    loadFirst(load)
       .then((r) => {
-        if (cancelled) return;
+        if (cancelled || !r) return;
         const sorted = [...r.emails].sort((a, b) => a.timestamp - b.timestamp);
-        setEmails(sorted);
         setParticipants(r.participants);
         const open = new Set<string>();
         const last = sorted[sorted.length - 1];
@@ -553,24 +602,36 @@ export default function Conversation({
     return () => {
       cancelled = true;
     };
-  }, [load, focusMessageId]);
+  }, [load, loadFirst, reset, focusMessageId]);
 
-  // Opening a conversation marks it read (once per open).
+  // Opening a conversation marks what it shows read (once per open): a
+  // person's first page, a group in full.
   useEffect(() => {
     const key = `${item.type}:${item.id}`;
     if (markedRef.current === key) return;
-    if (item.unreadCount > 0) {
+    if (item.unreadCount > 0 && (item.type === "group" || emails)) {
       markedRef.current = key;
-      act.markRead([item]);
+      if (item.type === "group") act.markRead([item]);
+      else
+        act.markShown(item, receivedIds((emails ?? []).slice(-PAGE)), {
+          opened: true,
+        });
     }
-  }, [item, act]);
+  }, [item, act, emails]);
 
-  // Scroll to a deep-linked message.
+  // Scroll to a deep-linked message, once: it may be on an older page, which
+  // comes in after the first.
   useEffect(() => {
-    if (!focusMessageId || !emails) return;
+    if (!focusMessageId || focusedRef.current) return;
+    if (!emails?.some((e) => e.id === focusMessageId)) return;
     const el = document.getElementById(messageDomId(focusMessageId));
-    el?.scrollIntoView({ block: "start" });
-  }, [focusMessageId, emails]);
+    if (!el) {
+      setShowAll(true); // it is in the collapsed middle
+      return;
+    }
+    focusedRef.current = true;
+    el.scrollIntoView({ block: "start" });
+  }, [focusMessageId, emails, showAll]);
 
   // Replies sent elsewhere (or here) reload the thread.
   useEffect(() => onEmailSent(() => refetch()), [refetch]);
@@ -633,7 +694,12 @@ export default function Conversation({
   const startReply = (target: Email | null, all = false) => {
     if (!target) return;
     if (mobile) setReplyTo({ id: target.id, all });
-    else setInline({ mode: all ? "replyAll" : "reply", targetId: target.id });
+    else
+      setInline((open) => ({
+        mode: all ? "replyAll" : "reply",
+        targetId: target.id,
+        reopens: open?.reopens,
+      }));
   };
 
   const forwardHtmlFor = (target: Email) => {
@@ -653,7 +719,11 @@ export default function Conversation({
   const forward = (target: Email | null) => {
     if (!target) return;
     if (!mobile) {
-      setInline({ mode: "forward", targetId: target.id });
+      setInline((open) => ({
+        mode: "forward",
+        targetId: target.id,
+        reopens: open?.reopens,
+      }));
       return;
     }
     const s = senderOf(target);
@@ -682,6 +752,7 @@ export default function Conversation({
     setShowAll(true);
     setExpanded(new Set((emails ?? []).map((e) => e.id)));
   };
+  const keyHint = useKeyHint();
   const collapseAll = () => {
     setExpanded(new Set());
   };
@@ -720,6 +791,7 @@ export default function Conversation({
     try {
       await deleteEmail(e.id);
       showToast({ kind: "success", message: "Message deleted forever" });
+      timeline.setEmails((prev) => prev.filter((x) => x.id !== e.id));
       if ((emails?.length ?? 0) <= 1) {
         onChanged();
         onBack();
@@ -742,6 +814,7 @@ export default function Conversation({
     try {
       await Promise.all(targets.map((x) => markEmailRead(x.id, false)));
       showToast({ kind: "info", message: "Marked unread from here" });
+      onMarkedUnread();
       onChanged();
       onBack();
     } catch (err) {
@@ -780,6 +853,7 @@ export default function Conversation({
   };
 
   const inView = inInboxView(item);
+  const canArchive = canArchiveRow(item);
   const trashed = !!item.trashedAt;
   // Delete moves to Trash; inside Trash only people can be deleted forever.
   const canDelete = !trashed || item.type === "person";
@@ -827,12 +901,14 @@ export default function Conversation({
     >
       {mobile && (
         <>
-          <GmMenuItem
-            icon={<Clock size={20} />}
-            onSelect={() => act.pickSnooze([item])}
-          >
-            Snooze
-          </GmMenuItem>
+          {canArchive && (
+            <GmMenuItem
+              icon={<Clock size={20} />}
+              onSelect={() => act.pickSnooze([item])}
+            >
+              Snooze
+            </GmMenuItem>
+          )}
           <GmMenuItem
             icon={<Star size={20} />}
             onSelect={() => act.star([item])}
@@ -873,12 +949,15 @@ export default function Conversation({
         </>
       )}
       <GmMenuSep />
-      <GmMenuItem
-        icon={<ShieldBan size={20} />}
-        onSelect={() => void blockSender()}
-      >
-        Block sender
-      </GmMenuItem>
+      {/* Blocking acts on every inbox: admins only, as on the server. */}
+      {me?.role === "admin" && (
+        <GmMenuItem
+          icon={<ShieldBan size={20} />}
+          onSelect={() => void blockSender()}
+        >
+          Block sender
+        </GmMenuItem>
+      )}
       <GmMenuItem
         icon={<Code size={20} />}
         onSelect={() => latest && setOriginal(latest)}
@@ -896,7 +975,8 @@ export default function Conversation({
       {trashed
         ? tb("Restore", <ArchiveRestore size={22} />, () => act.restore([item]))
         : inView
-          ? tb("Archive", <Archive size={22} />, () => act.archive([item]))
+          ? canArchive &&
+            tb("Archive", <Archive size={22} />, () => act.archive([item]))
           : tb("Move to inbox", <InboxIcon size={22} />, () =>
               act.moveToInbox([item]),
             )}
@@ -926,7 +1006,8 @@ export default function Conversation({
             },
           )
         : inView
-          ? tb("Archive", <Archive size={20} />, () => act.archive([item]), {
+          ? canArchive &&
+            tb("Archive", <Archive size={20} />, () => act.archive([item]), {
               testId: "gmail-conv-archive",
             })
           : tb("Move to inbox", <InboxIcon size={20} />, () =>
@@ -940,20 +1021,22 @@ export default function Conversation({
       {tb("Mark as unread", <Mail size={20} />, () => {
         void act.markUnread([item]).then(onBack);
       })}
-      <SnoozeMenu
-        trigger={
-          <button
-            type="button"
-            className="gm-icon-btn"
-            aria-label="Snooze"
-            title="Snooze"
-          >
-            <Clock size={20} />
-          </button>
-        }
-        onSnooze={(until) => act.snooze([item], until)}
-        onPick={() => act.pickSnooze([item])}
-      />
+      {canArchive && (
+        <SnoozeMenu
+          trigger={
+            <button
+              type="button"
+              className="gm-icon-btn"
+              aria-label="Snooze"
+              title="Snooze"
+            >
+              <Clock size={20} />
+            </button>
+          }
+          onSnooze={(until) => act.snooze([item], until)}
+          onPick={() => act.pickSnooze([item])}
+        />
+      )}
       <span className="mx-1 h-5 w-px bg-border" />
       {tb(
         item.starred ? "Starred" : "Not starred",
@@ -1013,8 +1096,9 @@ export default function Conversation({
           )}
         >
           <h2
+            tabIndex={-1}
             className={cn(
-              "min-w-0 font-normal text-text-primary",
+              "min-w-0 wrap-anywhere font-normal text-text-primary outline-none",
               mobile ? "text-[22px] leading-7" : "text-[22px] leading-8",
             )}
             data-testid="gmail-conversation-subject"
@@ -1028,7 +1112,11 @@ export default function Conversation({
                 type="button"
                 className="gm-icon-btn gm-sm"
                 aria-label={allExpanded ? "Collapse all" : "Expand all"}
-                title={allExpanded ? "Collapse all (:)" : "Expand all (;)"}
+                title={
+                  allExpanded
+                    ? withKey("Collapse all", keyHint(":"))
+                    : withKey("Expand all", keyHint(";"))
+                }
                 onClick={allExpanded ? collapseAll : expandAll}
                 data-testid="gmail-expand-all"
               >
@@ -1101,6 +1189,13 @@ export default function Conversation({
           </div>
         )}
 
+        {timeline.hasOlder && (
+          <OlderMessages
+            state={timeline.olderState}
+            onLoad={() => void timeline.loadOlder()}
+            buttonClassName="gm-pill-btn gm-compact"
+          />
+        )}
         {visible.map((v) =>
           "strip" in v ? (
             <button
@@ -1146,7 +1241,7 @@ export default function Conversation({
             return (
               <div className="border-t border-border py-4 pl-4 pr-6">
                 <InlineComposer
-                  key={`${target.id}:${inline.mode === "forward" ? "f" : "r"}`}
+                  key={`${target.id}:${inline.mode === "forward" ? "f" : "r"}:${inline.reopens ?? 0}`}
                   mode={inline.mode}
                   target={target}
                   party={party}
@@ -1157,13 +1252,25 @@ export default function Conversation({
                   forwardHtml={forwardHtmlFor(target)}
                   meName={me?.name}
                   meEmail={me?.email}
+                  initial={inline.initial}
                   onModeChange={(m) =>
-                    setInline({ mode: m, targetId: target.id })
+                    setInline({
+                      mode: m,
+                      targetId: target.id,
+                      reopens: inline.reopens,
+                    })
                   }
                   onClose={() => setInline(null)}
-                  onReopen={() =>
-                    setInline({ mode: inline.mode, targetId: target.id })
-                  }
+                  onReopen={(initial) => {
+                    if (!mounted.current) return false;
+                    setInline((open) => ({
+                      mode: inline.mode,
+                      targetId: target.id,
+                      initial,
+                      reopens: (open?.reopens ?? 0) + 1,
+                    }));
+                    return true;
+                  }}
                   undoSeconds={common.undoSendSeconds}
                   onSent={() => {
                     refetch();

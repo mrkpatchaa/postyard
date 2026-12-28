@@ -11,6 +11,8 @@ export const sequenceEnrollments = sqliteTable(
     fromAddress: text("from_address").notNull(),
     enrolledAt: integer("enrolled_at").notNull(),
     cancelledAt: integer("cancelled_at"),
+    /** The user who enrolled. Null for enrollments made before migration 0105. */
+    enrolledBy: text("enrolled_by"),
   },
   (table) => [
     index("enrollments_person_status_idx").on(table.personId, table.status),

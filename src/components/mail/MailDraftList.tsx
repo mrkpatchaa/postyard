@@ -1,19 +1,26 @@
 import { ArrowLeft, FileText, Trash2 } from "lucide-react";
 import type { DraftListItem } from "@/lib/api";
+import LoadError from "@/components/LoadError";
 
-function compactTime(timestamp: number): string {
+export function compactTime(timestamp: number): string {
   const date = new Date(timestamp * 1000);
   const now = new Date();
   if (date.toDateString() === now.toDateString()) {
     return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   }
-  return date.toLocaleDateString([], { month: "short", day: "numeric" });
+  return date.toLocaleDateString([], {
+    month: "short",
+    day: "numeric",
+    year: date.getFullYear() === now.getFullYear() ? undefined : "numeric",
+  });
 }
 
 interface MailDraftListProps {
   visible: boolean;
   drafts: DraftListItem[];
   loading: boolean;
+  loadFailed: boolean;
+  onRetry: () => void;
   onBackToFolders: () => void;
   onOpenDraft: (draft: DraftListItem) => void;
   onDeleteDraft: (draft: DraftListItem) => void;
@@ -23,19 +30,21 @@ export default function MailDraftList({
   visible,
   drafts,
   loading,
+  loadFailed,
+  onRetry,
   onBackToFolders,
   onOpenDraft,
   onDeleteDraft,
 }: MailDraftListProps) {
   return (
     <section
-      className={`${visible ? "flex" : "hidden"} min-w-0 flex-1 flex-col border-r border-border md:flex`}
+      className={`${visible ? "flex" : "hidden"} min-w-0 flex-1 flex-col border-r border-border mail-wide:flex`}
     >
       <div className="flex items-center gap-2 border-b border-border p-3">
         <button
           type="button"
           onClick={onBackToFolders}
-          className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-xs text-text-secondary hover:bg-bg-muted md:hidden"
+          className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-xs text-text-secondary hover:bg-bg-muted pointer-coarse:min-h-11 mail-wide:hidden"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
           Folders
@@ -43,9 +52,11 @@ export default function MailDraftList({
         <h1 className="text-sm font-semibold text-text-primary">Drafts</h1>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="fab-room min-h-0 flex-1 overflow-y-auto">
         {loading ? (
           <p className="p-4 text-sm text-text-tertiary">Loading drafts…</p>
+        ) : loadFailed ? (
+          <LoadError message="Couldn't load drafts." onRetry={onRetry} />
         ) : drafts.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-8 text-center">
             <FileText className="h-6 w-6 text-text-tertiary" />

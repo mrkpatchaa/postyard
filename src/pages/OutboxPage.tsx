@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CalendarClock, Clock, RefreshCw, Send, X } from "lucide-react";
 import {
   cancelOutboxItem,
@@ -9,8 +9,9 @@ import {
 } from "@/lib/api";
 import type { OutboxItem, ScheduledSend } from "@/lib/api";
 import PageHeader, { PageContainer } from "@/components/PageHeader";
+import LoadError from "@/components/LoadError";
 import { SectionHeader } from "@/components/PageForm";
-import { cn } from "@/lib/utils";
+import { appendById, cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 
 function relativeTime(ts: number): string {
@@ -44,35 +45,55 @@ function scheduledTime(ts: number): string {
 
 export default function OutboxPage() {
   const [scheduled, setScheduled] = useState<ScheduledSend[]>([]);
+  const [scheduledFailed, setScheduledFailed] = useState(false);
   const [items, setItems] = useState<OutboxItem[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // Whether `items` is an answer: an empty list may be a failed load.
+  const [loaded, setLoaded] = useState(false);
+  // The last reload failed: the rows on screen may be old.
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  // Which first page is on screen: an answer that belongs to an earlier one
+  // is dropped.
+  const run = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   async function loadInitial() {
+    const current = ++run.current;
     setLoading(true);
+    setLoadingMore(false);
     setError(null);
     try {
       const res = await fetchOutbox();
+      if (run.current !== current) return;
       setItems(res.items);
       setNextCursor(res.nextCursor);
+      setLoaded(true);
+      setLoadFailed(false);
     } catch {
-      setError("Failed to load the outbox.");
+      if (run.current === current) setLoadFailed(true);
     } finally {
-      setLoading(false);
+      if (run.current === current) setLoading(false);
     }
   }
 
   async function loadMore() {
-    if (!nextCursor) return;
+    if (!nextCursor || loadingMore) return;
+    const current = run.current;
+    setLoadingMore(true);
+    setError(null);
     try {
       const res = await fetchOutbox(nextCursor);
-      setItems((prev) => [...prev, ...res.items]);
+      if (run.current !== current) return;
+      setItems((prev) => appendById(prev, res.items));
       setNextCursor(res.nextCursor);
     } catch {
-      setError("Failed to load more.");
+      if (run.current === current) setError("Failed to load more.");
+    } finally {
+      if (run.current === current) setLoadingMore(false);
     }
   }
 
@@ -80,8 +101,9 @@ export default function OutboxPage() {
     try {
       const res = await fetchScheduledSends();
       setScheduled(res.items);
+      setScheduledFailed(false);
     } catch {
-      setError("Failed to load scheduled sends.");
+      setScheduledFailed(true);
     }
   }
 
@@ -165,6 +187,14 @@ export default function OutboxPage() {
       />
 
       <div className="max-w-4xl space-y-6">
+        {scheduledFailed && (
+          <LoadError
+            message="The scheduled sends could not be loaded."
+            onRetry={loadScheduled}
+            className="pt-card"
+            inline={scheduled.length > 0}
+          />
+        )}
         {scheduled.length > 0 && (
           <section
             className="overflow-hidden rounded-2xl bg-card border border-border shadow-card"
@@ -188,7 +218,7 @@ export default function OutboxPage() {
                       <p className="truncate text-sm font-medium text-text-primary">
                         {item.subject || "(no subject)"}
                       </p>
-                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-700 ring-1 ring-amber-200">
+                      <span className="pt-chip warn">
                         <Clock size={10} />
                         Scheduled for {scheduledTime(item.sendAt)}
                       </span>
@@ -202,7 +232,7 @@ export default function OutboxPage() {
                     <button
                       onClick={() => handleCancelScheduled(item)}
                       disabled={busyId === item.id}
-                      className="inline-flex h-8 items-center gap-1 rounded-[6px] px-2 text-xs font-medium text-text-tertiary transition-colors hover:bg-rose-50 hover:text-rose-600 disabled:opacity-60"
+                      className="inline-flex h-8 items-center gap-1 rounded-[6px] px-2 text-xs font-medium text-text-tertiary transition-colors hover:bg-destructive-subtle hover:text-destructive disabled:opacity-60"
                     >
                       <X size={12} />
                       Cancel
@@ -218,13 +248,28 @@ export default function OutboxPage() {
           <div className="border-b border-border px-5 py-4">
             <SectionHeader
               icon={Send}
-              title={`Outbox (${items.length}${nextCursor ? "+" : ""})`}
+              title={
+                loaded
+                  ? `Outbox (${items.length}${nextCursor ? "+" : ""})`
+                  : "Outbox"
+              }
               subtitle="Successful sends never appear here."
             />
           </div>
 
+          {loaded && loadFailed && (
+            <LoadError
+              message="The outbox could not be loaded again."
+              onRetry={loadInitial}
+              inline
+              className="border-b border-border"
+            />
+          )}
           {error && (
-            <div className="border-b border-border bg-destructive-subtle px-5 py-2 text-xs font-medium text-destructive">
+            <div
+              role="alert"
+              className="border-b border-border bg-destructive-subtle px-5 py-2 text-xs font-medium text-destructive"
+            >
               {error}
             </div>
           )}
@@ -240,12 +285,17 @@ export default function OutboxPage() {
                 <span key={i} className="pt-skel block h-4 w-full" />
               ))}
             </div>
-          ) : items.length === 0 ? (
+          ) : !loaded ? (
+            <LoadError
+              message="The outbox could not be loaded."
+              onRetry={loadInitial}
+            />
+          ) : items.length === 0 && !nextCursor ? (
             <div className="pt-empty">
               <span className="ic">
                 <Send size={18} />
               </span>
-              <p>Nothing waiting to send. Every message went out.</p>
+              <p>No send is retrying or failed.</p>
             </div>
           ) : (
             <>
@@ -309,9 +359,10 @@ export default function OutboxPage() {
                   <Button
                     variant="outline"
                     onClick={loadMore}
+                    disabled={loadingMore}
                     className="w-full"
                   >
-                    Load more
+                    {loadingMore ? "Loading…" : "Load more"}
                   </Button>
                 </div>
               )}

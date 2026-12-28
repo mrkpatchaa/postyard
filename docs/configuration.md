@@ -46,9 +46,24 @@ Your Cloudflare Workers configuration. `yarn postyard install` generates it from
 - `vars.DB_LOG_QUERIES` — Optional Drizzle query logging toggle. It is off by
   default; set it to exactly `"true"` only while debugging. **Warning:** query
   logging includes bound SQL parameters, so Workers logs may contain email
-  addresses, subjects, token hashes, or other sensitive values.
+  addresses, subjects, token hashes, or other sensitive values. The bound
+  parameters of a query are in the log only when this is on, also when the
+  query fails.
 - `vars.AUDIT_RETENTION_DAYS` — Optional. How many days the
   [audit log](audit-log.md) is kept: 180 when unset, never less than 30.
+- `vars.API_RATE_LIMIT_PER_MINUTE` — Optional. How many calls a minute one
+  user's [API key](users-and-api-keys.md#request-limits) may make: 1200 when
+  unset, a whole number from 1 to 1,000,000, or `"0"` for no limit. Any other
+  value counts as unset and logs a warning. The installer and
+  `npx postyard@latest upgrade` write this file again without it: on such an instance
+  set it with `wrangler secret put API_RATE_LIMIT_PER_MINUTE` instead, which
+  they keep.
+- `vars.AGENT_TURN_LIMIT_PER_HOUR` — Optional. How many
+  [mail agent](agent.md#runtime-limits) chat turns an hour one user may run, in
+  the browser and with an API key together: 100 when unset, otherwise the same
+  values as `API_RATE_LIMIT_PER_MINUTE`, `"0"` for no limit included. On an
+  instance the installer or `upgrade` manages, set it with
+  `wrangler secret put AGENT_TURN_LIMIT_PER_HOUR`.
 - `vars.MCP_SEND_ENABLED` — Optional kill switch for agents. Set it to
   `"false"` and every connected MCP client loses the ability to send: the
   `send_email`, `reply_email`, `send_template` and `enroll_sequence` tools
@@ -94,7 +109,7 @@ Local development secrets. Created from `.dev.vars.example`. This file is gitign
   and the restore script needs the key (`--key`). Keep a copy somewhere other
   than Cloudflare: without it an encrypted backup cannot be read. Set in prod
   via `wrangler secret put BACKUP_ENCRYPTION_KEY`.
-- `DISABLE_PASSKEY_GATE` — Local-only: set to `"true"` to skip the server-side passkey requirement so you can sign in with email+password during development. It also turns off the sign-in rate limits ([Signing in](users-and-api-keys.md#signing-in)), as `DEMO_MODE` does. **Never set this in production.** Required for local [Gmail](gmail.md) work: the gate covers every `/api/*` route, including the OAuth callback Google redirects to, so without it a passkey-less admin never gets a mailbox connected.
+- `DISABLE_PASSKEY_GATE` — Local-only: set to `"true"` to skip the server-side passkey requirement so you can sign in with email+password during development. It also turns off the sign-in rate limits ([Signing in](users-and-api-keys.md#signing-in)) and the [request limits](users-and-api-keys.md#request-limits), as `DEMO_MODE` does. **Never set this in production.** Required for local [Gmail](gmail.md) work: the gate covers every `/api/*` route, including the OAuth callback Google redirects to, so without it a passkey-less admin never gets a mailbox connected.
 - `DEMO_MODE` — Local-only: set to `"1"` to skip real sending (a send returns a
   synthetic `demo_…` id) and the queue; it also turns off the passkey gate.
   Required by `yarn test:e2e`. **Never set this in production.**

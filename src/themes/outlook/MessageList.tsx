@@ -23,7 +23,9 @@ import {
   type GroupedItem,
 } from "@/lib/api";
 import { itemKey, itemTitle } from "@/hooks/useMailList";
+import { canArchiveRow } from "@/lib/archive-rows";
 import { cn } from "@/lib/utils";
+import UnsentDrafts from "@/components/UnsentDrafts";
 import {
   FILTER_LABELS,
   SORT_LABELS,
@@ -137,9 +139,11 @@ function ExpandedMessages({
     let cancelled = false;
     const load =
       item.type === "person"
-        ? fetchPersonEmails(item.id, { recipient: mail.label, limit: 25 }).then(
-            (r) => r.emails,
-          )
+        ? fetchPersonEmails(item.id, {
+            recipient: mail.label,
+            limit: 25,
+            trashed: !!item.trashedAt || mail.folder === "deleted",
+          }).then((r) => r.emails)
         : fetchConversationEmails(item.id).then((r) => r.emails);
     load
       .then((list) => {
@@ -150,7 +154,7 @@ function ExpandedMessages({
     return () => {
       cancelled = true;
     };
-  }, [item.type, item.id, mail.label]);
+  }, [item.type, item.id, item.trashedAt, mail.label, mail.folder]);
 
   if (!emails)
     return (
@@ -159,7 +163,11 @@ function ExpandedMessages({
       </div>
     );
   return (
-    <div role="group" aria-label="Messages in this conversation">
+    <div
+      role="group"
+      aria-label="Messages in this conversation"
+      data-key={itemKey(item)}
+    >
       {emails.map((m) => {
         const unread = m.type === "received" && m.isRead === 0;
         const who =
@@ -245,7 +253,12 @@ function Row({
   }, [focused]);
   // Keyboard focus follows the cursor row (arrow keys, F6).
   useEffect(() => {
-    if (focused && document.activeElement?.closest?.(".ol-list-scroll"))
+    const active = document.activeElement;
+    if (
+      focused &&
+      active?.closest(".ol-list-scroll") &&
+      !ref.current?.contains(active)
+    )
       ref.current?.focus({ preventScroll: true });
   }, [focused]);
 
@@ -274,7 +287,7 @@ function Row({
           >
             <Undo2 size={16} />
           </IconButton>
-        ) : (
+        ) : !canArchiveRow(item) ? null : (
           <IconButton
             key={a}
             label="Archive"
@@ -353,9 +366,17 @@ function Row({
           onMenu(item, e.clientX, e.clientY);
         }}
         onKeyDown={(e) => {
+          // A button in the row does what it says.
+          if (e.target !== e.currentTarget) return;
           if (e.key === " ") {
             e.preventDefault();
             mail.toggleChecked(item);
+          } else if (
+            e.key === "Enter" &&
+            !(e.ctrlKey || e.metaKey || e.altKey)
+          ) {
+            e.preventDefault();
+            mail.openItem(item);
           } else if (
             e.key === "ContextMenu" ||
             (e.shiftKey && e.key === "F10")
@@ -417,7 +438,7 @@ function Row({
             role="checkbox"
             aria-checked={selected && multi}
             aria-label={`Select ${title}`}
-            className="ol-row-check"
+            className="ol-row-check tap"
             onClick={(e) => {
               e.stopPropagation();
               mail.toggleChecked(item);
@@ -691,6 +712,7 @@ export default function MessageList({
             mail.setCursorKey(mail.order[0]);
         }}
       >
+        <UnsentDrafts unsent={mail.unsent} onOpen={mail.openUnsent} />
         {list.loading && mail.allItems.length === 0 ? (
           <ShimmerRows />
         ) : list.error ? (
@@ -704,7 +726,7 @@ export default function MessageList({
               Try again
             </button>
           </div>
-        ) : empty ? (
+        ) : empty && mail.hideEmpty ? null : empty ? (
           <EmptyFolder
             title={mail.folderTitle}
             q={mail.q}
@@ -717,6 +739,7 @@ export default function MessageList({
               role="group"
               aria-label={g.label}
               data-group={g.label}
+              onClickCapture={mail.onRowsClickCapture}
             >
               <button
                 type="button"

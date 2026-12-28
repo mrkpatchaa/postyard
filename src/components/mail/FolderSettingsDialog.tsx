@@ -13,6 +13,7 @@ import {
   type MailboxColor,
 } from "@/lib/api";
 import { FOLDER_COLOR_CLASSES } from "./folder-colors";
+import { Button } from "@/components/ui/button";
 
 export const MAX_AI_DESCRIPTION = 300;
 
@@ -138,7 +139,7 @@ export default function FolderSettingsDialog({
             </p>
           </div>
           {error && (
-            <p role="alert" className="text-xs text-red-600">
+            <p role="alert" className="text-xs text-destructive">
               {error}
             </p>
           )}
@@ -146,19 +147,19 @@ export default function FolderSettingsDialog({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-[6px] border border-border px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-muted"
+              className="pointer-coarse:min-h-11 rounded-[6px] border border-border px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-muted"
             >
               Cancel
             </button>
-            <button
+            <Button
               type="button"
               data-testid="folder-settings-save"
               disabled={saving || !name.trim()}
               onClick={() => void save()}
-              className="rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background hover:bg-text-primary/90 disabled:opacity-50"
+              size="sm"
             >
               {saving ? "Saving…" : "Save"}
-            </button>
+            </Button>
           </div>
         </div>
       </DialogContent>

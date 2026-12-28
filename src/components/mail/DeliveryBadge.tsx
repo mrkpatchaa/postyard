@@ -38,7 +38,7 @@ export default function DeliveryBadge({
     <span
       data-testid="message-scheduled-badge"
       title="Not sent yet. Cancel it from the Outbox before this time."
-      className={`inline-flex shrink-0 items-center gap-1 rounded bg-amber-500/10 px-1.5 py-0.5 ${text} font-medium text-amber-600`}
+      className={`inline-flex shrink-0 items-center gap-1 rounded bg-warning-bg px-1.5 py-0.5 ${text} font-medium text-warning-text`}
     >
       <Clock size={10} />
       Scheduled for {when}

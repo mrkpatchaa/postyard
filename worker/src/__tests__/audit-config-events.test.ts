@@ -11,6 +11,7 @@ import {
   deleteMailbox,
   updateMailbox,
 } from "../lib/messages/state";
+import { setWebhookConfig } from "../lib/webhook-config";
 import {
   applyMigrations,
   authFetch,
@@ -91,10 +92,16 @@ describe("audit events for configuration and people", () => {
     });
     expect(JSON.stringify(row)).not.toContain("whsec_do_not_log_me");
 
-    // A URL can carry credentials too: only where it points is kept.
-    await send("/api/webhook", apiKey, "PUT", {
-      url: "https://user:hunter2@hooks.example.com/in?token=tok_abc#frag",
-    });
+    // A URL can carry credentials too: only where it points is kept. The route
+    // refuses a password in it, so this writes past the route.
+    await setWebhookConfig(
+      getDb(),
+      {
+        url: "https://user:hunter2@hooks.example.com/in?token=tok_abc#frag",
+        secret: null,
+      },
+      null,
+    );
     const [, second] = await events();
     expect(second.details.url).toBe("https://hooks.example.com/in");
     expect(JSON.stringify(second)).not.toContain("hunter2");

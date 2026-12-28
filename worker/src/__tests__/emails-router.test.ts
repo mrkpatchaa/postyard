@@ -14,6 +14,7 @@ import { senderIdentities } from "../db/sender-identities.schema";
 import { people } from "../db/people.schema";
 import { emails } from "../db/emails.schema";
 import { inboxPermissions } from "../db/inbox-permissions.schema";
+import { mailboxMessageState } from "../db/mailbox-message-state.schema";
 import { eq } from "drizzle-orm";
 
 async function grantInbox(userId: string, email: string) {
@@ -156,6 +157,70 @@ describe("emails router", () => {
       const body = (await res.json()) as { emails: any[]; inboxes: any[] };
       const data = body.emails;
       expect(data).toHaveLength(2);
+    });
+
+    it("follows nextCursor to the end, each message once", async () => {
+      await createTestPerson({ id: "s1", email: "a@test.com" });
+      // e2 and e3 share a second, on either side of a page's end.
+      const receivedAt = [500, 400, 400, 300, 200];
+      for (const [i, at] of receivedAt.entries()) {
+        await createTestEmail({
+          id: `e${i + 1}`,
+          personId: "s1",
+          messageId: `msg-${i}@test.com`,
+        });
+        await getDb()
+          .update(emails)
+          .set({ receivedAt: at })
+          .where(eq(emails.id, `e${i + 1}`));
+      }
+      const get = async (query: string) => {
+        const res = await authFetch(`/api/emails/by-person/s1?${query}`, {
+          apiKey,
+        });
+        return { status: res.status, body: (await res.json()) as any };
+      };
+
+      const pages: string[][] = [];
+      let cursor: string | null = null;
+      do {
+        const { status, body } = await get(
+          `limit=2${cursor ? `&cursor=${cursor}` : ""}`,
+        );
+        expect(status).toBe(200);
+        pages.push(body.emails.map((e: any) => e.id));
+        cursor = body.nextCursor;
+      } while (cursor && pages.length < 5);
+      expect(pages).toEqual([["e1", "e3"], ["e2", "e4"], ["e5"]]);
+
+      const { body: first } = await get("limit=2");
+      expect((await get(`cursor=${first.nextCursor}&page=2`)).status).toBe(400);
+      expect((await get("cursor=nonsense")).status).toBe(400);
+    });
+
+    it("returns trashed messages with folder=trash only", async () => {
+      await createTestPerson({ id: "s1", email: "a@test.com" });
+      await createTestEmail({ id: "kept", personId: "s1" });
+      await createTestEmail({
+        id: "trashed",
+        personId: "s1",
+        messageId: "msg-2@test.com",
+      });
+      await getDb().insert(mailboxMessageState).values({
+        inbox: "inbox@postyard.test",
+        messageKind: "received",
+        messageId: "trashed",
+        trashedAt: 1,
+        updatedAt: 1,
+      });
+      const ids = async (query: string) => {
+        const res = await authFetch(`/api/emails/by-person/s1${query}`, {
+          apiKey,
+        });
+        return ((await res.json()) as any).emails.map((e: any) => e.id);
+      };
+      expect(await ids("")).toEqual(["kept"]);
+      expect(await ids("?folder=trash")).toEqual(["trashed"]);
     });
 
     it("searches by subject", async () => {

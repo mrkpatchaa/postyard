@@ -6,6 +6,8 @@ export interface ComposeSeed {
   subject?: string;
   bodyHtml?: string;
   cc?: { email: string; name?: string | null }[];
+  /** The assistant wrote it: closed unread, it is a draft (ComposePrefill). */
+  written?: boolean;
 }
 
 export interface WebMcpBridge {

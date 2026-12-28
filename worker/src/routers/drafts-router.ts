@@ -2,7 +2,13 @@ import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
 import { MAX_CC_ENTRIES } from "../lib/send-limits";
 import { and, desc, eq, isNull, or } from "drizzle-orm";
 import { drafts } from "../db/drafts.schema";
-import { upsertDraft } from "../lib/drafts";
+import {
+  deleteDraftVersion,
+  draftVersion,
+  replaceDraft,
+  upsertDraft,
+} from "../lib/drafts";
+import { isSentOrSending } from "../lib/send-idempotency";
 import {
   destroyJmapDraftFromWeb,
   destroyLinkedJmapDraft,
@@ -36,11 +42,13 @@ const DraftSchema = z.object({
   bodyText: z.string().nullable(),
   replyToEmailId: z.string().nullable(),
   updatedAt: z.number(),
+  /** What a send names as its draft. */
+  version: z.string(),
 });
 
 type DraftRow = typeof drafts.$inferSelect;
 
-function toDraft(row: DraftRow): z.infer<typeof DraftSchema> {
+async function toDraft(row: DraftRow): Promise<z.infer<typeof DraftSchema>> {
   let cc: z.infer<typeof CcEntrySchema>[] | null = null;
   if (row.cc) {
     try {
@@ -61,8 +69,30 @@ function toDraft(row: DraftRow): z.infer<typeof DraftSchema> {
     bodyText: row.bodyText,
     replyToEmailId: row.replyToEmailId,
     updatedAt: row.updatedAt,
+    version: await draftVersion(row),
   };
 }
+
+/** A draft as GET returned it, for a write that must not touch a newer one. */
+const DraftVersionSchema = DraftSchema.omit({
+  id: true,
+  contextKey: true,
+  version: true,
+});
+
+const asInput = (
+  contextKey: string,
+  version: z.infer<typeof DraftVersionSchema>,
+) => ({
+  contextKey,
+  fromAddress: version.fromAddress ?? undefined,
+  to: version.toAddress ?? undefined,
+  cc: version.cc ?? undefined,
+  subject: version.subject ?? undefined,
+  bodyHtml: version.bodyHtml ?? undefined,
+  bodyText: version.bodyText ?? undefined,
+  replyToEmailId: version.replyToEmailId,
+});
 
 const DraftListItemSchema = z.object({
   id: z.string(),
@@ -178,7 +208,7 @@ draftsRouter.openapi(getDraftRoute, async (c) => {
     .from(drafts)
     .where(and(eq(drafts.userId, user.id), eq(drafts.contextKey, contextKey)))
     .limit(1);
-  return c.json({ draft: rows[0] ? toDraft(rows[0]) : null }, 200);
+  return c.json({ draft: rows[0] ? await toDraft(rows[0]) : null }, 200);
 });
 
 // PUT /api/drafts — upsert the draft for a compose surface.
@@ -200,6 +230,18 @@ const SaveDraftBody = z.object({
   bodyHtml: z.string().optional(),
   bodyText: z.string().optional(),
   replyToEmailId: z.string().nullable().optional(),
+  /**
+   * The draft that this one replaces, null for none. When the slot holds
+   * another text, nothing is saved and the answer is 409 `DRAFT_CHANGED`.
+   * Without it, the save replaces whatever is there.
+   */
+  replaces: DraftVersionSchema.nullable().optional(),
+  /**
+   * The idempotency key that this very text was sent with. When that message
+   * was accepted, or is being sent, nothing is saved and the answer is 409
+   * `MESSAGE_SENT`.
+   */
+  sentWith: z.string().max(255).optional(),
 });
 
 const saveDraftRoute = createRoute({
@@ -208,7 +250,7 @@ const saveDraftRoute = createRoute({
   tags: ["Drafts"],
   security: bearerSecurity,
   description:
-    "Create or update (upsert) the autosaved draft for a compose surface.",
+    "Create or update (upsert) the autosaved draft for a compose surface. With `replaces` (the draft as GET returned it, or null for none), only while the surface still holds that content; otherwise 409 `DRAFT_CHANGED`, and nothing is saved. With `sentWith` (the idempotency key this text was sent with), 409 `MESSAGE_SENT` when that message was accepted or is being sent.",
   request: {
     body: {
       content: { "application/json": { schema: SaveDraftBody } },
@@ -216,15 +258,42 @@ const saveDraftRoute = createRoute({
   },
   responses: {
     ...json200Response(z.object({ draft: DraftSchema }), "The saved draft"),
+    409: {
+      description:
+        "Another text was saved there since `replaces`, or the message was sent",
+      content: {
+        "application/json": {
+          schema: z.object({ error: z.string(), code: z.string() }),
+        },
+      },
+    },
   },
 });
 
 draftsRouter.openapi(saveDraftRoute, async (c) => {
   const db = c.get("db");
   const user = c.get("user");
-  const body = c.req.valid("json");
-  const draft = await upsertDraft(db, user.id, body);
-  return c.json({ draft: toDraft(draft) }, 200);
+  const { replaces, sentWith, ...body } = c.req.valid("json");
+  if (sentWith && (await isSentOrSending(db, user.id, sentWith)))
+    return c.json(
+      { error: "This message was sent.", code: "MESSAGE_SENT" },
+      409,
+    );
+  const draft =
+    replaces === undefined
+      ? await upsertDraft(db, user.id, body)
+      : await replaceDraft(
+          db,
+          user.id,
+          body,
+          replaces && asInput(body.contextKey, replaces),
+        );
+  if (!draft)
+    return c.json(
+      { error: "Another draft was saved there.", code: "DRAFT_CHANGED" },
+      409,
+    );
+  return c.json({ draft: await toDraft(draft) }, 200);
 });
 
 // DELETE /api/drafts?contextKey=… — discard a draft (on send or clear).
@@ -263,6 +332,47 @@ draftsRouter.openapi(deleteDraftRoute, async (c) => {
     );
   }
   return c.json({ success: true }, 200);
+});
+
+// POST /api/drafts/delete-version — delete a draft unless it has changed.
+const deleteVersionRoute = createRoute({
+  method: "post",
+  path: "/delete-version",
+  tags: ["Drafts"],
+  security: bearerSecurity,
+  description:
+    "Delete the current user's draft for a compose surface only while it still is the version given (as GET returned it). The composers call it once a message is sent, so that a newer draft on the same surface is kept.",
+  request: {
+    body: {
+      content: {
+        "application/json": {
+          schema: DraftSchema.omit({ id: true, version: true }),
+        },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: "Whether the draft was that version, and is deleted",
+      content: {
+        "application/json": { schema: z.object({ deleted: z.boolean() }) },
+      },
+    },
+    401: { description: "Not signed in" },
+  },
+});
+
+draftsRouter.openapi(deleteVersionRoute, async (c) => {
+  const db = c.get("db");
+  const version = c.req.valid("json");
+  const deleted = await deleteDraftVersion(db, c.get("user").id, {
+    ...asInput(version.contextKey, version),
+    updatedAt: version.updatedAt,
+  });
+  for (const row of deleted) {
+    await destroyLinkedJmapDraft(db, c.env, row);
+  }
+  return c.json({ deleted: deleted.length > 0 }, 200);
 });
 
 // GET /api/drafts/jmap-preview?contextKey=jmap:<id> — a mail-client draft.

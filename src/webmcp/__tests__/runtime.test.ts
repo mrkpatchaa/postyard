@@ -1,6 +1,10 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { ok, okJson, fail } from "../result";
-import { registerTool, __setModelContextForTests } from "../runtime";
+import {
+  registerTool,
+  registeredToolCount,
+  __setModelContextForTests,
+} from "../runtime";
 
 afterEach(() => __setModelContextForTests(null));
 
@@ -47,5 +51,42 @@ describe("registerTool", () => {
       execute: async () => ok("x"),
     });
     expect(typeof unregister).toBe("function");
+  });
+
+  it("counts only the tools the browser accepted", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const tool = {
+      name: "t",
+      description: "d",
+      inputSchema: { type: "object", properties: {} },
+      execute: async () => ok("x"),
+    } as const;
+
+    __setModelContextForTests({
+      registerTool: () => {
+        throw new DOMException("not origin-keyed", "SecurityError");
+      },
+    });
+    (await registerTool(tool))();
+    await registerTool(tool);
+    expect(registeredToolCount()).toBe(0);
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    warn.mockClear();
+    __setModelContextForTests({
+      registerTool: () =>
+        Promise.reject(new DOMException("not origin-keyed", "SecurityError")),
+    });
+    await registerTool(tool);
+    await registerTool(tool);
+    expect(registeredToolCount()).toBe(0);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+
+    __setModelContextForTests({ registerTool: () => undefined });
+    const unregister = await registerTool(tool);
+    expect(registeredToolCount()).toBe(1);
+    unregister();
+    expect(registeredToolCount()).toBe(0);
   });
 });

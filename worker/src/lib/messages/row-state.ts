@@ -32,6 +32,8 @@ export type RowMailState = {
   archivedAt: number | null;
   snoozedUntil: number | null;
   inInbox: boolean;
+  /** At least one received message not in Trash: archive and snooze apply. */
+  hasReceived: boolean;
   /** Unseen eligible received messages. */
   unreadCount: number;
   /** Unseen received messages in Inbox whose conversation is not snoozed. */
@@ -118,6 +120,7 @@ export async function rowMailState(
       earliest_wake: number | null;
       archived: number;
       last_archived: number | null;
+      received: number;
       unseen: number;
       inbox_unseen: number;
     }>(sql`
@@ -133,6 +136,7 @@ export async function rowMailState(
         MIN(CASE WHEN in_inbox THEN snoozed_until END) AS earliest_wake,
         SUM(kind = 'received' AND archived_at IS NOT NULL AND trashed_at IS NULL) AS archived,
         MAX(CASE WHEN kind = 'received' AND trashed_at IS NULL THEN archived_at END) AS last_archived,
+        SUM(kind = 'received' AND trashed_at IS NULL) AS received,
         SUM(unseen) AS unseen,
         SUM(unseen AND in_inbox AND snoozed_until IS NULL) AS inbox_unseen
       FROM (
@@ -168,6 +172,7 @@ export async function rowMailState(
             ? r.earliest_wake
             : null,
         inInbox: r.inbox_awake > 0,
+        hasReceived: r.received > 0,
         unreadCount: r.unseen,
         inboxUnreadCount: r.inbox_unseen,
       });
@@ -284,7 +289,10 @@ export async function markSeenForViewer(
   db: DrizzleD1Database<any>,
   userId: string,
   allowed: AllowedInboxes,
-  filter: Pick<MessageQuery, "personIds" | "conversationIds" | "inboxes">,
+  filter: Pick<
+    MessageQuery,
+    "personIds" | "conversationIds" | "inboxes" | "messageRefs"
+  >,
 ): Promise<void> {
   const built = buildMessageQuerySql(allowed, {
     ...filter,

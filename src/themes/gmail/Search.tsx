@@ -34,7 +34,7 @@ import {
   type ListState,
   type Within,
 } from "./lib";
-import { readRecentSearches, writeRecentSearches } from "./state";
+import { readRecentSearches, writeRecentSearches } from "@/lib/recent-searches";
 import { isInboxPath } from "./Nav";
 import { Avatar, GmMenu, GmMenuItem, GmMenuSep } from "./ui";
 
@@ -47,18 +47,20 @@ export const openAdvancedSearch = () =>
 /* ── shared hooks ──────────────────────────────────────────────────── */
 
 export function useRecentSearches() {
-  const [recent, setRecent] = useState<string[]>(readRecentSearches);
+  const [recent, setRecent] = useState<string[]>(() =>
+    readRecentSearches("gmail"),
+  );
   const add = useCallback((q: string) => {
     setRecent((prev) => {
       const next = pushRecent(prev, q);
-      writeRecentSearches(next);
+      writeRecentSearches("gmail", next);
       return next;
     });
   }, []);
   const remove = useCallback((q: string) => {
     setRecent((prev) => {
       const next = prev.filter((x) => x !== q);
-      writeRecentSearches(next);
+      writeRecentSearches("gmail", next);
       return next;
     });
   }, []);
@@ -336,7 +338,7 @@ export function SearchBox({
                   {s.kind === "recent" && (
                     <button
                       type="button"
-                      className="gm-icon-btn gm-xs opacity-0 group-hover:opacity-100"
+                      className="gm-icon-btn gm-xs opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100"
                       aria-label={`Remove ${s.text} from recent searches`}
                       onMouseDown={(e) => {
                         e.preventDefault();
@@ -362,7 +364,11 @@ export function SearchBox({
           onSearch={(s) => {
             setPanel(false);
             const q = stateToQuery(s, labels);
-            if (q) writeRecentSearches(pushRecent(readRecentSearches(), q));
+            if (q)
+              writeRecentSearches(
+                "gmail",
+                pushRecent(readRecentSearches("gmail"), q),
+              );
             navigate(`/${buildListSearch(s)}`);
           }}
         />

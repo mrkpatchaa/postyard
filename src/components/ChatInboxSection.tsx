@@ -10,27 +10,36 @@ import {
   Check,
 } from "lucide-react";
 import type { Email } from "@/lib/api";
-import { fetchDraft } from "@/lib/api";
 import type { ThreadInboxGroup } from "@/components/ThreadInboxSection";
-import ChatQuickReply from "@/components/ChatQuickReply";
-import { replyCustomer } from "@/components/saved-replies/customer";
+import ChatQuickReply, { type MovedText } from "@/components/ChatQuickReply";
+import {
+  replyCustomer,
+  type Customer,
+} from "@/components/saved-replies/customer";
 import ImageAttachments, {
   splitAttachments,
 } from "@/components/ImageAttachments";
 import CcChips, { RosterDiffNotice } from "@/components/CcChips";
+import { plainSubject, replySubject } from "@/lib/subject";
 import { rosterOf, diffRosters } from "@/lib/roster";
 import type { ComposePrefill } from "@/pages/ComposeModal";
-import { sanitizeEmailHtml } from "@/lib/sanitize-html";
+import MailHtml from "@/components/MailHtml";
 import { copyMessageLink, messageDomId } from "@/lib/message-link";
 import {
   stripSignatureFromHtml,
   stripSignatureFromText,
 } from "@/lib/signatures";
 import { useCommonSettings } from "@/lib/default-layout-settings";
+import { MAYBE_SENT } from "@/lib/draft-copy";
+import { handOver } from "@/lib/unsent-text";
+import UnsentReplies from "@/components/UnsentReplies";
+import { useCopyOwner } from "@/lib/use-copy-owner";
 
 interface ChatInboxSectionProps {
   group: ThreadInboxGroup;
   personEmail: string;
+  /** Who writes in a one-to-one timeline: each address with its name. */
+  people?: Customer[];
   /** Domains we treat as "internal" for CC chip coloring. */
   internalDomains?: string[];
   /**
@@ -47,13 +56,20 @@ interface ChatInboxSectionProps {
   onReassign?: (email: Email) => void;
   onSent: () => void;
   /**
+   * What names this conversation however its messages change (the person's
+   * address, the group's id): text typed in the reply box is kept under it.
+   */
+  conversationKey?: string;
+  /**
    * Optional handoff to the global compose drawer. When provided, the
    * sticky reply renders an "open in compose" button that fires this
    * callback with a prefilled context (from + to + cc + subject) so the
    * user can keep typing in the full editor — change sender identity,
    * add a teammate to CC, attach files, etc.
    */
-  onOpenCompose?: (prefill?: ComposePrefill) => void;
+  onOpenCompose?: (prefill?: ComposePrefill, contextKey?: string) => void;
+  /** Shown above the oldest message (the button for older ones). */
+  older?: React.ReactNode;
 }
 
 const BUBBLE_TRUNCATE_CHARS = 480;
@@ -88,12 +104,13 @@ function shouldShowHtmlPreview(email: Email): boolean {
 function dayLabel(ts: number): string {
   const d = new Date(ts * 1000);
   const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const yesterday = new Date(today.getTime() - 86_400_000);
-  const dDay = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  if (dDay.getTime() === today.getTime()) return "Today";
-  if (dDay.getTime() === yesterday.getTime()) return "Yesterday";
-  if (now.getTime() - dDay.getTime() < 6 * 86_400_000) {
+  // On the calendar: a day with a clock change has 23 or 25 hours.
+  const daysAgo = (n: number) =>
+    new Date(now.getFullYear(), now.getMonth(), now.getDate() - n).getTime();
+  const dDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  if (dDay === daysAgo(0)) return "Today";
+  if (dDay === daysAgo(1)) return "Yesterday";
+  if (dDay >= daysAgo(5)) {
     return d.toLocaleDateString([], { weekday: "long" });
   }
   return d.toLocaleDateString([], {
@@ -103,8 +120,23 @@ function dayLabel(ts: number): string {
   });
 }
 
+/** "Dec 21, 6:18 AM", with the year when it is not this one. */
+function fullStamp(ts: Date): string {
+  return ts.toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    year: ts.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
+  });
+}
+
 interface BubbleProps {
   email: Email;
+  /** Names for the addresses of a one-to-one timeline. */
+  people?: Customer[];
+  /** Shown above the message: what it is about, when that changes. */
+  subject?: string;
   /**
    * The person this one-to-one timeline belongs to. A sent bubble addressed
    * to someone else (a reply that followed Reply-To) says who it went to.
@@ -122,6 +154,8 @@ interface BubbleProps {
 
 function Bubble({
   email,
+  people = [],
+  subject,
   personEmail,
   internalDomains = [],
   senderResolver,
@@ -164,11 +198,6 @@ function Bubble({
     () => shouldShowHtmlPreview(visibleEmail),
     [visibleEmail],
   );
-  const sanitizedHtml = useMemo(
-    () =>
-      showHtmlPreview ? sanitizeEmailHtml(visibleEmail.bodyHtml ?? "") : "",
-    [showHtmlPreview, visibleEmail.bodyHtml],
-  );
   const truncated = text.length > BUBBLE_TRUNCATE_CHARS && !expanded;
   const displayText = truncated
     ? text.slice(0, BUBBLE_TRUNCATE_CHARS).trimEnd() + "…"
@@ -196,9 +225,19 @@ function Bubble({
         : senderOverride.email
       : null;
 
+  const from = email.fromAddress?.toLowerCase();
+  const author = isSent
+    ? "You"
+    : senderLabel ||
+      people.find((p) => p.email.toLowerCase() === from)?.name?.trim() ||
+      email.fromAddress ||
+      personEmail ||
+      "Unknown sender";
+
   return (
-    <div
+    <article
       id={messageDomId(email.id)}
+      aria-label={`${author}, ${fullStamp(ts)}`}
       data-testid="chat-bubble"
       data-email-id={email.id}
       className={`group flex flex-col px-4 py-1.5 sm:px-6 scroll-mt-20 ${
@@ -207,6 +246,15 @@ function Bubble({
       onClick={handleClick}
       title={email.subject ?? undefined}
     >
+      {subject && (
+        <span
+          data-testid="chat-subject"
+          className="mb-1 max-w-[85%] truncate px-1 text-xs text-text-tertiary sm:max-w-[78%]"
+          title={subject}
+        >
+          {subject}
+        </span>
+      )}
       {senderLabel && (
         <span
           className="mb-1 max-w-[85%] truncate px-1 text-xs font-medium text-text-secondary sm:max-w-[78%]"
@@ -226,9 +274,10 @@ function Bubble({
               size, constrained only by the bubble width so aspect ratio
               is preserved — capping height made hero/inline images
               unreadably small. */}
-          <div
-            className="relative max-w-none px-4 py-3 text-[13px] leading-relaxed [&_*]:max-w-full [&_a]:pointer-events-none [&_img]:h-auto [&_img]:max-w-full [&_table]:!w-full [&_table]:!table-fixed"
-            dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
+          <MailHtml
+            look="chat"
+            className="max-w-none px-4 py-3 text-[13px] leading-relaxed"
+            html={visibleEmail.bodyHtml ?? ""}
           />
         </div>
       ) : (
@@ -295,10 +344,11 @@ function Bubble({
               key={att.id}
               href={`/api/attachments/${att.id}`}
               onClick={(e) => e.stopPropagation()}
-              className="pt-chip h-6 hover:bg-bg-muted"
+              title={att.filename}
+              className="pt-chip h-6 min-w-0 max-w-full hover:bg-bg-muted"
             >
-              <Paperclip size={12} />
-              {att.filename}
+              <Paperclip size={12} className="shrink-0" />
+              <span className="truncate leading-normal">{att.filename}</span>
             </a>
           ))}
         </div>
@@ -333,7 +383,7 @@ function Bubble({
             void copyMessageLink(email.id);
           }}
           data-testid="message-copy-link"
-          className="flex items-center gap-1 rounded p-0.5 transition-opacity hover:text-text-primary [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100"
+          className="flex items-center gap-1 rounded p-0.5 transition-opacity hover:text-text-primary [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100"
           title="Copy link to this message"
         >
           <Link2 size={13} />
@@ -346,7 +396,7 @@ function Bubble({
               onReassign(email);
             }}
             data-testid="message-reassign"
-            className="flex items-center gap-1 rounded p-0.5 transition-opacity hover:text-text-primary [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100"
+            className="flex items-center gap-1 rounded p-0.5 transition-opacity hover:text-text-primary [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100"
             title="Reassign to another person"
           >
             <UserPen size={13} />
@@ -358,7 +408,7 @@ function Bubble({
             e.stopPropagation();
             onDelete(email.id);
           }}
-          className="flex items-center gap-1 rounded p-0.5 transition-opacity hover:text-destructive [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100"
+          className="flex items-center gap-1 rounded p-0.5 transition-opacity hover:text-destructive [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100"
           title="Delete email"
         >
           <Trash2 size={13} />
@@ -370,7 +420,7 @@ function Bubble({
           />
         )}
       </div>
-    </div>
+    </article>
   );
 }
 
@@ -392,6 +442,7 @@ function DaySeparator({ label }: DaySeparatorProps) {
 export default function ChatInboxSection({
   group,
   personEmail: _personEmail,
+  people,
   internalDomains = [],
   senderResolver,
   onOpenHtml,
@@ -399,7 +450,9 @@ export default function ChatInboxSection({
   onDelete,
   onReassign,
   onSent,
+  conversationKey,
   onOpenCompose,
+  older,
 }: ChatInboxSectionProps) {
   // Chronological order — oldest at top, newest at bottom.
   const chronological = useMemo(
@@ -421,10 +474,11 @@ export default function ChatInboxSection({
           prev: Email["cc"];
           next: Email["cc"];
         }
-      | { kind: "msg"; email: Email }
+      | { kind: "msg"; email: Email; subject?: string }
     > = [];
     let lastDay = "";
     let lastEmail: Email | null = null;
+    let lastSubject = "";
     let lastRoster: Email["cc"] = [];
     for (const email of chronological) {
       const label = dayLabel(email.timestamp);
@@ -444,7 +498,13 @@ export default function ChatInboxSection({
           });
         }
       }
-      out.push({ kind: "msg", email });
+      const subject = plainSubject(email.subject);
+      out.push({
+        kind: "msg",
+        email,
+        subject: subject === lastSubject ? undefined : subject,
+      });
+      lastSubject = subject;
       lastEmail = email;
       lastRoster = nextRoster;
     }
@@ -466,8 +526,8 @@ export default function ChatInboxSection({
     );
   }, [replyTarget, group.inbox]);
 
-  // Nothing received yet: the next message goes to the people of the last one
-  // that went out. The server says who they are.
+  // Nothing received yet: the next message goes on from the last one that went
+  // out, with its people and its subject. The server says who they are.
   const lastSent = useMemo(
     () => group.emails.find((e) => e.followUpRecipients),
     [group.emails],
@@ -475,42 +535,44 @@ export default function ChatInboxSection({
   const [followUpTo, ...followUpCc] = lastSent?.followUpRecipients ?? [];
   const nextTo = replyTarget ? _personEmail : (followUpTo?.email ?? "");
   const nextCc = replyTarget ? replyCc : followUpCc;
+  const nextSubject = (replyTarget ?? lastSent ?? group.emails[0])?.subject;
 
-  // Build the seed values for the full compose drawer. We pull the most
-  // recent received email's recipient list so switching to compose
-  // carries the original CC roster + subject through (minus our own
-  // inbox, which is "us" and would be redundant on the To/Cc lines).
+  // The message in the box moves to the full compose drawer, and is a reply
+  // still when it was one: same draft, same target (which is an older message
+  // than the last one when the text came back from a send).
+  const copyOwner = useCopyOwner();
   const handleOpenInCompose = onOpenCompose
-    ? async () => {
-        const sender = replyTarget
-          ? (senderResolver?.(replyTarget) ?? null)
-          : null;
-        const to = sender?.email ?? replyTarget?.fromAddress ?? nextTo;
-        const cc = nextCc;
-        const baseSubject =
-          (replyTarget ?? lastSent ?? group.emails[0])?.subject ?? "";
-        const subject =
-          baseSubject && !/^re:\s/i.test(baseSubject)
-            ? `Re: ${baseSubject}`
-            : baseSubject;
-        // Carry a saved reply draft's body into the full editor so it's
-        // visible here too, not just in the inline quick-reply box.
-        let bodyHtml: string | undefined;
-        if (replyTarget) {
-          try {
-            const draft = await fetchDraft(`reply:${replyTarget.id}`);
-            if (draft?.bodyHtml) bodyHtml = draft.bodyHtml;
-          } catch {
-            // Best-effort — fall back to an empty body on failure.
-          }
-        }
-        onOpenCompose({
-          from: group.inbox,
-          to,
-          cc,
-          subject,
-          ...(bodyHtml ? { bodyHtml } : {}),
-        });
+    ? (moved: MovedText) => {
+        const { values, files, recipient, target } = moved;
+        const { emailId } = target;
+        const to = !emailId
+          ? target.to
+          : recipient === "reply_to"
+            ? target.replyRecipients.map((r) => r.email).join(", ")
+            : (target.customer?.email ?? target.to);
+        const subject = replySubject(target.subject);
+        const slot = emailId ? `reply:${emailId}` : "compose";
+        const text = values.bodyText
+          ? handOver(moved.text ?? { owner: copyOwner, slot, known: [] }, {
+              ...values,
+              subject,
+            })
+          : undefined;
+        onOpenCompose(
+          {
+            from: group.inbox,
+            to,
+            cc: target.cc,
+            subject,
+            bodyHtml: values.bodyHtml ?? "",
+            bodyText: values.bodyText ?? "",
+            files,
+            text,
+            ...(text?.key ? { error: MAYBE_SENT } : {}),
+            ...(emailId ? { replyTo: { emailId, recipient } } : {}),
+          },
+          text?.slot ?? slot,
+        );
       }
     : undefined;
 
@@ -535,14 +597,9 @@ export default function ChatInboxSection({
 
   useEffect(() => {
     const ids = new Set(chronological.map((e) => e.id));
-    const prev = previousMsgIdsRef.current;
-    let hasNew = false;
-    for (const id of ids) {
-      if (!prev.has(id)) {
-        hasNew = true;
-        break;
-      }
-    }
+    // Only at the end: older messages come in at the start.
+    const newest = chronological.at(-1)?.id;
+    const hasNew = !!newest && !previousMsgIdsRef.current.has(newest);
     previousMsgIdsRef.current = ids;
     if (!hasNew) return;
     if (isAtBottom) {
@@ -585,6 +642,7 @@ export default function ChatInboxSection({
           onScroll={handleScroll}
           className="smooth-scroll flex-1 overflow-y-auto py-2"
         >
+          {older}
           {items.map((item) =>
             item.kind === "day" ? (
               <DaySeparator key={item.key} label={item.label} />
@@ -599,6 +657,8 @@ export default function ChatInboxSection({
               <Bubble
                 key={item.email.id}
                 email={item.email}
+                people={people}
+                subject={item.subject}
                 // Group threads name each sender already; only a one-to-one
                 // timeline has a single person to compare against.
                 personEmail={senderResolver ? undefined : _personEmail}
@@ -641,10 +701,18 @@ export default function ChatInboxSection({
 
       {/* Sticky reply at the bottom of the section */}
       <div className="shrink-0">
+        {onOpenCompose && (
+          <UnsentReplies
+            emails={group.emails}
+            onOpen={(slot) => onOpenCompose(undefined, slot)}
+          />
+        )}
         <ChatQuickReply
           inboxAddress={group.inbox}
           latestReceivedEmailId={replyTarget?.id ?? null}
           personEmail={nextTo}
+          subject={nextSubject}
+          conversationKey={conversationKey}
           replyCc={nextCc}
           replyRecipients={replyTarget?.replyRecipients}
           customer={

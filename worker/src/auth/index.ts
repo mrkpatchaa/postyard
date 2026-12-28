@@ -5,8 +5,13 @@ import { admin, openAPI, jwt } from "better-auth/plugins";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { passkey } from "@better-auth/passkey";
 import { createDb } from "../db/client";
+import { IMPERSONATION_SECONDS } from "../lib/impersonation";
 import { isDevEnvironment } from "../lib/is-dev";
 import { d1RateLimitStorage } from "./rate-limit-storage";
+import {
+  refuseImpersonatedCode,
+  refuseOAuthOnImpersonation,
+} from "./impersonation-oauth";
 import { MCP_SCOPES } from "./scopes";
 import { mcpAudience, oauthIssuer } from "../mcp/resource";
 
@@ -83,7 +88,7 @@ function buildAuth(env?: CloudflareBindings) {
     // Sign-ins, passkey changes and OAuth consent never pass a route of ours:
     // this hook is where the audit log sees them, and where registering a
     // first passkey ends the sessions and grants opened before it.
-    hooks: { after: auditAfterHook(db) },
+    hooks: { before: refuseOAuthOnImpersonation, after: auditAfterHook(db) },
     // On everywhere but local development and demo deploys, counted in D1 so a
     // limit holds across isolates: better-auth's own default (in memory, and
     // only when NODE_ENV is "production") limited nothing on Workers. Its
@@ -103,8 +108,9 @@ function buildAuth(env?: CloudflareBindings) {
       customRules: { "/get-session": false },
     },
     plugins: [
-      admin(),
-      openAPI(),
+      admin({ impersonationSessionDuration: IMPERSONATION_SECONDS }),
+      // The JSON description only: its page runs a script from another host.
+      openAPI({ disableDefaultReference: true }),
       passkey(),
       jwt(),
       oauthProvider({
@@ -122,6 +128,7 @@ function buildAuth(env?: CloudflareBindings) {
         // a loopback or custom-scheme registration a "native" client instead.
         clientRegistrationDefaultApplicationType: "infer",
         scopes: OAUTH_SCOPES,
+        customTokenResponseFields: refuseImpersonatedCode(db),
         // A `resource` outside this list is rejected as invalid_target, and
         // an access token is only issued as a *JWT* when a resource was
         // requested — an opaque token can't be verified locally against JWKS.
@@ -140,7 +147,8 @@ function buildAuth(env?: CloudflareBindings) {
     advanced: {
       // The address Cloudflare saw, for rate limits and session records.
       // Without it every client shares one rate-limit bucket. The IPv6 header
-      // comes first: with Cloudflare's "Pseudo IPv4" it holds the real one.
+      // comes first: `withClientAddress` leaves it on a request only when it
+      // holds the real one (Cloudflare's "Pseudo IPv4").
       ipAddress: {
         ipAddressHeaders: ["cf-connecting-ipv6", "cf-connecting-ip"],
       },

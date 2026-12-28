@@ -4,6 +4,14 @@
  * Outlook-on-the-web keyboard map. No React here so it stays unit-testable.
  */
 import type { Email, GroupedItem, MailCategory, MailFolder } from "@/lib/api";
+import {
+  dayStart,
+  isDayStart,
+  isWholeDay,
+  localDay,
+  nextDayStart,
+  validDay,
+} from "@/lib/local-day";
 
 // ── Folders ──────────────────────────────────────────────────────────────
 
@@ -165,24 +173,17 @@ export type DateBucket =
   | "Last month"
   | "Older";
 
-const DAY = 24 * 60 * 60 * 1000;
-
-function startOfDay(d: Date): number {
-  const x = new Date(d);
-  x.setHours(0, 0, 0, 0);
-  return x.getTime();
-}
-
 /** Bucket a unix-seconds timestamp the way Outlook's message list does. */
 export function dateBucket(tsSec: number, now: Date = new Date()): DateBucket {
   const t = tsSec * 1000;
-  const today = startOfDay(now);
-  if (t >= today) return "Today";
-  if (t >= today - DAY) return "Yesterday";
+  // On the calendar: a day with a clock change has 23 or 25 hours.
+  const daysAgo = (n: number) =>
+    new Date(now.getFullYear(), now.getMonth(), now.getDate() - n).getTime();
+  if (t >= daysAgo(0)) return "Today";
+  if (t >= daysAgo(1)) return "Yesterday";
   // Weeks start on Sunday (Outlook's en-US default).
-  const weekStart = today - now.getDay() * DAY;
-  if (t >= weekStart) return "This week";
-  if (t >= weekStart - 7 * DAY) return "Last week";
+  if (t >= daysAgo(now.getDay())) return "This week";
+  if (t >= daysAgo(now.getDay() + 7)) return "Last week";
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
   if (t >= monthStart) return "Earlier this month";
   const lastMonthStart = new Date(
@@ -535,20 +536,6 @@ export const SHORTCUT_HELP: Array<{
   { group: "Navigate", keys: "?", label: "Keyboard shortcuts" },
 ];
 
-/** True when focus is in a field the user is typing into. */
-export function isTypingTarget(el: EventTarget | null): boolean {
-  if (!el || typeof (el as HTMLElement).tagName !== "string") return false;
-  const h = el as HTMLElement;
-  if (h.isContentEditable) return true;
-  const tag = h.tagName;
-  if (tag === "TEXTAREA" || tag === "SELECT") return true;
-  if (tag === "INPUT") {
-    const type = (h as HTMLInputElement).type;
-    return !["checkbox", "radio", "button", "submit"].includes(type);
-  }
-  return false;
-}
-
 // ── Selection ────────────────────────────────────────────────────────────
 
 /** Keys between two keys (inclusive) in list order, for Shift-click. */
@@ -603,7 +590,7 @@ export interface ParsedQuery {
   unread?: true;
   flagged?: true;
   folder?: OlFolderId;
-  /** received:>=YYYY-MM-DD style bounds, unix seconds. */
+  /** received>=, received<= bounds, unix seconds; `before` is exclusive. */
   after?: number;
   before?: number;
 }
@@ -628,9 +615,27 @@ const YES = new Set(["yes", "true", "1"]);
 const NO = new Set(["no", "false", "0"]);
 
 /**
+ * A received: value, "YYYY-MM-DD" or "YYYY-MM-DDTHH:MM" in local time:
+ * its day, and the unix second when it has a time. The day may be written
+ * YYYY/MM/DD or YYYY-M-D too. Null when there is no such date or time.
+ */
+function parseReceived(v: string): { day: string; time?: number } | null {
+  const [, date, h, min] = /^([\d/-]+)(?:T(\d\d):(\d\d))?$/.exec(v) ?? [];
+  const day = validDay(date);
+  if (!day) return null;
+  if (h === undefined) return { day };
+  const [y, m, d] = day.split("-").map(Number);
+  const t = new Date(y, m - 1, d, +h, +min);
+  // Hour 25, or an hour the clock change skips.
+  if (t.getHours() !== +h || t.getMinutes() !== +min) return null;
+  return { day, time: t.getTime() / 1000 };
+}
+
+/**
  * Parse Outlook search keywords: from:, to:, subject:, hasattachments:yes|no,
  * isread:yes|no, isflagged:yes|no, folder:<name>, received:<date>,
- * received>=<date>, received<=<date>. Quoted values are allowed.
+ * and received with >=, >, <= or < and a date. Dates are local, and may have
+ * a time (2026-03-05T14:30). Quoted values are allowed.
  */
 export function parseSearchQuery(raw: string): ParsedQuery {
   const out: ParsedQuery = { text: "" };
@@ -646,10 +651,6 @@ export function parseSearchQuery(raw: string): ParsedQuery {
     const op = m[2];
     const val = m[3].replace(/^"|"$/g, "");
     const lv = val.toLowerCase();
-    const day = (v: string) => {
-      const t = Date.parse(v);
-      return Number.isFinite(t) ? Math.floor(t / 1000) : undefined;
-    };
     switch (key) {
       case "from":
         out.from = val;
@@ -684,13 +685,15 @@ export function parseSearchQuery(raw: string): ParsedQuery {
         break;
       }
       case "received": {
-        const t = day(val);
-        if (t === undefined) break;
-        if (op === ">=" || op === ">") out.after = t;
-        else if (op === "<=" || op === "<") out.before = t + 86400;
+        const r = parseReceived(val);
+        if (!r) rest.push(m[0]);
+        else if (op === ">=") out.after = r.time ?? dayStart(r.day);
+        else if (op === ">") out.after = r.time ?? nextDayStart(r.day);
+        else if (op === "<=") out.before = r.time ?? nextDayStart(r.day);
+        else if (op === "<") out.before = r.time ?? dayStart(r.day);
         else {
-          out.after = t;
-          out.before = t + 86400;
+          out.after = dayStart(r.day);
+          out.before = nextDayStart(r.day);
         }
         break;
       }
@@ -713,20 +716,29 @@ export function buildSearchQuery(p: ParsedQuery): string {
   if (p.unread) parts.push("isread:no");
   if (p.flagged) parts.push("isflagged:yes");
   if (p.folder) parts.push(`folder:${p.folder}`);
-  // Dates are written as UTC days, the way the parser reads them;
-  // `before` is exclusive (the day after a received<= bound).
-  const day = (t: number) => new Date(t * 1000).toISOString().slice(0, 10);
+  // Dates are written as local days, the way the parser reads them, or with
+  // the time when a bound isn't the start of a day.
+  const time = (t: number) => {
+    const d = new Date(t * 1000);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${localDay(t)}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
   if (
     p.after !== undefined &&
     p.before !== undefined &&
-    p.before - p.after === 86400 &&
-    p.after % 86400 === 0
+    isWholeDay(p.after, p.before)
   ) {
-    parts.push(`received:${day(p.after)}`);
+    parts.push(`received:${localDay(p.after)}`);
   } else {
-    if (p.after !== undefined) parts.push(`received>=${day(p.after)}`);
+    if (p.after !== undefined)
+      parts.push(
+        `received>=${isDayStart(p.after) ? localDay(p.after) : time(p.after)}`,
+      );
+    // `before` is exclusive: the last day is the one that ends there.
     if (p.before !== undefined)
-      parts.push(`received<=${day(p.before - 86400)}`);
+      parts.push(
+        `received<=${isDayStart(p.before) ? localDay(p.before - 1) : time(p.before)}`,
+      );
   }
   if (p.text) parts.push(p.text);
   return parts.join(" ");

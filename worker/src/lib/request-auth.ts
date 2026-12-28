@@ -3,7 +3,9 @@ import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { createAuth } from "../auth";
 import { apiKeys } from "../db/api-keys.schema";
 import { users } from "../db/auth.schema";
+import { isBanned } from "./ban";
 import { hashKey } from "./crypto";
+import { liveImpersonator } from "./impersonation";
 
 export type RequestAuthResult = {
   user: any;
@@ -14,7 +16,7 @@ export type RequestAuthResult = {
    * Set when the session is an admin acting as `user` (better-auth's
    * impersonation): the admin is who the audit log must name.
    */
-  impersonatedBy?: { id: string; email: string | null };
+  impersonatedBy?: { id: string; email: string };
 };
 
 export async function resolveRequestAuth(
@@ -25,22 +27,17 @@ export async function resolveRequestAuth(
   const auth = createAuth(env);
   const session = await auth.api.getSession({ headers: request.headers });
   if (session) {
-    const impersonatorId = (
-      session.session as { impersonatedBy?: string | null }
-    )?.impersonatedBy;
-    if (!impersonatorId) return { user: session.user, authMethod: "session" };
-    const [impersonator] = await db
-      .select({ email: users.email })
-      .from(users)
-      .where(eq(users.id, impersonatorId))
-      .limit(1);
+    const { impersonatedBy } = session.session;
+    if (!impersonatedBy) return { user: session.user, authMethod: "session" };
+    const impersonator = await liveImpersonator(db, {
+      ...session.session,
+      impersonatedBy,
+    });
+    if (!impersonator) return null;
     return {
       user: session.user,
       authMethod: "session",
-      impersonatedBy: {
-        id: impersonatorId,
-        email: impersonator?.email ?? null,
-      },
+      impersonatedBy: impersonator,
     };
   }
 
@@ -73,6 +70,9 @@ export async function resolveRequestAuth(
   if (userRows.length === 0) {
     return null;
   }
+  // better-auth ends a banned user's sessions; their key is refused here, and
+  // kept, so it works again once the ban is over.
+  if (isBanned(userRows[0])) return null;
 
   return {
     user: userRows[0],

@@ -150,7 +150,7 @@ async function postWebhook(
 ): Promise<WebhookResult> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
-    "User-Agent": "SaaSMail-Webhook/1",
+    "User-Agent": "Postyard-Webhook/1",
   };
   const named: Record<string, string> = { Event: event };
   if (deliveryId) named.Delivery = deliveryId;

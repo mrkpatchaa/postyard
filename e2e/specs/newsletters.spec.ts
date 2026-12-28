@@ -1,7 +1,7 @@
 // e2e/specs/newsletters.spec.ts
 // Covers: list create → add member → campaign create → send, through the UI.
 import { test, expect } from "../fixtures/test";
-import { truncateAndReseed } from "../support/reset-db";
+import { execLocalSql, truncateAndReseed } from "../support/reset-db";
 import { TEST_IDS } from "../support/selectors";
 import { createTemplate } from "../support/seed";
 import { BASE_URL } from "../support/login";
@@ -90,6 +90,59 @@ test.describe.serial("newsletters", () => {
     await expect(row).toContainText("draft");
   });
 
+  test("Preview keeps the subject typed on the screen", async ({ page }) => {
+    await page.goto("/campaigns");
+    await page
+      .getByTestId(TEST_IDS.campaignRow)
+      .filter({ hasText: "E2E Campaign" })
+      .click();
+
+    const subject = page.getByLabel("Subject line");
+    await expect(subject).toHaveValue("This week");
+    await subject.fill("Next week");
+    const preview = page.getByRole("button", { name: "Preview" });
+    await preview.click();
+
+    await expect(page.getByTitle("Campaign preview")).toBeVisible();
+    // Enabled again once the page has refreshed, which is after the preview
+    // shows. Before that, the field cannot have lost its text yet.
+    await expect(preview).toBeEnabled();
+    await expect(subject).toHaveValue("Next week");
+  });
+
+  test("a click in the block editor is not an edit, a new last block is", async ({
+    page,
+    api,
+  }) => {
+    const { items } = await (await api.get("/api/lists")).json();
+    const created = await api.post("/api/campaigns", {
+      data: {
+        name: "Block campaign",
+        subject: "Blocks",
+        listId: items[0].id,
+        format: "block",
+        bodyJson: {
+          version: 1,
+          blocks: [
+            // Not an id the editor would give, as in a body from the API.
+            { id: "title", type: "heading", data: { level: 1, html: "News" } },
+          ],
+        },
+      },
+    });
+    await page.goto(`/campaigns/${(await created.json()).id}`);
+
+    // The editor adds an empty line after a last heading or separator, on the
+    // first click and again together with the insert below.
+    const editor = page.locator(".ProseMirror");
+    await editor.locator("h1").click();
+    await expect(editor.locator("p")).toHaveCount(1);
+    await expect(page.getByText("Unsaved changes")).toHaveCount(0);
+
+    await page.getByRole("button", { name: "Separator" }).click();
+    await expect(page.getByText("Unsaved changes")).toBeVisible();
+  });
+
   test("sending moves the campaign out of draft", async ({ page }) => {
     await page.goto("/campaigns");
     await page
@@ -124,5 +177,31 @@ test.describe.serial("newsletters", () => {
     await expect(page.getByRole("button", { name: /^delete$/i })).toHaveCount(
       0,
     );
+  });
+
+  test("the oldest of 51 lists is reached with Load more", async ({ page }) => {
+    // With "E2E List" that makes 51: 49 newer ones and one older.
+    execLocalSql(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50)
+       INSERT OR REPLACE INTO lists (id, name, from_address, created_at, updated_at)
+       SELECT 'paging-' || i,
+              CASE i WHEN 50 THEN 'Oldest list' ELSE 'Newer list ' || i END,
+              'marketing@e2e.test',
+              CASE i WHEN 50 THEN 1 ELSE unixepoch() + 60 END,
+              unixepoch()
+       FROM n`,
+    );
+    const rows = page.getByTestId(TEST_IDS.listRow);
+    const oldest = rows.filter({ hasText: "Oldest list" });
+    const loadMore = page.getByRole("button", { name: "Load more" });
+
+    await page.goto("/lists");
+    await expect(rows).toHaveCount(50);
+    await expect(oldest).toHaveCount(0);
+
+    await loadMore.click();
+    await expect(oldest).toBeVisible();
+    await expect(rows).toHaveCount(51);
+    await expect(loadMore).toHaveCount(0);
   });
 });

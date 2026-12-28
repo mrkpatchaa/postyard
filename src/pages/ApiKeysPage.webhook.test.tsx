@@ -1,5 +1,11 @@
 // docs/webhooks.md: the event checkboxes, the pause banner and Re-enable.
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const api = vi.hoisted(() => ({
@@ -75,6 +81,46 @@ describe("WebhookSection", () => {
     );
     expect(api.enableWebhook).toHaveBeenCalledOnce();
     expect(screen.getByText("Delivery events re-enabled.")).toBeTruthy();
+  });
+
+  it("cannot be saved or typed in before the settings are read", async () => {
+    let answer!: (cfg: unknown) => void;
+    api.fetchWebhookConfig.mockReturnValue(
+      new Promise((resolve) => (answer = resolve)),
+    );
+    render(<ApiKeysPage />);
+
+    const save = (await screen.findByRole("button", {
+      name: "Save",
+    })) as HTMLButtonElement;
+    const url = screen.getByLabelText("Destination URL") as HTMLInputElement;
+    expect(save.disabled).toBe(true);
+    expect(url.disabled).toBe(true);
+    fireEvent.click(save);
+    expect(api.saveWebhookConfig).not.toHaveBeenCalled();
+
+    answer(config());
+    await waitFor(() => expect(save.disabled).toBe(false));
+    expect(url.value).toBe("https://hook.example.com");
+  });
+
+  it("keeps what was typed when a second answer comes late", async () => {
+    const answers: Array<(cfg: unknown) => void> = [];
+    api.fetchWebhookConfig.mockRejectedValueOnce(new Error("offline"));
+    render(<ApiKeysPage />);
+    await screen.findByText("The webhook settings could not be loaded.");
+
+    api.fetchWebhookConfig.mockImplementation(
+      () => new Promise((resolve) => answers.push(resolve)),
+    );
+    const retry = screen.getByRole("button", { name: "Try again" });
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+    answers[0](config());
+    const url = await screen.findByLabelText("Destination URL");
+    fireEvent.change(url, { target: { value: "https://new.example.com" } });
+    await act(async () => answers[1](config()));
+    expect((url as HTMLInputElement).value).toBe("https://new.example.com");
   });
 
   it("saves the ticked events and lists recent deliveries", async () => {

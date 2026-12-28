@@ -1,6 +1,7 @@
 import type { WebMcpToolDescriptor } from "../types";
 import type { WebMcpBridge } from "../bridge";
 import type { AgentPlan } from "@/lib/agent-plan";
+import { withoutHidden } from "@/lib/template-syntax";
 import { ok, okJson, fail } from "../result";
 
 export interface ActionDeps {
@@ -97,6 +98,7 @@ export function createActionTools(deps: ActionDeps): WebMcpToolDescriptor[] {
         args.to ? `Drafting an email to ${args.to}` : "Drafting an email",
       execute: async (args) => {
         deps.bridge.openCompose({
+          written: true,
           to: args.to,
           from: args.from,
           subject: args.subject,
@@ -134,12 +136,15 @@ export function createActionTools(deps: ActionDeps): WebMcpToolDescriptor[] {
         let bodyHtml: string;
         let subject: string;
         try {
-          bodyHtml = deps.renderTemplate(tpl.bodyHtml ?? "", vars);
+          bodyHtml = withoutHidden(
+            deps.renderTemplate(tpl.bodyHtml ?? "", vars),
+          );
           subject = deps.renderTemplate(tpl.subject ?? "", vars);
         } catch (e) {
           return fail(`Could not render template: ${(e as Error).message}`);
         }
         deps.bridge.openCompose({
+          written: true,
           to: args.to,
           from: args.from,
           subject,

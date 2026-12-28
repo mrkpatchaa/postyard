@@ -95,7 +95,7 @@ beforeEach(() => {
   vi.mocked(saveDraft)
     .mockReset()
     .mockResolvedValue({} as never);
-  vi.mocked(deleteDraft).mockReset().mockResolvedValue(undefined);
+  vi.mocked(deleteDraft).mockReset().mockResolvedValue(true);
 });
 
 afterEach(cleanup);
@@ -308,5 +308,41 @@ describe("Outlook layout: the send key", () => {
     expect(key).toBeTruthy();
     expect(keyOf(mSend.mock.calls[1])).toBe(key);
     expect(sessionStorage.getItem("saasmail:send-key:send:compose")).toBeNull();
+  });
+
+  it("a new message's retry has the same key and the same plain-text part", async () => {
+    // It has no subject, and that is meant.
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    mSend.mockRejectedValueOnce(new Error("network down"));
+    function Host() {
+      const [state, setState] = useState<{
+        open: boolean;
+        prefill: ComposePrefill | null;
+      }>({ open: true, prefill: null });
+      if (!state.open) return null;
+      return (
+        <OutlookComposeForm
+          variant="pane"
+          prefill={state.prefill}
+          onClose={() => setState((s) => ({ ...s, open: false }))}
+          onReopen={(prefill) => setState({ open: true, prefill })}
+        />
+      );
+    }
+    render(<Host />);
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    fireEvent.change(screen.getByLabelText("To"), {
+      target: { value: "buyer@example.com" },
+    });
+    await typeBody("typed once");
+    fireEvent.click(screen.getByTestId("ol-compose-send"));
+    await afterWindow();
+    fireEvent.click(await screen.findByTestId("ol-compose-send"));
+    await afterWindow();
+    expect(mSend).toHaveBeenCalledTimes(2);
+    const [first, second] = mSend.mock.calls.map((call) => call[0]);
+    expect(first.bodyText).toBe("typed once");
+    expect(second.bodyText).toBe("typed once");
+    expect(second.idempotencyKey).toBe(first.idempotencyKey);
   });
 });

@@ -15,3 +15,6 @@ declare const __POSTYARD_BUILD__:
       migrations: string[];
     }
   | undefined;
+
+/** Defined as true by `vite dev` only (`vite.config.ts`). */
+declare const __VITE_DEV_SERVER__: boolean | undefined;

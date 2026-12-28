@@ -510,7 +510,7 @@ describe("AdminInboxTable — Accept plus addresses", () => {
     });
     expect(toggle.getAttribute("aria-checked")).toBe("false");
     expect(billing.textContent).toContain(
-      "Mail to billing+anything@acme.dev lands here.",
+      "When this is on, mail to billing+anything@acme.dev lands here.",
     );
     expect(
       within(await rowFor(TEST)).queryByTestId("inbox-plus-addresses-toggle"),

@@ -1,8 +1,11 @@
 import { Clock, Paperclip, Pin, Star, Users } from "lucide-react";
+import { AvatarCheckbox, avatarsAway } from "@/components/RowCheckbox";
 import SwipeRow from "@/components/SwipeRow";
+import UnreadBadge, { UnreadBadgeSpace } from "@/components/UnreadBadge";
 import { cn } from "@/lib/utils";
 import type { GroupedConversation } from "@/lib/api";
 import { avatarColor, initials } from "@/lib/avatar";
+import { itemKey } from "@/hooks/useMailList";
 import {
   MailActionButtons,
   MailRowMenu,
@@ -24,10 +27,16 @@ function formatTime(ts: number) {
   if (diffH < 24 * 7) {
     return date.toLocaleDateString([], { weekday: "short" });
   }
-  return date.toLocaleDateString([], { month: "short", day: "numeric" });
+  return date.toLocaleDateString([], {
+    month: "short",
+    day: "numeric",
+    year: date.getFullYear() === now.getFullYear() ? undefined : "numeric",
+  });
 }
 
-function groupLabel(participants: GroupedConversation["participants"]): string {
+export function groupLabel(
+  participants: GroupedConversation["participants"],
+): string {
   if (participants.length === 0) return "Group conversation";
   const names = participants.map((p) => {
     if (p.name && p.name.trim()) return p.name.trim().split(/\s+/)[0];
@@ -42,6 +51,10 @@ interface GroupRowProps {
   isSelected: boolean;
   onSelect: () => void;
   onMarkRead?: (id: string) => void;
+  /** Whether the row is checked, and whether any row is. */
+  isChecked?: boolean;
+  anySelected?: boolean;
+  onToggleSelected?: (id: string) => void;
   /** Star / pin / archive / snooze handlers (InboxPage). */
   actions?: MailActionHandlers;
 }
@@ -58,6 +71,9 @@ export default function GroupRow({
   isSelected,
   onSelect,
   onMarkRead,
+  isChecked = false,
+  anySelected = false,
+  onToggleSelected,
   /**
    * Compact mode — when the sidebar is dragged narrow, just the avatar
    * stack + unread badge. Hides the name list and meta.
@@ -89,12 +105,15 @@ export default function GroupRow({
 
   return (
     <SwipeRow
+      rowKey={itemKey(group)}
       className="group border-b border-border-subtle"
       innerClassName={cn(
         "transition-colors",
         isSelected
           ? "bg-accent-subtle/70"
-          : "[@media(hover:hover)]:hover:bg-bg-subtle",
+          : isChecked
+            ? "bg-accent-subtle/40"
+            : "[@media(hover:hover)]:hover:bg-bg-subtle",
       )}
       onSwipeLeft={actions?.onArchive}
       onSwipeRight={actions?.onToggleStar}
@@ -114,19 +133,33 @@ export default function GroupRow({
         />
       )}
 
+      {onToggleSelected && !compact && (
+        <AvatarCheckbox
+          shown={anySelected}
+          checked={isChecked}
+          onChange={() => onToggleSelected(group.id)}
+          label={`Select ${display}`}
+        />
+      )}
+
       <button
         data-testid="group-row"
+        data-open-row
         data-conversation-id={group.id}
         onClick={onSelect}
         aria-current={isSelected ? "true" : undefined}
         className={cn(
           "flex w-full items-center gap-3 py-[calc(var(--sm-row-pad)+1px)] pl-4 pr-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/50",
           compact && "justify-center px-2",
+          hasMenu && "[@media(hover:none)]:pr-12",
         )}
       >
         {/* Horizontally stacked avatars. */}
         <span
-          className="relative shrink-0"
+          className={cn(
+            "relative shrink-0",
+            onToggleSelected && !compact && avatarsAway(anySelected),
+          )}
           style={{ width: stackWidth, height: AVATAR_SIZE }}
         >
           {visible.map((p, i) => {
@@ -181,8 +214,7 @@ export default function GroupRow({
                   unread
                     ? "font-semibold text-accent-subtle-fg"
                     : "text-text-tertiary",
-                  hasMenu &&
-                    "[@media(hover:hover)]:group-hover:opacity-0 [@media(hover:none)]:mr-8",
+                  hasMenu && "[@media(hover:hover)]:group-hover:opacity-0",
                 )}
               >
                 {group.pinned && (
@@ -234,28 +266,7 @@ export default function GroupRow({
                   aria-label="Has attachment"
                 />
               )}
-              {unread && (
-                <span
-                  role="button"
-                  tabIndex={0}
-                  title="Mark all as read (Shift+I)"
-                  aria-label={`${group.unreadCount} unread. Mark all as read`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onMarkRead?.(group.id);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      onMarkRead?.(group.id);
-                    }
-                  }}
-                  className="tabular flex h-[18px] min-w-[18px] shrink-0 cursor-pointer items-center justify-center rounded-full bg-accent px-1.5 text-[11px] font-semibold text-accent-foreground"
-                >
-                  {group.unreadCount}
-                </span>
-              )}
+              {unread && <UnreadBadgeSpace count={group.unreadCount} />}
             </div>
           </div>
         )}
@@ -268,8 +279,16 @@ export default function GroupRow({
         )}
       </button>
 
+      {unread && !compact && (
+        <UnreadBadge
+          count={group.unreadCount}
+          onMarkRead={() => onMarkRead?.(group.id)}
+          className={cn(hasMenu && "[@media(hover:none)]:right-12")}
+        />
+      )}
+
       {hasMenu && (
-        <div className="absolute bottom-1.5 right-2 flex items-center gap-0.5">
+        <div className="absolute bottom-1.5 right-2 flex items-center gap-0.5 [@media(hover:none)]:inset-y-0 [@media(hover:none)]:right-0">
           <div className="hidden rounded-lg bg-card/95 shadow-card ring-1 ring-border [@media(hover:hover)]:group-hover:flex [@media(hover:hover)]:group-has-[:focus-visible]:flex">
             <MailActionButtons compact state={group} handlers={handlers} />
             <MailRowMenu state={group} handlers={handlers} />
@@ -277,7 +296,7 @@ export default function GroupRow({
           <MailRowMenu
             state={group}
             handlers={handlers}
-            className="-mr-1.5 -mt-0.5 h-10 w-10 [@media(hover:hover)]:hidden"
+            className="h-11 w-11 [@media(hover:hover)]:hidden"
           />
         </div>
       )}

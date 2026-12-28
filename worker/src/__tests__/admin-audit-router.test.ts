@@ -156,6 +156,35 @@ describe("GET /api/admin/audit", () => {
     expect(await summaries("?q=1_0")).toEqual([]);
   });
 
+  it("finds a text of 60 characters, taken literally", async () => {
+    const summary = `Created the rule '100%_${"x".repeat(40)}'`;
+    expect(summary.length).toBeGreaterThanOrEqual(60);
+    await seed([{ summary }, { summary: summary.replace("%_", "yz") }]);
+    const { events } = await list(
+      apiKey,
+      `?q=${encodeURIComponent(summary.toUpperCase())}`,
+    );
+    expect(events.map((event) => event.summary)).toEqual([summary]);
+  });
+
+  it("filters the list and the CSV by an action prefix of 60 characters", async () => {
+    const prefix = `mail.100%_${"x".repeat(50)}`;
+    await seed([
+      { action: `${prefix}.a`, summary: "match" },
+      { action: `${prefix.replace("%_", "yz")}.a`, summary: "lookalike" },
+      { action: `old.${prefix}`, summary: "inside" },
+    ]);
+    const query = `?actionPrefix=${encodeURIComponent(prefix.toUpperCase())}`;
+    const { events } = await list(apiKey, query);
+    expect(events.map((event) => event.summary)).toEqual(["match"]);
+
+    const csv = await authFetch(`${BASE}/export.csv${query}`, { apiKey });
+    expect(csv.status).toBe(200);
+    const text = await csv.text();
+    expect(text).toContain("match");
+    expect(text).not.toMatch(/lookalike|inside/);
+  });
+
   it("lists every action the log can record, sorted", async () => {
     const res = await authFetch(`${BASE}/actions`, { apiKey });
     const { actions } = (await res.json()) as { actions: string[] };

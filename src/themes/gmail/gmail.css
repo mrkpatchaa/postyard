@@ -137,6 +137,10 @@
   opacity: 0.38;
   pointer-events: none;
 }
+/* Off for a reason: the title says why, so it must get the pointer. */
+.gm-icon-btn[data-off]:disabled {
+  pointer-events: auto;
+}
 .gm-icon-btn.gm-sm {
   width: 32px;
   height: 32px;
@@ -144,6 +148,14 @@
 .gm-icon-btn.gm-xs {
   width: 28px;
   height: 28px;
+}
+@media (pointer: coarse) {
+  .gm-icon-btn,
+  .gm-icon-btn.gm-sm,
+  .gm-icon-btn.gm-xs {
+    width: 44px;
+    height: 44px;
+  }
 }
 
 :where(.gm-root)
@@ -279,6 +291,12 @@
 }
 .gm-list[data-density="compact"] {
   --gm-row-h: 32px;
+}
+/* A finger needs the height in each density. */
+@media (pointer: coarse) {
+  .gm-list[data-density] {
+    --gm-row-h: 48px;
+  }
 }
 
 .gm-row {
@@ -449,30 +467,12 @@
 
 /* ── Conversation ────────────────────────────────────────────── */
 
+/* The text of a message: its elements are in src/styles/mail-html.css. */
 .gm-msg-body {
   font-size: 14px;
   line-height: 1.5;
   color: var(--sm-ink);
   overflow-wrap: anywhere;
-}
-.gm-msg-body img {
-  max-width: 100%;
-  height: auto;
-}
-.gm-msg-body a {
-  color: var(--sm-accent);
-}
-.gm-msg-body blockquote {
-  margin: 0 0 0 8px;
-  padding-left: 8px;
-  border-left: 1px solid var(--sm-line-2);
-  color: var(--sm-muted);
-}
-.gm-msg-body p {
-  margin: 0 0 0.6em;
-}
-.gm-msg-body table {
-  max-width: 100%;
 }
 
 .gm-pill-btn {

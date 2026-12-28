@@ -14,7 +14,8 @@ import {
   sendFingerprint,
   withIdempotency,
 } from "../lib/send-idempotency";
-import { applyMigrations, cleanDb, getDb } from "./helpers";
+import { drafts } from "../db/drafts.schema";
+import { applyMigrations, cleanDb, createTestUser, getDb } from "./helpers";
 
 const NOW = 2_000_000_000;
 const USER = "u-1";
@@ -267,6 +268,33 @@ describe("withIdempotency", () => {
       sentEmailId: "sent-9",
       replayed: true,
     });
+  });
+
+  it("completes the key and runs the rest in one step, once accepted", async () => {
+    const mark = getDb()
+      .insert(drafts)
+      .values({
+        id: "d-1",
+        userId: (await createTestUser()).userId,
+        contextKey: "compose",
+        createdAt: NOW,
+        updatedAt: NOW,
+      });
+    const marks = () => getDb().select().from(drafts);
+    const run = (key: string, accept: boolean) =>
+      withIdempotency(
+        getDb(),
+        { ...claim(), key, onAccepted: mark },
+        async () => {
+          if (accept)
+            await notifySendAccepted({ sentEmailId: "s", outcome: "sent" });
+          throw new Error("died");
+        },
+      ).catch(() => {});
+    await run("refused", false);
+    expect(await marks()).toHaveLength(0);
+    await run("accepted", true);
+    expect(await marks()).toHaveLength(1);
   });
 
   it("answers from the acceptance while the request is still finishing", async () => {

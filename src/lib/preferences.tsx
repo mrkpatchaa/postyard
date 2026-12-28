@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -24,7 +25,7 @@ import { useSession } from "@/lib/auth-client";
  *
  * The account copy (GET/PATCH /api/user/preferences) is the source of
  * truth, so a choice follows the user across devices. localStorage holds a
- * mirror so the pre-paint script in index.html can set the attributes
+ * mirror so the pre-paint script in public/theme.js can set the attributes
  * before React mounts and nothing flashes in the wrong theme.
  *
  * The provider writes three attributes on <html>, which src/index.css keys
@@ -171,12 +172,58 @@ export function applyPreferencesToDocument(prefs: UserPreferences) {
     );
 }
 
+/** Part of the preferences, down to one setting of a layout. */
+type Patch = Omit<Partial<UserPreferences>, "layoutSettings"> & {
+  layoutSettings?: Record<string, Record<string, unknown>>;
+};
+
+/** How deep a patch goes: preference → layout → setting. */
+const PATCH_DEPTH = 2;
+
+/** `base` with every value of `patch` in place. */
+function merged<T extends object>(
+  base: T,
+  patch: object,
+  depth = PATCH_DEPTH,
+): T {
+  const next = { ...base } as Record<string, unknown>;
+  for (const [key, value] of Object.entries(patch)) {
+    const old = next[key];
+    next[key] =
+      depth > 0 && isPlainObject(value)
+        ? merged(isPlainObject(old) ? old : {}, value, depth - 1)
+        : value;
+  }
+  return next as T;
+}
+
+/** `patch` without the values that are the same in `saved`. */
+function without(patch: object, saved: object, depth = PATCH_DEPTH): Patch {
+  const left: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    const other = (saved as Record<string, unknown>)[key];
+    if (depth > 0 && isPlainObject(value) && isPlainObject(other)) {
+      const rest = without(value, other, depth - 1);
+      if (Object.keys(rest).length > 0) left[key] = rest;
+    } else if (value !== other) left[key] = value;
+  }
+  return left as Patch;
+}
+
 interface PreferencesContextValue extends UserPreferences {
   /** Resolved colour mode ("system" mapped to the OS setting). */
   resolvedMode: "light" | "dark";
-  setPreferences: (patch: Partial<UserPreferences>) => Promise<void>;
+  /**
+   * Applies at once; false when the account did not take it. It is then sent
+   * again with the next change.
+   */
+  setPreferences: (patch: Patch) => Promise<boolean>;
   /** True once the account copy has loaded (or failed to). */
   loaded: boolean;
+  /** True once the account copy is here: until then the values are guesses. */
+  accountKnown: boolean;
+  /** Asks for the account copy again, after a failure. */
+  reload: () => Promise<boolean>;
 }
 
 const PreferencesContext = createContext<PreferencesContextValue | null>(null);
@@ -209,32 +256,101 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
     applyPreferencesToDocument(effective);
   }, [effective, systemDark]);
 
+  // The account copy, and the changes made here that it doesn't have yet.
+  // What is shown is always the first with the second on top, so an answer
+  // that comes late never undoes a choice.
+  const account = useRef(prefs);
+  const unsaved = useRef<Patch>({});
+  const [accountKnown, setAccountKnown] = useState(false);
+  const known = useRef(false);
+  // One request at a time: answers then come in the order of the changes.
+  const requests = useRef<Promise<unknown>>(Promise.resolve());
+  const userId = session?.user?.id;
+  const user = useRef(userId);
+
+  const show = useCallback(() => {
+    const next = sanitize(merged(account.current, unsaved.current));
+    setPrefs(next);
+    writeStored(next);
+  }, []);
+
+  /** Takes an answer for `who`; false when somebody else signed in since. */
+  const receive = useCallback(
+    (who: string, copy: UserPreferences) => {
+      if (user.current !== who) return false;
+      account.current = sanitize(copy);
+      known.current = true;
+      setAccountKnown(true);
+      show();
+      return true;
+    },
+    [show],
+  );
+
+  const load = useCallback(async (): Promise<boolean> => {
+    const who = user.current;
+    if (!who) return false;
+    try {
+      return receive(who, await fetchPreferences());
+    } catch {
+      return false; // offline or older server: keep the local copy
+    } finally {
+      if (user.current === who) setLoaded(true);
+    }
+  }, [receive]);
+
+  const save = useCallback(async (): Promise<boolean> => {
+    // A layout's settings are replaced whole, so its other settings must be
+    // the account's own.
+    if (!known.current && !(await load())) return false;
+    const who = user.current;
+    if (!who) return false;
+    const sent = unsaved.current;
+    // The request before this one took this change along.
+    if (Object.keys(sent).length === 0) return true;
+    const { layoutSettings, ...rest } = sent;
+    try {
+      const saved = await updatePreferences({
+        ...rest,
+        ...(layoutSettings && {
+          layoutSettings: Object.fromEntries(
+            Object.entries(layoutSettings).map(([layout, settings]) => [
+              layout,
+              { ...account.current.layoutSettings[layout], ...settings },
+            ]),
+          ),
+        }),
+      });
+      if (user.current !== who) return false;
+      unsaved.current = without(unsaved.current, sent);
+      return receive(who, saved);
+    } catch {
+      return false; // the choice stays, and is mirrored locally
+    }
+  }, [load, receive]);
+
+  const inTurn = useCallback((request: () => Promise<boolean>) => {
+    const answer = requests.current.then(request);
+    requests.current = answer;
+    return answer;
+  }, []);
+
+  const reload = useCallback(() => inTurn(load), [inTurn, load]);
+
   // Load the account copy once signed in. Signed out (login, invite pages)
   // keeps whatever this device last used.
-  const userId = session?.user?.id;
   useEffect(() => {
-    if (!userId) return;
-    let cancelled = false;
-    fetchPreferences()
-      .then((remote) => {
-        if (cancelled) return;
-        const next = sanitize(remote);
-        setPrefs(next);
-        writeStored(next);
-      })
-      .catch(() => {
-        /* offline or older server — keep the local copy */
-      })
-      .finally(() => {
-        if (!cancelled) setLoaded(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [userId]);
+    user.current = userId;
+    account.current = merged(account.current, unsaved.current);
+    unsaved.current = {};
+    known.current = false;
+    setAccountKnown(false);
+    // Not in turn: a request of the user before may never end.
+    if (userId) requests.current = load();
+  }, [userId, load]);
 
   const setPreferences = useCallback(
-    async (patch: Partial<UserPreferences>) => {
+    async (patch: Patch) => {
       if (patch.uiTheme) {
         try {
           window.sessionStorage.removeItem(UI_OVERRIDE_KEY);
@@ -244,30 +360,11 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
         setOverride(null);
       }
       // Optimistic: the theme switches at once, the server catches up.
-      let next: UserPreferences = DEFAULTS;
-      setPrefs((prev) => {
-        next = sanitize({
-          ...prev,
-          ...patch,
-          // Same merge as the server: by layout / by tab.
-          layoutSettings: {
-            ...prev.layoutSettings,
-            ...(patch.layoutSettings ?? {}),
-          },
-          tabSeen: { ...prev.tabSeen, ...(patch.tabSeen ?? {}) },
-        });
-        writeStored(next);
-        return next;
-      });
-      try {
-        const saved = sanitize(await updatePreferences(patch));
-        setPrefs(saved);
-        writeStored(saved);
-      } catch {
-        /* keep the optimistic value; it is mirrored locally */
-      }
+      unsaved.current = merged(unsaved.current, patch);
+      show();
+      return inTurn(save);
     },
-    [],
+    [inTurn, save, show],
   );
 
   const value = useMemo<PreferencesContextValue>(
@@ -281,8 +378,10 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
           : effective.colorMode,
       setPreferences,
       loaded,
+      accountKnown,
+      reload,
     }),
-    [effective, systemDark, setPreferences, loaded],
+    [effective, systemDark, setPreferences, loaded, accountKnown, reload],
   );
 
   return (
@@ -299,8 +398,10 @@ export function usePreferences(): PreferencesContextValue {
     return {
       ...DEFAULTS,
       resolvedMode: "light",
-      setPreferences: async () => {},
+      setPreferences: async () => true,
       loaded: true,
+      accountKnown: true,
+      reload: async () => true,
     };
   }
   return ctx;
@@ -317,7 +418,7 @@ export function useUiTheme(): UiTheme {
 export function useLayoutSettings<T extends Record<string, unknown>>(
   layout: string,
   defaults: T,
-): [T, (patch: Partial<T>) => void] {
+): [T, (patch: Partial<T>) => Promise<boolean>] {
   const { layoutSettings, setPreferences } = usePreferences();
   const saved = (layoutSettings[layout] ?? null) as Partial<T> | null;
   const value = useMemo(
@@ -328,12 +429,9 @@ export function useLayoutSettings<T extends Record<string, unknown>>(
     ],
   );
   const update = useCallback(
-    (patch: Partial<T>) => {
-      void setPreferences({
-        layoutSettings: { [layout]: { ...value, ...patch } },
-      });
-    },
-    [layout, value, setPreferences],
+    (patch: Partial<T>) =>
+      setPreferences({ layoutSettings: { [layout]: patch } }),
+    [layout, setPreferences],
   );
   return [value, update];
 }

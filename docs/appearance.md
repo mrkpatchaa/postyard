@@ -37,7 +37,8 @@ Open **Settings → Appearance** (or the theme switch in the account menu) to ch
   the message list grouped by date with Focused / Other, expandable
   conversations, hover quick actions, right-click menus, drag to folders, Sweep,
   a reading pane (right, bottom or off), search refiners and query syntax
-  (`from:`, `hasattachments:yes`, `isread:no`…), Outlook keyboard shortcuts and
+  (`from:`, `hasattachments:yes`, `isread:no`, `received>=2026-03-05`…; dates are
+  in your own time zone), Outlook keyboard shortcuts and
   `Ctrl+Z` undo, and on phones Focused/Other, configurable swipes, action sheets
   and the round New mail button.
 
@@ -64,6 +65,39 @@ at `/mail`), **Lists** and **Campaigns**
 Gmail layout in its apps grid, the Outlook layout in its app launcher. The
 robot button in each layout's header opens the [mail agent](agent.md#in-app-panel)
 (⌘J / Ctrl+J), and admins see the sending-paused banner above every layout.
+
+## Phones and touch screens
+
+On a touch screen the shared buttons, the icons of the top bar, checkboxes, stars
+and switches take at least 44 px, without a change to how they look with a mouse. In
+the default layout a phone also has a round Compose button on the inbox and `/mail`;
+the lists there leave room for it at their end. A window taller than the screen, for
+example on a phone on its side, scrolls. In the Gmail and Outlook layouts, the buttons
+that a touch brings up on a row answer from the next touch on, so that opening a row
+never archives or deletes it.
+
+## Keyboard and screen readers
+
+Every layout and `/mail` can be worked without a mouse. **Skip to content** is the
+first link of every page and jumps over the menus. In the Gmail layout Tab reaches the
+row you used last (or the first one), `↑` and `↓` move through the list, and
+opening a conversation moves the focus to its subject. New mail, the number of
+search results, the number of selected conversations and the end of a selection are
+announced to a screen reader, never the text of a mail.
+
+A shortcut acts on the row that has the focus, with the other selected rows when that
+row is selected. When the focus is not in the list, it acts on the open conversation,
+or on the selected rows when none is open. While a window, a menu or a new message is
+open, shortcuts do nothing to the mail behind it.
+
+A single letter can archive, star or trash mail. If you use speech input, or
+press keys by accident, turn this off under **Settings → Keyboard shortcuts → Use
+single-letter shortcuts**. It is on by default, saved to your account, and applies
+to all three layouts and to `/mail`: letters and signs (`e`, `#`, `/`, `?`, `g`
+then `i`) then do nothing on their own, and tooltips and menus leave them out. They
+also wait until your settings have loaded; if that fails, the setting offers **Try
+again**. Enter, Escape, the arrows, `Delete`, ⌘K,
+⌘ + Enter and every other combination with ⌘ or Ctrl keep working.
 
 ## Star, pin, archive and snooze
 
@@ -120,12 +154,16 @@ meanwhile is not removed when the first message goes.
 If you leave a chat conversation before its quick reply comes back (you pressed
 **Undo**, or the send failed), the message is kept as a draft on that
 conversation and the notice says so; opening the conversation again puts it back
-in the box. Attachments are kept only until the tab is reloaded.
+in the box. Attachments are kept only until the tab is reloaded. What happens to
+the text offline or after a reload is described in
+[Text that is not sent yet](sending.md#text-that-is-not-sent-yet).
 
 Choose the delay under **Settings → Sending** (default layout), in the Gmail
 layout's quick settings, or in the Outlook layout's settings: Off, 5, 10, 20 or 30
 seconds (5 by default). The message waits in your browser, so keep the tab open
-until it has gone; closing the tab during the delay asks first.
+until it has gone; closing the tab during the delay asks first. If you sign out,
+or the page finds that another account has signed in, during the delay, the
+message is not sent and a notice says so.
 
 Sending again after a failed send never sends a second copy: in every layout a
 message keeps one [idempotency key](users-and-api-keys.md#retrying-a-send-safely)
@@ -145,7 +183,8 @@ only in the browser are not carried over: set them again once and they follow
 your account from then on.
 
 Two things stay on each device: whether you dismissed the push-notification prompt,
-and recent searches.
+and recent searches. The searches go when you sign out, or when another person signs
+in there.
 
 ## Previewing a layout
 
@@ -177,3 +216,9 @@ Colours, fonts, radii and shadows are CSS variables in `src/index.css`, keyed of
 (`bg-card`, `text-text-secondary`, `bg-accent` …), never hex values, so a page works
 in every layout and mode. The Gmail and Outlook layouts live in `src/themes/gmail/`
 and `src/themes/outlook/`; `src/themes/types.ts` is the contract a layout implements.
+
+Text tokens keep a contrast of at least 4.5:1 on the surfaces they are used on, in
+each layout and mode: check it when you change one. The main action of a page or card
+is the shared `Button`; a small control in a list takes the `tap` class, an invisible
+44 px area on touch screens, where it has the room for it. `dark:` follows
+`data-mode`, not the system.

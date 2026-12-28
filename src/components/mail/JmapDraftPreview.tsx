@@ -7,8 +7,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { fetchJmapDraftPreview, type JmapDraftPreview } from "@/lib/api";
-import { sanitizeEmailHtml } from "@/lib/sanitize-html";
+import LoadError from "@/components/LoadError";
+import MailHtml from "@/components/MailHtml";
+import {
+  ApiError,
+  fetchJmapDraftPreview,
+  type JmapDraftPreview,
+} from "@/lib/api";
 
 function addressList(list: { email: string; name: string | null }[]): string {
   return list
@@ -38,7 +43,9 @@ export default function JmapDraftPreviewDialog({
   onMissing?: () => void;
 }) {
   const [draft, setDraft] = useState<JmapDraftPreview | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<"gone" | "failed" | null>(null);
+  // Bumped by "Try again".
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     setDraft(null);
@@ -49,16 +56,20 @@ export default function JmapDraftPreviewDialog({
       .then((result) => {
         if (!cancelled) setDraft(result);
       })
-      .catch(() => {
-        if (!cancelled) {
-          setError("This draft is no longer available in your mail client.");
+      .catch((err) => {
+        if (cancelled) return;
+        // Only a 404 says that the draft is gone.
+        if (err instanceof ApiError && err.status === 404) {
+          setError("gone");
           onMissing?.();
+        } else {
+          setError("failed");
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [contextKey]);
+  }, [contextKey, attempt]);
 
   return (
     <Dialog
@@ -75,13 +86,23 @@ export default function JmapDraftPreviewDialog({
             read-only.
           </DialogDescription>
         </DialogHeader>
-        {error && <p className="text-sm text-text-tertiary">{error}</p>}
+        {error === "gone" && (
+          <p className="text-sm text-text-tertiary">
+            This draft is no longer available in your mail client.
+          </p>
+        )}
+        {error === "failed" && (
+          <LoadError
+            message="This draft could not be loaded."
+            onRetry={() => setAttempt((n) => n + 1)}
+          />
+        )}
         {!draft && !error && (
           <p className="text-sm text-text-tertiary">Loading draft…</p>
         )}
         {draft && (
           <div className="space-y-3 text-sm">
-            <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] wrap-anywhere gap-x-3 gap-y-1 text-xs">
               {draft.from && (
                 <>
                   <dt className="text-text-tertiary">From</dt>
@@ -105,13 +126,9 @@ export default function JmapDraftPreviewDialog({
             </dl>
             <div className="max-h-[50vh] overflow-y-auto rounded border border-border p-3">
               {draft.html ? (
-                <div
-                  className="prose prose-sm max-w-none"
+                <MailHtml
                   data-testid="jmap-draft-preview-body"
-                  // Sanitised: the HTML comes from a mail client.
-                  dangerouslySetInnerHTML={{
-                    __html: sanitizeEmailHtml(draft.html),
-                  }}
+                  html={draft.html}
                 />
               ) : (
                 <pre
@@ -142,7 +159,7 @@ export default function JmapDraftPreviewDialog({
             type="button"
             data-testid="jmap-draft-preview-delete"
             onClick={onDelete}
-            className="inline-flex items-center gap-1 rounded-[6px] px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-rose-50 hover:text-rose-600"
+            className="inline-flex items-center gap-1 rounded-[6px] px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-destructive-subtle hover:text-destructive"
           >
             <Trash2 className="h-3.5 w-3.5" />
             Delete draft

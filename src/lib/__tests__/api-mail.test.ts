@@ -133,7 +133,7 @@ describe("mail api client", () => {
 
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/drafts/list?inbox=team%40example.com&limit=25&offset=50",
-      { credentials: "include" },
+      { credentials: "include", headers: {} },
     );
   });
 

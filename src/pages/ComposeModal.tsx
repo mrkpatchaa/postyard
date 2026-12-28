@@ -4,40 +4,77 @@ import {
   forgetSendKey,
   sendKeyProblem,
 } from "@/lib/send-key";
-import { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useCallback,
+  useRef,
+} from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
-import { Check, PenSquare, Send, X } from "lucide-react";
+import { Check, PenSquare, Send, Trash2, X } from "lucide-react";
 import TiptapEditor from "@/components/TiptapEditor";
 import SavedRepliesButton from "@/components/saved-replies/SavedRepliesButton";
 import { useSavedReplies } from "@/components/saved-replies/useSavedReplies";
-import CcInput from "@/components/CcInput";
+import CcInput, { useCc } from "@/components/CcInput";
 import {
   TrayMaximizeButton,
   TrayMetaRow,
   trayContentClass,
 } from "@/components/Tray";
 import {
+  replyToEmail,
   sendEmail,
+  fetchEmail,
   fetchStats,
   type CcEntry,
+  type Email,
+  type SentDraft,
   type EmailTemplate,
 } from "@/lib/api";
 import RecipientInput from "@/components/RecipientInput";
 import { TemplatePicker, TemplateVarsBar } from "@/components/ComposeTemplates";
-import { sendWithUndo } from "@/lib/undo-send";
+import { answerOf, sendWithUndo } from "@/lib/undo-send";
 import { useCommonSettings } from "@/lib/default-layout-settings";
 import { useDraftAutosave } from "@/lib/use-draft-autosave";
-import { holdDraft } from "@/lib/draft-hold";
+import { useCopyOwner } from "@/lib/use-copy-owner";
+import { dropSending, keepSending } from "@/lib/draft-copy";
+import { returnText, takeFiles, type UnsentText } from "@/lib/unsent-text";
+import { replySubject } from "@/lib/subject";
 import { dispatchEmailSent } from "@/lib/email-events";
+import {
+  ATTACHMENT_CAP_BYTES,
+  NO_INBOX,
+  isAsOpened,
+  sendProblem,
+  subjectIsMeant,
+  type ComposeField,
+  type SendProblem,
+} from "@/lib/compose-check";
 import { getFromLabel } from "@/lib/format";
 import { sanitizeEmailHtml } from "@/lib/sanitize-html";
+import MailHtml from "@/components/MailHtml";
 import AttachmentPicker from "@/components/AttachmentPicker";
 import SendingPausedNotice from "@/components/SendingPausedNotice";
 import AttachmentChips from "@/components/AttachmentChips";
 
-// Effective backend cap is ~18MB on the Cloudflare email path; we cap the
-// UI at 25MB and let the server reject the rest with a clear 413.
-const ATTACHMENT_CAP_BYTES = 25 * 1024 * 1024;
+const FIELDS: Record<ComposeField | "subject", string> = {
+  subject: "#compose-subject",
+  to: "#compose-to",
+  cc: '[data-testid="compose-cc-input"]',
+  body: '[data-testid="compose-body"] .ProseMirror',
+  files: '[data-testid="compose-body"] [data-remove-attachment]',
+};
+function focusField(field: keyof typeof FIELDS) {
+  document.querySelector<HTMLElement>(FIELDS[field])?.focus();
+}
+
+/** Puts the person back in the open compose window. */
+export function focusCompose() {
+  const to = document.querySelector<HTMLInputElement>(FIELDS.to);
+  focusField(to?.value ? "body" : "to");
+}
 
 /**
  * Optional seed values applied when the compose drawer opens. Used by
@@ -59,8 +96,33 @@ export interface ComposePrefill {
   bodyText?: string;
   /** Attachments (an undone or failed send reopens with them). */
   files?: File[];
+  /**
+   * This is a reply to that message, moved here from its conversation: who it
+   * goes to and its subject are the reply's. `contextKey` is its draft slot.
+   */
+  replyTo?: { emailId: string; recipient: "reply_to" | "sender" };
   /** Shown in the footer, e.g. why the last send failed. */
   error?: string;
+  /** Somebody wrote this, here or elsewhere: it is kept, with its draft. */
+  text?: UnsentText;
+  /** The assistant wrote this: closed unread, it is a draft all the same. */
+  written?: boolean;
+}
+
+/** Where a reply goes: the saved To tells which of the two it is. */
+function replyAddresses(
+  email: Email | null,
+  savedTo: string | undefined,
+): { to: string; recipient: "reply_to" | "sender" } {
+  const sender =
+    (email?.type === "sent" ? email.toAddress : email?.fromAddress) ?? "";
+  const others = (email?.replyRecipients ?? []).map((r) => r.email);
+  const follows =
+    others.length > 0 &&
+    (!savedTo || (savedTo === others[0] && savedTo !== sender));
+  return follows
+    ? { to: others.join(", "), recipient: "reply_to" }
+    : { to: sender, recipient: "sender" };
 }
 
 interface ComposeModalProps {
@@ -92,8 +154,10 @@ export default function ComposeModal({
   const [{ undoSendSeconds }] = useCommonSettings();
   const [to, setTo] = useState("");
   const [fromAddress, setFromAddress] = useState("");
-  const [cc, setCc] = useState<CcEntry[]>([]);
+  const [cc, setCc, ccInput] = useCc();
   const [recipients, setRecipients] = useState<string[]>([]);
+  const [inboxesLoaded, setInboxesLoaded] = useState(false);
+  const noInbox = inboxesLoaded && recipients.length === 0;
   const [senderIdentities, setSenderIdentities] = useState<
     Array<{
       email: string;
@@ -108,11 +172,55 @@ export default function ComposeModal({
   // send. Also what the chat feed keys off to render a normal bubble rather
   // than the HTML preview card.
   const [bodyText, setBodyText] = useState("");
+  // The prefill of the text on screen: while the window closes or takes another
+  // text, the props are the next one's already.
+  const openPrefill = useRef(prefill);
+  const shown = openPrefill.current;
+  // A draft can be a reply too. The message it answers says who it goes to.
+  const [answers, setAnswers] = useState<{
+    emailId: string;
+    /** The saved To: a reply can go to the sender or follow the Reply-To. */
+    to: string;
+  } | null>(null);
+  const [original, setOriginal] = useState<Email | null>(null);
+  const answersId = shown?.replyTo ? undefined : answers?.emailId;
+  useEffect(() => {
+    if (!answersId) return;
+    let stale = false;
+    fetchEmail(answersId).then(
+      (email) => {
+        if (!stale) setOriginal(email);
+      },
+      () => {
+        if (!stale)
+          setError(
+            "The message this replies to could not be loaded. Close this window and open the draft again.",
+          );
+      },
+    );
+    return () => {
+      stale = true;
+    };
+  }, [answersId]);
+  const goesTo = replyAddresses(
+    original?.id === answersId ? original : null,
+    answers?.to,
+  );
+  const replyTo =
+    shown?.replyTo ??
+    (answersId ? { emailId: answersId, recipient: goesTo.recipient } : null);
+  useEffect(() => {
+    if (!answersId || original?.id !== answersId) return;
+    setTo(goesTo.to);
+    setSubject((current) => current || replySubject(original.subject));
+  }, [answersId, original, goesTo.to]);
   // Tracked separately from the body so swapping `From` mid-compose can swap
   // the signature without stomping on what the user has typed.
   const [signatureHtml, setSignatureHtml] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
+  // Why the last press on Send did nothing.
+  const [problem, setProblem] = useState<SendProblem | null>(null);
   const [files, setFiles] = useState<File[]>([]);
   // Compact tray vs. full-viewport. Toggled by the maximize button in
   // the header; reset every time the drawer reopens.
@@ -153,7 +261,17 @@ export default function ComposeModal({
   // TipTap emits "<p></p>" for an empty editor — treat that as empty.
   const bodyIsEmpty = !bodyHtml || bodyHtml === "<p></p>";
 
-  const totalAttachmentBytes = files.reduce((s, f) => s + f.size, 0);
+  const message = {
+    to,
+    cc,
+    bodyHtml,
+    attachmentBytes: files.reduce((s, f) => s + f.size, 0),
+  };
+  // It goes once its field is right.
+  const problemText =
+    problem && sendProblem(message)?.field === problem.field
+      ? problem.text
+      : "";
 
   // Sanitize the signature once per change, then reuse for both the
   // preview pane and the outbound concatenation. The server also
@@ -164,10 +282,49 @@ export default function ComposeModal({
     [signatureHtml],
   );
 
+  // A sender was chosen or a file attached since the window opened.
+  const touched = useRef(false);
+
+  // What had focus when the window opened, before the window takes it.
+  const opener = useRef<Element | null>(null);
+  useLayoutEffect(() => {
+    if (open) opener.current = document.activeElement;
+  }, [open]);
+
+  // Another draft can be opened while one is open (contextKey changes): the
+  // window then starts over, as if it had been closed in between. This stands
+  // above useDraftAutosave, whose effects save the old draft and restore the
+  // new one.
+  // The same goes for another text in the same slot (a new prefill).
+  const openKey = useRef<string | null>(null);
+  // Remounts the fields: they hold half-typed text and the editor's undo.
+  const [windowId, setWindowId] = useState(0);
   useEffect(() => {
+    const switched =
+      open &&
+      openKey.current !== null &&
+      (openKey.current !== contextKey || openPrefill.current !== prefill);
+    openKey.current = open ? contextKey : null;
+    openPrefill.current = prefill;
+    let stale = false;
+    touched.current = false;
+    if (switched) {
+      setWindowId((n) => n + 1);
+      // The old draft's sender must not become this one's.
+      const want = prefill?.from;
+      setFromAddress(
+        want && recipients.includes(want) ? want : (recipients[0] ?? ""),
+      );
+      setFullscreen(false);
+      setPendingTemplate(null);
+      setToPerson(null);
+      setSuggesting(false);
+    }
     if (open) {
       fetchStats().then((stats) => {
+        if (stale) return;
         setRecipients(stats.recipients);
+        setInboxesLoaded(true);
         setSenderIdentities(stats.senderIdentities ?? []);
         // Prefill `from` wins; otherwise keep whatever is already set (sticky
         // from last open, or a restored draft's sender that landed before
@@ -186,9 +343,16 @@ export default function ComposeModal({
       setSubject(prefill?.subject ?? "");
       setBodyHtml(prefill?.bodyHtml ?? "");
       setBodyText(prefill?.bodyText ?? "");
-      setFiles(prefill?.files ?? []);
+      setFiles(prefill?.files ?? takeFiles(contextKey));
       setError(prefill?.error ?? "");
+      setAnswers(
+        contextKey.startsWith("reply:")
+          ? { emailId: contextKey.slice("reply:".length), to: "" }
+          : null,
+      );
+      setProblem(null);
     } else {
+      setAnswers(null);
       setTo("");
       setCc([]);
       setSubject("");
@@ -201,10 +365,13 @@ export default function ComposeModal({
       setPendingTemplate(null);
       setToPerson(null);
     }
+    return () => {
+      stale = true;
+    };
     // We intentionally don't track `fromAddress` here — it's only used
     // as a sticky fallback above, not as a trigger to re-run.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, prefill]);
+  }, [open, prefill, contextKey]);
 
   // Whenever the From inbox or the loaded identity list changes, swap the
   // signature trail to match. Stays a separate state slot so the user's
@@ -218,29 +385,83 @@ export default function ComposeModal({
     setSignatureHtml(match?.signatureHtml ?? null);
   }, [fromAddress, senderIdentities]);
 
+  function addFiles(added: File[]) {
+    touched.current = true;
+    setFiles((prev) => [...prev, ...added]);
+  }
+
+  const sendContext = `send:${contextKey}`;
+  // Closing the window, or opening another text in it, ends this message: the
+  // next one gets a new key. Nothing else does: after a reload the window
+  // starts closed, and a retry from the restored draft must keep the key. A
+  // send held for Undo or in flight
+  // keeps its key through the close (the window closes as soon as Send is
+  // pressed); only its own success or Undo forgets it. This stands above
+  // useDraftAutosave too, which gives a text that comes back its key again.
+  useEffect(() => {
+    if (open) return () => forgetSendKey(sendContext);
+  }, [open, sendContext, prefill]);
+
   // Autosave a "half-written" draft so it survives closing the composer.
   // Restore only on a plain open — an explicit prefill (e.g. the chat
   // "open in compose" handoff) should win over a stale draft.
-  const composeIsEmpty = !to.trim() && !subject.trim() && bodyIsEmpty;
+  // A reply opens with its people and its subject.
+  const composeIsEmpty =
+    bodyIsEmpty &&
+    (!!replyTo || (!to.trim() && !subject.trim() && cc.length === 0));
   const hasPrefill = !!(
     prefill &&
-    (prefill.to ||
-      prefill.subject ||
-      prefill.bodyHtml ||
-      (prefill.cc && prefill.cc.length > 0))
+    (prefill.replyTo
+      ? prefill.bodyHtml
+      : prefill.to ||
+        prefill.subject ||
+        prefill.bodyHtml ||
+        (prefill.cc && prefill.cc.length > 0))
   );
+  const copyOwner = useCopyOwner();
+  const untouched =
+    !!shown &&
+    !shown.text &&
+    !shown.written &&
+    !touched.current &&
+    isAsOpened({ to, cc, subject, bodyHtml }, shown);
+  const draftValues = {
+    fromAddress,
+    // One address says which way a reply goes.
+    to: replyTo ? (to || (answers?.to ?? "")).split(", ")[0] : to,
+    cc,
+    subject,
+    bodyHtml,
+    bodyText,
+    ...(replyTo ? { replyToEmailId: replyTo.emailId } : {}),
+  };
   const {
     clear: clearDraft,
     holdForSend,
+    closeAndKeep: closeDraft,
+    discard: discardDraft,
     status: draftStatus,
   } = useDraftAutosave({
     contextKey,
     enabled: open,
-    isEmpty: composeIsEmpty,
+    // Nobody wrote what it only opened with.
+    isEmpty: composeIsEmpty || untouched,
     restore: open && !hasPrefill,
-    values: { fromAddress, to, cc, subject, bodyHtml, bodyText },
-    onRestore: (draft) => {
-      if (draft.toAddress) setTo(draft.toAddress);
+    text: prefill?.text,
+    session: prefill,
+    touched: () => touched.current,
+    values: draftValues,
+    onRestore: (draft, notice) => {
+      if (notice) setError(notice);
+      // The window opened with an empty To, and nothing was done in it yet.
+      if (draft.toAddress && !to && document.activeElement?.id === "compose-to")
+        focusField("body");
+      if (draft.replyToEmailId)
+        setAnswers({
+          emailId: draft.replyToEmailId,
+          to: draft.toAddress ?? "",
+        });
+      else if (draft.toAddress) setTo(draft.toAddress);
       if (draft.cc) setCc(draft.cc);
       if (draft.subject) setSubject(draft.subject);
       if (draft.bodyHtml) setBodyHtml(draft.bodyHtml);
@@ -249,20 +470,26 @@ export default function ComposeModal({
     },
   });
 
-  const sendContext = `send:${contextKey}`;
-  // Closing the window ends this message: the next one gets a new key. Only
-  // a close does: after a reload the window starts closed, and a retry from
-  // the restored draft must keep the key. A send held for Undo or in flight
-  // keeps its key through the close (the window closes as soon as Send is
-  // pressed); only its own success or Undo forgets it.
-  const wasOpen = useRef(open);
-  useEffect(() => {
-    if (wasOpen.current && !open) forgetSendKey(sendContext);
-    wasOpen.current = open;
-  }, [open, sendContext]);
+  /** Close, keep the draft, and say so once it is saved. */
+  function closeAndKeep() {
+    closeDraft({ close: onClose, problem: setError, files: files.length });
+  }
+
+  function discard() {
+    if (
+      (!composeIsEmpty || files.length > 0) &&
+      !window.confirm("Discard this draft?")
+    )
+      return;
+    discardDraft({ close: onClose, problem: setError });
+  }
 
   function handleSend() {
-    if (!to || bodyIsEmpty || sending) return;
+    if (sending || noInbox) return;
+    const found = sendProblem(message);
+    setProblem(found);
+    if (found) return focusField(found.field);
+    if (!replyTo && !subjectIsMeant(subject)) return focusField("subject");
     setError("");
     // Concatenate the typed body + auto-attached signature on send.
     // The signature is wrapped in `data-signature` so the chat-feed
@@ -273,10 +500,8 @@ export default function ComposeModal({
       ? `${bodyHtml}<div data-signature>${safeSignatureHtml}</div>`
       : bodyHtml;
     const payload = {
-      to,
       fromAddress,
       ...(cc.length > 0 ? { cc } : {}),
-      subject,
       bodyHtml: finalBody,
       ...(bodyText.trim() ? { bodyText } : {}),
       ...(files.length > 0 ? { files: files.map((file) => ({ file })) } : {}),
@@ -290,28 +515,45 @@ export default function ComposeModal({
       bodyHtml,
       bodyText,
       files,
+      replyTo: replyTo ?? undefined,
     };
     const failure =
-      "Couldn't send. Your draft is saved; check the address and try again.";
+      "Couldn't send. Your message is still here. Check the address and your connection, then send again.";
     // Pressing Send freezes the message and claims its key: every attempt
     // of this message carries it, so a retry can't send it twice.
     const context = sendContext;
     const idempotencyKey = beginSend(context);
     const draftKey = contextKey;
 
+    const deliver = async (draft?: SentDraft) => {
+      if (replyTo)
+        await replyToEmail(replyTo.emailId, {
+          ...payload,
+          recipient: replyTo.recipient,
+          idempotencyKey,
+          draft,
+        });
+      else await sendEmail({ ...payload, to, subject, idempotencyKey, draft });
+    };
+    const origin = replyTo ? "reply" : "compose";
+
     if (!onReopen) {
       // No way to bring the composer back: send in place, as before.
       setSending(true);
-      sendEmail({ ...payload, idempotencyKey })
+      keepSending(copyOwner, idempotencyKey, draftKey, draftValues);
+      answerOf(() => deliver())
         .then(() => {
           finishSend(context, idempotencyKey, "sent");
-          dispatchEmailSent({ fromAddress, to, origin: "compose" });
-          clearDraft();
+          dropSending(copyOwner, idempotencyKey);
+          dispatchEmailSent({ fromAddress, to, origin });
+          clearDraft().catch(() => {});
           setFiles([]);
           onClose();
         })
         .catch((sendError) => {
           finishSend(context, idempotencyKey, "failed");
+          // The window never closed: its autosave keeps the text.
+          dropSending(copyOwner, idempotencyKey);
           setError(sendKeyProblem(sendError, context) ?? failure);
         })
         .finally(() => setSending(false));
@@ -321,21 +563,28 @@ export default function ComposeModal({
     // Undo Send: the composer closes at once without saving the message
     // over its draft (a new message must not reopen it), the saved draft is
     // kept until the message goes, and Undo reopens it from the snapshot.
-    const hold = holdDraft(draftKey, { after: holdForSend() });
+    const hold = holdForSend(idempotencyKey);
     onClose();
     sendWithUndo({
       seconds: undoSendSeconds,
       label: "Sending…",
-      send: () =>
-        sendEmail({ ...payload, idempotencyKey }).then(() => undefined),
+      send: async () => deliver(await hold.draft()),
       onUndo: () => {
         finishSend(context, idempotencyKey, "undone");
         hold.release();
-        onReopen(snapshot, draftKey);
+        const text = returnText(
+          copyOwner,
+          idempotencyKey,
+          draftKey,
+          draftValues,
+          "undone",
+        );
+        onReopen({ ...snapshot, text }, draftKey);
       },
       onSent: () => {
         finishSend(context, idempotencyKey, "sent");
-        dispatchEmailSent({ fromAddress, to, origin: "compose" });
+        dropSending(copyOwner, idempotencyKey);
+        dispatchEmailSent({ fromAddress, to, origin });
         // The message went out: drop its draft, unless a newer draft (the
         // composer open right now, say) took the slot meanwhile.
         void hold.deleteIfUnchanged();
@@ -345,10 +594,15 @@ export default function ComposeModal({
         // cannot send it twice.
         finishSend(context, idempotencyKey, "failed");
         hold.release();
-        onReopen(
-          { ...snapshot, error: sendKeyProblem(sendError, context) ?? failure },
+        const text = returnText(
+          copyOwner,
+          idempotencyKey,
           draftKey,
+          draftValues,
+          { failed: sendError },
         );
+        const error = sendKeyProblem(sendError, context) ?? failure;
+        onReopen({ ...snapshot, text, error }, draftKey);
       },
     });
   }
@@ -367,14 +621,27 @@ export default function ComposeModal({
     // compose window, only the close button or Esc dismisses, and the
     // tray is anchored to the bottom-right.
     <DialogPrimitive.Root
+      key={windowId}
       open
       modal={false}
-      onOpenChange={(v) => !v && onClose()}
+      onOpenChange={(v) => !v && closeAndKeep()}
     >
       <DialogPrimitive.Portal>
         <DialogPrimitive.Overlay className="tray-overlay fixed inset-0 z-50" />
         <DialogPrimitive.Content
           onKeyDown={handleKeyDown}
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            focusField(to || prefill?.to ? "body" : "to");
+          }}
+          onCloseAutoFocus={(e) => {
+            e.preventDefault();
+            // Not when another draft took the window over, or the user is
+            // already somewhere else on the page.
+            if (openKey.current !== null) return;
+            if (document.activeElement !== document.body) return;
+            if (opener.current instanceof HTMLElement) opener.current.focus();
+          }}
           onEscapeKeyDown={(e) => {
             if (suggesting) e.preventDefault();
           }}
@@ -391,7 +658,9 @@ export default function ComposeModal({
                 aria-hidden
               />
               <DialogPrimitive.Title className="truncate text-sm font-semibold text-text-primary">
-                {to ? `New message · ${to}` : "New message"}
+                {[replyTo ? "Reply" : "New message", to]
+                  .filter(Boolean)
+                  .join(" · ")}
               </DialogPrimitive.Title>
             </div>
             <div className="flex shrink-0 items-center gap-0.5">
@@ -415,10 +684,14 @@ export default function ComposeModal({
             className="shrink-0 divide-y divide-border-subtle border-b border-border bg-card"
             data-testid="compose-metadata"
           >
-            <TrayMetaRow label="From">
+            <TrayMetaRow label="From" htmlFor="compose-from">
               <select
+                id="compose-from"
                 value={fromAddress}
-                onChange={(e) => setFromAddress(e.target.value)}
+                onChange={(e) => {
+                  touched.current = true;
+                  setFromAddress(e.target.value);
+                }}
                 required
                 className="w-full bg-transparent py-2.5 pr-3 text-sm text-text-primary outline-none"
               >
@@ -430,20 +703,28 @@ export default function ComposeModal({
               </select>
             </TrayMetaRow>
             <TrayMetaRow label="To" htmlFor="compose-to">
-              <RecipientInput
-                id="compose-to"
-                value={to}
-                onChange={setTo}
-                onPick={setToPerson}
-                onSuggestionsOpenChange={onSuggestingChange}
-                placeholder="recipient@example.com"
-                className="w-full bg-transparent py-2.5 pr-3 text-sm text-text-primary outline-none placeholder:text-text-tertiary"
-              />
+              {replyTo ? (
+                <input
+                  id="compose-to"
+                  value={to}
+                  readOnly
+                  className="w-full bg-transparent py-2.5 pr-3 text-sm text-text-primary outline-none"
+                />
+              ) : (
+                <RecipientInput
+                  id="compose-to"
+                  value={to}
+                  onChange={setTo}
+                  onPick={setToPerson}
+                  onSuggestionsOpenChange={onSuggestingChange}
+                  placeholder="recipient@example.com"
+                  className="w-full bg-transparent py-2.5 pr-3 text-sm text-text-primary outline-none placeholder:text-text-tertiary"
+                />
+              )}
             </TrayMetaRow>
             <TrayMetaRow label="Cc">
               <CcInput
-                value={cc}
-                onChange={setCc}
+                {...ccInput}
                 internalDomains={internalDomains}
                 testId="compose-cc-input"
               />
@@ -453,6 +734,7 @@ export default function ComposeModal({
                 id="compose-subject"
                 value={subject}
                 onChange={(e) => setSubject(e.target.value)}
+                readOnly={!!replyTo}
                 required
                 placeholder="What's it about?"
                 aria-label="Subject"
@@ -468,7 +750,7 @@ export default function ComposeModal({
               recipient={recipient}
               onCancel={() => setPendingTemplate(null)}
               onApply={(r) => {
-                setSubject(r.subject);
+                if (!replyTo) setSubject(r.subject);
                 setBodyHtml(r.bodyHtml);
                 setPendingTemplate(null);
                 // Keep focus in the tray (so ⌘Enter still sends): move it
@@ -493,7 +775,7 @@ export default function ComposeModal({
             <AttachmentPicker
               enableDragDrop
               buttonClassName="hidden"
-              onFilesAdded={(added) => setFiles((prev) => [...prev, ...added])}
+              onFilesAdded={addFiles}
             >
               <TiptapEditor
                 content={bodyHtml}
@@ -511,20 +793,32 @@ export default function ComposeModal({
                 }
               />
               {safeSignatureHtml && (
-                <div
+                <MailHtml
                   data-signature
                   data-testid="compose-signature-preview"
                   className="mt-4 border-t border-border-subtle pt-3 text-text-secondary opacity-80"
                   // Read-only signature preview. Auto-attached at send time;
                   // edited via the admin Inboxes page rather than inline.
                   // Pre-sanitized via sanitizeEmailHtml — see safeSignatureHtml.
-                  dangerouslySetInnerHTML={{ __html: safeSignatureHtml }}
+                  html={safeSignatureHtml}
                 />
               )}
             </AttachmentPicker>
           </div>
 
           <SendingPausedNotice className="border-t border-border bg-card px-4 pt-2 sm:px-5" />
+          {/* On a line of its own: a phone's footer has no room for it. */}
+          {[error, noInbox ? NO_INBOX : problemText]
+            .filter(Boolean)
+            .map((text) => (
+              <p
+                key={text}
+                role="alert"
+                className="shrink-0 break-words bg-card px-4 pb-2 text-xs text-destructive sm:px-5"
+              >
+                {text}
+              </p>
+            ))}
           {/* Slim footer — single row, just send + cancel + hint. */}
           <div
             className="flex shrink-0 items-center justify-between gap-3 border-t border-border bg-card px-4 pt-2.5 sm:px-5"
@@ -532,12 +826,8 @@ export default function ComposeModal({
               paddingBottom: "max(0.625rem, env(safe-area-inset-bottom))",
             }}
           >
-            <div className="min-w-0 truncate text-xs text-text-tertiary">
-              {error ? (
-                <span className="text-destructive" role="alert">
-                  {error}
-                </span>
-              ) : (
+            <div className="min-w-0 text-xs text-text-tertiary">
+              <div className="truncate">
                 <span className="flex items-center gap-3">
                   <span
                     aria-live="polite"
@@ -563,7 +853,7 @@ export default function ComposeModal({
                     to send
                   </span>
                 </span>
-              )}
+              </div>
             </div>
             <div className="flex shrink-0 items-center gap-2">
               <TemplatePicker
@@ -581,28 +871,32 @@ export default function ComposeModal({
               />
               <SavedRepliesButton replies={savedReplies} />
               <AttachmentPicker
-                onFilesAdded={(added) =>
-                  setFiles((prev) => [...prev, ...added])
-                }
+                onFilesAdded={addFiles}
                 buttonClassName="inline-flex h-9 w-9 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary"
               />
               <button
                 type="button"
-                onClick={onClose}
+                onClick={discard}
+                aria-label="Discard draft"
+                title="Discard draft"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary"
+              >
+                <Trash2 size={15} />
+              </button>
+              <button
+                type="button"
+                onClick={closeAndKeep}
+                // Tells it apart from the X above for a screen reader.
+                aria-label="Close and keep draft"
                 className="inline-flex h-9 items-center rounded-lg px-3 text-[13.5px] font-medium text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary"
               >
-                Cancel
+                Close
               </button>
               <button
                 type="button"
                 data-testid="compose-send-button"
                 onClick={handleSend}
-                disabled={
-                  sending ||
-                  bodyIsEmpty ||
-                  !to ||
-                  totalAttachmentBytes > ATTACHMENT_CAP_BYTES
-                }
+                disabled={sending || noInbox}
                 className="inline-flex h-9 items-center gap-2 rounded-lg bg-accent px-4 text-[13.5px] font-medium text-accent-foreground shadow-card transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Send size={14} />

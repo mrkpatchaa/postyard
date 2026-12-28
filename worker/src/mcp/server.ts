@@ -346,21 +346,21 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         ...pagination,
       },
     },
-    guard(ctx, SCOPE_READ, async (input) =>
-      ok(
-        await listPersonEmails(
-          db,
-          input.personId,
-          {
-            q: input.q,
-            recipient: input.recipient,
-            page: input.page ?? 1,
-            limit: input.limit ?? 50,
-          },
-          allowed,
-        ),
-      ),
-    ),
+    guard(ctx, SCOPE_READ, async (input) => {
+      // This tool pages by number, so it has no use for the cursor.
+      const { nextCursor: _nextCursor, ...result } = await listPersonEmails(
+        db,
+        input.personId,
+        {
+          q: input.q,
+          recipient: input.recipient,
+          page: input.page ?? 1,
+          limit: input.limit ?? 50,
+        },
+        allowed,
+      );
+      return ok(result);
+    }),
   );
 
   server.registerTool(
@@ -1068,6 +1068,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           delayOverrides: input.delayOverrides ?? {},
         },
         allowed,
+        enrolledBy: ctx.user.id,
       });
       return result.ok ? ok(result) : fail(result.message);
     }),

@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -38,7 +39,10 @@ const api = vi.hoisted(() => ({
   MAILBOX_COLORS: ["red", "blue"],
 }));
 
-vi.mock("@/lib/api", () => api);
+vi.mock("@/lib/api", async (importOriginal) => ({
+  ...api,
+  ApiError: (await importOriginal<typeof import("@/lib/api")>()).ApiError,
+}));
 vi.mock("@/hooks/useRealtimeUpdates", () => ({
   useRealtimeUpdates: vi.fn(),
 }));
@@ -46,6 +50,7 @@ vi.mock("@/components/ReplyComposer", () => ({
   default: () => <div data-testid="reply-composer-mock" />,
 }));
 
+import { ApiError } from "@/lib/api";
 import MailPage from "@/pages/MailPage";
 
 const onCompose = vi.fn();
@@ -155,6 +160,22 @@ function renderMail(path = "/mail/support%40e2e.test/inbox") {
   return router;
 }
 
+const sales = "sales@e2e.test";
+
+function mockTwoInboxes() {
+  api.fetchStats.mockResolvedValue({
+    totalPeople: 1,
+    totalEmails: 2,
+    unreadCount: 1,
+    recipients: ["support@e2e.test", sales],
+    senderIdentities: ["support@e2e.test", sales].map((email) => ({
+      email,
+      displayName: email,
+      signatureHtml: null,
+    })),
+  });
+}
+
 describe("MailPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -222,6 +243,186 @@ describe("MailPage", () => {
     await waitFor(() =>
       expect(screen.getByTestId("agent-context-probe").textContent).toBe("{}"),
     );
+  });
+
+  it("goes back to the list when the open message leaves the URL", async () => {
+    api.fetchMessages.mockResolvedValue({
+      messages: [message("one", "First message")],
+      nextCursor: null,
+    });
+    const inboxPath = "/mail/support%40e2e.test/inbox";
+    const router = renderMail(`${inboxPath}?m=received%3Aone`);
+    const reader = (await screen.findByTestId("mail-reading-pane")).closest(
+      "section",
+    )!;
+    const list = screen.getByLabelText("Search mail").closest("section")!;
+    expect(reader.classList).toContain("flex");
+    expect(list.classList).toContain("hidden");
+
+    // A menu link to the folder: no Back button was used.
+    await act(() => router.navigate(inboxPath));
+    expect(list.classList).toContain("flex");
+    expect(list.classList).not.toContain("hidden");
+    expect(reader.classList).toContain("hidden");
+
+    // The browser's Back to the message, then to Drafts, which has no reader.
+    await act(() => router.navigate(-1));
+    expect(reader.classList).toContain("flex");
+    await act(() => router.navigate("/mail/support%40e2e.test/drafts"));
+    const drafts = screen
+      .getByRole("heading", { name: "Drafts" })
+      .closest("section")!;
+    expect(drafts.classList).toContain("flex");
+    expect(drafts.classList).not.toContain("hidden");
+  });
+
+  describe("a failed load", () => {
+    async function retry(message: string) {
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain(message);
+      fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    }
+
+    it("of the messages does not read as an empty folder", async () => {
+      api.fetchMessages.mockRejectedValueOnce(new Error("offline"));
+      renderMail();
+      await screen.findByRole("alert");
+      expect(screen.queryByText("No messages here.")).toBeNull();
+
+      api.fetchMessages.mockResolvedValueOnce({
+        messages: [message("one", "First message")],
+        nextCursor: null,
+      });
+      await retry("Couldn't load mail.");
+      expect(await screen.findByText("First message")).toBeTruthy();
+    });
+
+    it("of the drafts does not read as no drafts", async () => {
+      api.fetchDraftList.mockRejectedValueOnce(new Error("offline"));
+      renderMail("/mail/support%40e2e.test/drafts");
+      await screen.findByRole("alert");
+      expect(screen.queryByText("No drafts here.")).toBeNull();
+      await retry("Couldn't load drafts.");
+      expect(await screen.findByText("No drafts here.")).toBeTruthy();
+    });
+
+    it("of the inboxes does not read as no inboxes", async () => {
+      api.fetchStats.mockRejectedValueOnce(new Error("offline"));
+      renderMail();
+      await screen.findByRole("alert");
+      expect(screen.queryByText("No inboxes assigned yet")).toBeNull();
+      await retry("Your inboxes could not be loaded.");
+      expect(await screen.findByLabelText("Search mail")).toBeTruthy();
+    });
+  });
+
+  it("names the folders, people and AI setting it could not load, and asks again", async () => {
+    api.fetchMailboxes.mockRejectedValueOnce(new Error("offline"));
+    api.fetchInboxAssignees.mockRejectedValueOnce(new Error("offline"));
+    api.fetchAgentStatus.mockRejectedValueOnce(new Error("offline"));
+    renderMail();
+    await screen.findByText(
+      "Could not be loaded: folders, people to assign, AI setting.",
+    );
+    expect(screen.queryByText("No custom folders")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("No custom folders")).toBeTruthy();
+    await waitFor(() =>
+      expect(screen.queryByText(/Could not be loaded/)).toBeNull(),
+    );
+  });
+
+  describe("a mail-client draft that does not open", () => {
+    beforeEach(() => {
+      api.fetchDraftList.mockResolvedValue({
+        drafts: [
+          {
+            id: "jmap:abc",
+            contextKey: "jmap:abc",
+            fromAddress: "support@e2e.test",
+            toAddress: "alice@example.test",
+            subject: "From my phone",
+            replyToEmailId: null,
+            updatedAt: 1_800_000_000,
+          },
+        ],
+      });
+    });
+
+    async function open() {
+      renderMail("/mail/support%40e2e.test/drafts");
+      fireEvent.click(await screen.findByText("From my phone"));
+      return screen.findByTestId("jmap-draft-preview");
+    }
+
+    it("stays listed after a failure, and opens on request", async () => {
+      api.fetchJmapDraftPreview.mockRejectedValueOnce(
+        new ApiError("API error: 503", 503, null),
+      );
+      const dialog = await open();
+      await within(dialog).findByText("This draft could not be loaded.");
+      expect(screen.getByTestId("mail-draft-row")).toBeTruthy();
+
+      api.fetchJmapDraftPreview.mockResolvedValueOnce({
+        contextKey: "jmap:abc",
+        subject: "From my phone",
+        from: null,
+        to: [],
+        cc: [],
+        bcc: [],
+        html: null,
+        text: "Hello again",
+        attachments: [],
+      });
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "Try again" }),
+      );
+      expect(await within(dialog).findByText("Hello again")).toBeTruthy();
+    });
+
+    it("leaves the list when the server says that it is gone", async () => {
+      api.fetchJmapDraftPreview.mockRejectedValueOnce(
+        new ApiError("Not found", 404, null),
+      );
+      const dialog = await open();
+      await within(dialog).findByText(/no longer available/);
+      expect(screen.queryByTestId("mail-draft-row")).toBeNull();
+    });
+  });
+
+  it("searches once per pause in the typing, and keeps the rows meanwhile", async () => {
+    api.fetchMessages.mockResolvedValueOnce({
+      messages: [message("one", "First message")],
+      nextCursor: null,
+    });
+    renderMail();
+    await screen.findByText("First message");
+    expect(api.fetchMessages).toHaveBeenCalledTimes(1);
+
+    let answer!: (page: unknown) => void;
+    api.fetchMessages.mockReturnValue(
+      new Promise((resolve) => (answer = resolve)),
+    );
+    const word = "invoices";
+    for (let end = 1; end <= word.length; end++) {
+      fireEvent.change(screen.getByLabelText("Search mail"), {
+        target: { value: word.slice(0, end) },
+      });
+      expect(screen.getByText("First message")).toBeTruthy();
+    }
+
+    await waitFor(() =>
+      expect(api.fetchMessages).toHaveBeenLastCalledWith(
+        expect.objectContaining({ q: "invoices" }),
+      ),
+    );
+    expect(api.fetchMessages).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("First message")).toBeTruthy();
+
+    await act(async () => answer({ messages: [], nextCursor: null }));
+    expect(screen.getByText("No messages match your search.")).toBeTruthy();
+    expect(screen.queryByText("First message")).toBeNull();
   });
 
   it("lists inbox drafts and opens compose and draft contexts", async () => {
@@ -305,12 +506,13 @@ describe("MailPage", () => {
     const dialog = await screen.findByTestId("jmap-draft-preview");
     expect(onCompose).not.toHaveBeenCalled();
     expect(api.fetchJmapDraftPreview).toHaveBeenCalledWith("jmap:abc");
-    await waitFor(() => expect(within(dialog).getByText("Hello")).toBeTruthy());
+    const body = await within(dialog).findByTestId("jmap-draft-preview-body");
+    const message = body.firstElementChild!.shadowRoot!;
+    expect(message.textContent).toContain("Hello");
     expect(within(dialog).getByText("boss@example.test")).toBeTruthy();
     expect(within(dialog).getByText("scan.pdf")).toBeTruthy();
-    const body = within(dialog).getByTestId("jmap-draft-preview-body");
-    expect(body.innerHTML).not.toContain("<script");
-    expect(body.innerHTML).not.toContain("onerror");
+    expect(message.innerHTML).not.toContain("<script");
+    expect(message.innerHTML).not.toContain("onerror");
 
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(within(dialog).getByTestId("jmap-draft-preview-delete"));
@@ -573,10 +775,12 @@ describe("MailPage", () => {
 
     const rows = await screen.findAllByTestId("mail-message-row");
     fireEvent.click(
-      within(rows[0]!).getByRole("checkbox", { name: "Select message" }),
+      within(rows[0]!).getByRole("checkbox", {
+        name: /^Select message from /,
+      }),
     );
     fireEvent.click(
-      within(rows[1]!).getByRole("checkbox", { name: "Select message" }),
+      within(rows[1]!).getByRole("checkbox", { name: /^Select message to / }),
     );
 
     await screen.findByTestId("mail-selection-bar");
@@ -681,6 +885,64 @@ describe("MailPage", () => {
     confirmSpy.mockRestore();
   });
 
+  it("keeps a folder created while the folder list is still loading", async () => {
+    let answer!: (rows: ReturnType<typeof mailbox>[]) => void;
+    api.fetchMailboxes.mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    renderMail();
+
+    fireEvent.change(await screen.findByTestId("mail-create-folder-input"), {
+      target: { value: "Projects" },
+    });
+    fireEvent.click(screen.getByTestId("mail-create-folder-button"));
+    await screen.findByRole("button", { name: "Projects" });
+
+    // The list was read before the folder existed.
+    await act(async () => answer([mailbox("older", "Older")]));
+
+    expect(screen.getByRole("button", { name: "Older" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Projects" })).toBeTruthy();
+  });
+
+  it("ignores the folder list of an inbox that is no longer open", async () => {
+    mockTwoInboxes();
+    let answerSupport!: (rows: ReturnType<typeof mailbox>[]) => void;
+    api.fetchMailboxes.mockImplementation((inbox: string) =>
+      inbox === sales
+        ? Promise.resolve([{ ...mailbox("deals", "Deals"), inbox: sales }])
+        : new Promise((resolve) => {
+            answerSupport = resolve;
+          }),
+    );
+    const router = renderMail();
+    await waitFor(() => expect(api.fetchMailboxes).toHaveBeenCalledTimes(1));
+
+    await act(() => router.navigate("/mail/sales%40e2e.test/inbox"));
+    await screen.findByRole("button", { name: "Deals" });
+    await act(async () => answerSupport([mailbox("older", "Older")]));
+
+    expect(screen.getByRole("button", { name: "Deals" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Older" })).toBeNull();
+  });
+
+  it("hides an inbox's folders as soon as another inbox opens", async () => {
+    mockTwoInboxes();
+    api.fetchMailboxes.mockImplementation((inbox: string) =>
+      inbox === sales
+        ? new Promise(() => {})
+        : Promise.resolve([mailbox("older", "Older")]),
+    );
+    const router = renderMail();
+    await screen.findByRole("button", { name: "Older" });
+
+    await act(() => router.navigate("/mail/sales%40e2e.test/inbox"));
+
+    expect(screen.queryByRole("button", { name: "Older" })).toBeNull();
+  });
+
   it("supports j/k navigation, Enter/o open, and u back", async () => {
     api.fetchMessages.mockResolvedValue({
       messages: [
@@ -709,6 +971,32 @@ describe("MailPage", () => {
     await waitFor(() =>
       expect(router.state.location.search).toContain("m=received%3Aone"),
     );
+  });
+
+  it("says who a row is from, that it is unread, and which one is open", async () => {
+    api.fetchMessages.mockResolvedValue({
+      messages: [
+        message("one", "First"),
+        message("two", "Second", { state: { seen: true } }),
+      ],
+      nextCursor: null,
+    });
+    renderMail();
+    const [first, second] = await screen.findAllByTestId("mail-message-row");
+    within(first!).getByRole("checkbox", {
+      name: "Select message from Person",
+    });
+    within(second!).getByRole("button", { name: "Second" });
+    const open = within(first!).getByRole("button", {
+      name: /^Unread, ?First$/,
+      current: false,
+    });
+
+    fireEvent.click(open);
+    await within(first!).findByRole("button", {
+      name: /First$/,
+      current: true,
+    });
   });
 
   it("uses x to toggle selection", async () => {

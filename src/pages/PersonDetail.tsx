@@ -1,10 +1,9 @@
 import { useState, useEffect, useMemo, useRef } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Link2, ListPlus, ShieldBan, X } from "lucide-react";
 import {
   fetchPersonEmails,
   markEmailRead,
-  markPeopleRead,
   deleteEmail,
   fetchPersonEnrollment,
   fetchStats,
@@ -17,6 +16,7 @@ import {
   type Person,
   type GroupedPerson,
   type Email,
+  type PersonEmailsResponse,
   type PersonEnrollmentInfo,
   type InboxDisplayMode,
   type ReassignPersonResult,
@@ -28,6 +28,9 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { messageDomId, readMessageHash } from "@/lib/message-link";
+import { markMessagesRead } from "@/lib/folder-actions";
+import { useTimeline } from "@/hooks/useTimeline";
+import OlderMessages from "@/components/OlderMessages";
 import EnrollSequenceModal from "@/components/EnrollSequenceModal";
 import PersonListMemberships from "@/components/PersonListMemberships";
 import ReassignPersonModal from "@/components/ReassignPersonModal";
@@ -41,8 +44,11 @@ import ThreadInboxSection, {
 import ChatInboxSection from "@/components/ChatInboxSection";
 import MarkAllReadButton from "@/components/MarkAllReadButton";
 import type { ComposePrefill } from "@/pages/ComposeModal";
+import { useSession } from "@/lib/auth-client";
 import { onEmailSent } from "@/lib/email-events";
+import { serverErrorMessage } from "@/lib/error-message";
 import { showToast } from "@/lib/toast";
+import { isUnfinishedBlock, showUnfinishedBlock } from "@/lib/unfinished-block";
 import { cn } from "@/lib/utils";
 import { useAgentContext } from "@/agent/AgentContext";
 import {
@@ -56,13 +62,15 @@ interface PersonDetailProps {
   person: GroupedPerson;
   onEmailRead: (personId: string) => void;
   onEmailDelete: (personId: string, wasUnread: boolean) => void;
+  /** Messages of these people were marked read: reload their rows' counts. */
+  onMessagesRead?: (personIds: string[]) => void;
   refreshKey?: number;
   /**
    * Called when the user clicks "open in full compose" inside a chat
    * thread — the chat section computes a prefill (from + to + cc +
    * subject) so the drawer opens with the reply context applied.
    */
-  onOpenCompose?: (prefill?: ComposePrefill) => void;
+  onOpenCompose?: (prefill?: ComposePrefill, contextKey?: string) => void;
   /**
    * Called after the sender (or their whole domain) is blocked. The parent
    * uses this to clear the current selection so the view falls back to
@@ -113,9 +121,12 @@ function inboxColor(seed: string) {
   return `var(--sm-av-${(h % 8) + 1}-fg)`;
 }
 
+function isUnread(email: Email): boolean {
+  return email.type === "received" && email.isRead === 0;
+}
+
 function unreadIn(group: ThreadInboxGroup): number {
-  return group.emails.filter((e) => e.type === "received" && e.isRead === 0)
-    .length;
+  return group.emails.filter(isUnread).length;
 }
 
 /** Strip the @domain — every inbox shares the same domain, so the tab
@@ -131,6 +142,7 @@ export default function PersonDetail({
   person,
   onEmailRead,
   onEmailDelete,
+  onMessagesRead,
   refreshKey,
   onOpenCompose,
   onBlock,
@@ -138,10 +150,28 @@ export default function PersonDetail({
   mailActions,
   onBack,
 }: PersonDetailProps) {
+  // Blocking acts on every inbox: admins only, as on the server.
+  const { data: session } = useSession();
+  const isAdmin = session?.user?.role === "admin";
   const navigate = useNavigate();
   const { publish: publishAgentContext, clear: clearAgentContext } =
     useAgentContext();
-  const [emails, setEmails] = useState<Email[]>([]);
+  const location = useLocation();
+  const linkedMessageId = readMessageHash(location.hash);
+  // The link stays in the address when another person is picked in the list.
+  const { personId: linkedPersonId } = useParams();
+  const {
+    emails,
+    setEmails,
+    hasOlder,
+    olderState,
+    loadFirst,
+    loadOlder,
+    reset,
+  } = useTimeline<PersonEmailsResponse>({
+    findId: linkedPersonId === person.id ? linkedMessageId : null,
+    onOlder: (pages) => pages.forEach(addInboxModes),
+  });
   const [loading, setLoading] = useState(true);
   const [enrollModalOpen, setEnrollModalOpen] = useState(false);
   const [enrollmentInfo, setEnrollmentInfo] =
@@ -173,6 +203,10 @@ export default function PersonDetail({
     const value =
       type === "email" ? email : email.slice(email.lastIndexOf("@") + 1);
     if (!value) return;
+    // The thread is now hidden. Clear the parent's selection so the view
+    // falls back to "no mail selected"; fall back to a route change when
+    // the component is used standalone.
+    const leave = () => (onBlock ? onBlock() : navigate("/"));
     try {
       await addBlock({ type, value });
       showToast({
@@ -184,45 +218,66 @@ export default function PersonDetail({
             : "Future mail from this address is dropped and its threads are hidden.",
         durationMs: 5000,
       });
-      // The thread is now hidden. Clear the parent's selection so the view
-      // falls back to "no mail selected"; fall back to a route change when
-      // the component is used standalone.
-      if (onBlock) onBlock();
-      else navigate("/");
-    } catch {
+      leave();
+    } catch (err) {
+      if (isUnfinishedBlock(err)) {
+        showUnfinishedBlock([value]);
+        leave();
+        return;
+      }
       // Most likely a self-block guard rejection; leave the user on the
-      // thread, but tell them the block didn't go through.
+      // thread, but tell them what the server said.
       showToast({
         kind: "error",
         message: "Couldn't block",
-        description:
-          type === "domain"
-            ? "This domain couldn't be blocked. It may be one of your own."
-            : "This address couldn't be blocked. It may be one of your own.",
+        description: serverErrorMessage(err) ?? "Try again.",
       });
     }
   }
 
-  // The person whose emails should be on screen. Responses for any other
-  // person (a slower request from before the user switched rows) are
-  // dropped, so a reply can never target the previous person's email.
+  // The person who should be on screen. `useTimeline` drops emails for any
+  // other person (a slower request from before the user switched rows), so a
+  // reply can never target the previous person's email.
   const currentPersonRef = useRef(person.id);
   currentPersonRef.current = person.id;
 
-  async function refetchEmails(useAllAddresses = allAddresses) {
+  // Opened from Trash: the messages to show are the trashed ones.
+  const trashed = person.trashedAt ? true : undefined;
+
+  function addInboxModes(page: PersonEmailsResponse) {
+    setInboxModeMap(
+      (prev) =>
+        new Map([
+          ...prev,
+          ...page.inboxes.map((i) => [i.email, i.displayMode] as const),
+        ]),
+    );
+  }
+
+  /** `replace`: other addresses are covered now, so nothing loaded stays. */
+  async function refetchEmails(
+    useAllAddresses = allAddresses,
+    opts?: { replace?: boolean },
+  ) {
     const forId = person.id;
-    const res = await fetchPersonEmails(forId, {
-      allAddresses: useAllAddresses,
-    });
+    // Asked late (a reply that went after an undo delay): someone else is open.
     if (currentPersonRef.current !== forId) return;
-    setEmails(res.emails);
-    setInboxModeMap(new Map(res.inboxes.map((i) => [i.email, i.displayMode])));
+    const res = await loadFirst(
+      (cursor) =>
+        fetchPersonEmails(forId, {
+          allAddresses: useAllAddresses,
+          cursor,
+          trashed,
+        }),
+      opts,
+    );
+    if (res) addInboxModes(res);
   }
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    setEmails([]);
+    reset();
     setReplyToEmailId(null);
     setExpandedOlder({});
     setActiveInbox(null);
@@ -237,14 +292,7 @@ export default function PersonDetail({
         setCustomer(identity.customer);
         const useAllAddresses = identity.customer !== null;
         setAllAddresses(useAllAddresses);
-        const res = await fetchPersonEmails(person.id, {
-          allAddresses: useAllAddresses,
-        });
-        if (cancelled) return;
-        setEmails(res.emails);
-        setInboxModeMap(
-          new Map(res.inboxes.map((i) => [i.email, i.displayMode])),
-        );
+        await refetchEmails(useAllAddresses, { replace: true });
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -253,7 +301,7 @@ export default function PersonDetail({
     return () => {
       cancelled = true;
     };
-  }, [person.id]);
+  }, [person.id, trashed]);
 
   useEffect(() => {
     if (refreshKey) refetchEmails();
@@ -309,7 +357,7 @@ export default function PersonDetail({
       setAllAddresses(true);
       setLinkOpen(false);
       setLinkQuery("");
-      await refetchEmails(true);
+      await refetchEmails(true, { replace: true });
     } catch (error) {
       setLinkError(
         error instanceof Error ? error.message : "Couldn't link addresses",
@@ -325,14 +373,14 @@ export default function PersonDetail({
     setCustomer(identity.customer);
     const useAllAddresses = identity.customer !== null;
     setAllAddresses(useAllAddresses);
-    await refetchEmails(useAllAddresses);
+    await refetchEmails(useAllAddresses, { replace: true });
   }
 
   async function handleAllAddressesChange(value: boolean) {
     setAllAddresses(value);
     setLoading(true);
     try {
-      await refetchEmails(value);
+      await refetchEmails(value, { replace: true });
     } finally {
       setLoading(false);
     }
@@ -354,21 +402,29 @@ export default function PersonDetail({
     onEmailRead(person.id);
   }
 
-  async function handleMarkInboxRead(inboxAddress: string) {
-    // Optimistic local update on the active inbox's emails.
-    setEmails((prev) =>
-      prev.map((e) =>
-        e.recipient === inboxAddress && e.type === "received" && e.isRead === 0
-          ? { ...e, isRead: 1 }
-          : e,
-      ),
-    );
-    try {
-      await markPeopleRead([person.id], inboxAddress);
-      onEmailRead(person.id);
-    } catch {
-      refetchEmails();
-    }
+  /** Marks the unread messages the button counts: the tab's loaded ones. */
+  async function handleMarkInboxRead(group: ThreadInboxGroup) {
+    const unread = group.emails.filter(isUnread);
+    const ids = unread.map((e) => e.id);
+    // With "All addresses" on, some belong to a linked person.
+    const personIds = [...new Set(unread.map((e) => e.personId ?? person.id))];
+    const setRead = (which: string[], isRead: number) => {
+      const set = new Set(which);
+      setEmails((prev) =>
+        prev.map((e) =>
+          e.type === "received" && set.has(e.id) ? { ...e, isRead } : e,
+        ),
+      );
+    };
+    setRead(ids, 1);
+    const { marked, error } = await markMessagesRead(personIds, ids);
+    if (marked < ids.length) setRead(ids.slice(marked), 0);
+    if (error)
+      showToast({
+        kind: "error",
+        message: error instanceof Error ? error.message : "Could not mark read",
+      });
+    onMessagesRead?.(personIds);
   }
 
   async function handleDelete(emailId: string) {
@@ -439,8 +495,6 @@ export default function PersonDetail({
   // older-messages drawer when needed (thread mode), and scroll/flash
   // the bubble. Fires once per (person, hash) pair so paging or
   // re-renders don't keep yanking the scroll position.
-  const location = useLocation();
-  const linkedMessageId = readMessageHash(location.hash);
   const linkedMessage = linkedMessageId
     ? emails.find((email) => email.id === linkedMessageId)
     : undefined;
@@ -573,18 +627,18 @@ export default function PersonDetail({
     <div className="flex h-full min-h-0 flex-col">
       {/* Person header — name, address and meta, actions on the right. */}
       <div className="shrink-0 border-b border-border bg-card px-4 py-3 sm:px-5">
-        <div className="flex items-start gap-3">
+        <div className="flex items-start gap-3 pointer-coarse:flex-wrap">
           {onBack && (
             <button
               type="button"
               onClick={onBack}
               aria-label="Back to list"
-              className="-ml-1.5 mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-text-secondary hover:bg-bg-muted hover:text-text-primary"
+              className="-ml-1.5 mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-text-secondary hover:bg-bg-muted hover:text-text-primary pointer-coarse:-my-0.5 pointer-coarse:size-11"
             >
               <ArrowLeft size={17} />
             </button>
           )}
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 pointer-coarse:basis-1/2">
             <h2 className="truncate text-[17px] font-semibold leading-snug tracking-[-0.015em] text-text-primary">
               {person.name || person.email}
             </h2>
@@ -604,7 +658,7 @@ export default function PersonDetail({
             <MailActionButtons
               state={mailState}
               handlers={mailActions}
-              className="-mr-1 shrink-0"
+              className="-mr-1 shrink-0 pointer-coarse:-my-2 pointer-coarse:ml-auto"
             />
           )}
         </div>
@@ -615,7 +669,7 @@ export default function PersonDetail({
             <MarkAllReadButton
               unreadCount={unreadIn(activeGroup)}
               scopeLabel={activeGroup.inbox}
-              onMarkAllRead={() => handleMarkInboxRead(activeGroup.inbox)}
+              onMarkAllRead={() => void handleMarkInboxRead(activeGroup)}
             />
           )}
           {enrollmentInfo?.enrollment ? (
@@ -633,27 +687,29 @@ export default function PersonDetail({
               Add to sequence
             </Button>
           )}
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                variant="outline"
-                size="sm"
-                aria-label="Block sender"
-                className="hover:text-destructive"
-              >
-                <ShieldBan />
-                Block
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start">
-              <DropdownMenuItem onClick={() => handleBlock("email")}>
-                Block {person.email}
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => handleBlock("domain")}>
-                Block entire domain
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          {isAdmin && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  aria-label="Block sender"
+                  className="hover:text-destructive"
+                >
+                  <ShieldBan />
+                  Block
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start">
+                <DropdownMenuItem onClick={() => handleBlock("email")}>
+                  Block {person.email}
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => handleBlock("domain")}>
+                  Block entire domain
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </div>
 
         <div
@@ -670,7 +726,7 @@ export default function PersonDetail({
           ).map((entry) => (
             <span
               key={entry.id}
-              className="inline-flex items-center gap-1 rounded-full bg-bg-muted px-2 py-1 text-[11px] text-text-secondary"
+              className="inline-flex max-w-full items-center gap-1 wrap-anywhere rounded-full bg-bg-muted px-2 py-1 text-[11px] text-text-secondary"
               title={entry.name ?? entry.email}
             >
               {entry.email}
@@ -730,7 +786,7 @@ export default function PersonDetail({
             {linkError && (
               <p
                 data-testid="link-address-error"
-                className="mt-1 px-2 py-1 text-[11px] text-rose-600"
+                className="mt-1 px-2 py-1 text-[11px] text-destructive"
               >
                 {linkError}
               </p>
@@ -785,6 +841,7 @@ export default function PersonDetail({
                 <button
                   key={group.inbox}
                   data-testid="inbox-tab"
+                  aria-pressed={isActive}
                   onClick={() => setActiveInbox(group.inbox)}
                   title={`${group.inbox} · ${mode} mode`}
                   style={{ scrollSnapAlign: "start" }}
@@ -839,12 +896,26 @@ export default function PersonDetail({
         {activeGroup ? (
           (() => {
             const mode = inboxModeMap.get(activeGroup.inbox) ?? "chat";
+            const older = hasOlder && (
+              <OlderMessages
+                state={olderState}
+                onLoad={() => {
+                  setExpandedOlder((prev) => ({
+                    ...prev,
+                    [activeGroup.inbox]: true,
+                  }));
+                  void loadOlder();
+                }}
+              />
+            );
             if (mode === "chat") {
               return (
                 <ChatInboxSection
                   key={activeGroup.inbox}
                   group={activeGroup}
                   personEmail={activePersonEmail}
+                  people={customer?.people ?? [person]}
+                  conversationKey={person.email}
                   internalDomains={internalDomains}
                   onOpenHtml={setHtmlPreviewEmail}
                   onMarkRead={handleMarkRead}
@@ -852,6 +923,7 @@ export default function PersonDetail({
                   onReassign={setReassignEmail}
                   onSent={refetchEmails}
                   onOpenCompose={onOpenCompose}
+                  older={older}
                 />
               );
             }
@@ -873,6 +945,7 @@ export default function PersonDetail({
                   onReply={setReplyToEmailId}
                   onDelete={handleDelete}
                   onReassign={setReassignEmail}
+                  older={older}
                 />
               </ThreadPaneScroller>
             );

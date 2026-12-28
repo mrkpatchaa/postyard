@@ -10,6 +10,7 @@ import {
   type BackupsOverview,
 } from "@/lib/api";
 import { formatBytes } from "@/lib/format-bytes";
+import { Button } from "@/components/ui/button";
 
 /** How often the list refreshes while a backup runs. */
 const POLL_MS = 5_000;
@@ -183,18 +184,19 @@ export default function DataBackups() {
             </p>
           )}
         </div>
-        <button
+        <Button
           type="button"
           onClick={onToggle}
           disabled={!overview || busy !== null}
-          className="shrink-0 rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background hover:bg-text-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
+          size="sm"
+          className="shrink-0"
         >
           {busy === "toggle"
             ? "Saving…"
             : settings?.enabled
               ? "Turn off"
               : "Turn on daily backups"}
-        </button>
+        </Button>
       </div>
 
       {overview && (

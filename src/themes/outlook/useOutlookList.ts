@@ -7,12 +7,15 @@ import {
   markPeopleRead,
   updateMailState,
   type GroupedItem,
+  type GroupedPerson,
   type MailCategory,
   type MailFolder,
   type MailStateUndoStep,
   type Stats,
 } from "@/lib/api";
 import { itemKey, itemRef } from "@/hooks/useMailList";
+import { useUnreadCount } from "@/hooks/useUnreadCount";
+import { markMessagesRead } from "@/lib/folder-actions";
 import { useRealtimeUpdates } from "@/hooks/useRealtimeUpdates";
 import { onInboxRefresh } from "@/lib/inbox-events";
 import { showToast } from "@/lib/toast";
@@ -66,6 +69,8 @@ function compareRows(sort: OutlookListQuery["sort"]) {
 }
 
 const PAGE = 50;
+/** After a page that failed: the end of the list in view asks again at once. */
+const RETRY_MS = 5_000;
 
 export function useOutlookList(query: OutlookListQuery, enabled = true) {
   const [items, setItems] = useState<GroupedItem[]>([]);
@@ -76,11 +81,22 @@ export function useOutlookList(query: OutlookListQuery, enabled = true) {
   const [error, setError] = useState<string | null>(null);
   const [stats, setStats] = useState<Stats | null>(null);
   const req = useRef(0);
+  const inFlight = useRef<Promise<void>>(Promise.resolve());
   const key = JSON.stringify(query);
   const queryRef = useRef(query);
   queryRef.current = query;
   const pagesRef = useRef(pages);
   pagesRef.current = pages;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  // Rows taken out since the last full load: the server's rows moved up by
+  // that many, or will once it has the change.
+  const gone = useRef(new Set<string>());
+  // Rows whose write has no answer yet, with the folder they leave: the server
+  // may still list them there.
+  const leaving = useRef(new Map<string, MailFolder>());
+  // The last page added nothing: do not ask again before a full load.
+  const [ended, setEnded] = useState(false);
 
   const [tabCounts, setTabCounts] = useState<TabCounts | null>(null);
 
@@ -118,12 +134,22 @@ export function useOutlookList(query: OutlookListQuery, enabled = true) {
     async (opts?: { silent?: boolean; reset?: boolean }) => {
       const id = ++req.current;
       const n = opts?.reset ? 1 : pagesRef.current;
+      const goneBefore = [...gone.current];
+      const leavingNow = () =>
+        [...leaving.current]
+          .filter(([, folder]) => folder === queryRef.current.folder)
+          .map(([k]) => k);
+      const leavingBefore = leavingNow();
+      let settle = () => {};
+      inFlight.current = new Promise<void>((r) => (settle = r));
       if (!opts?.silent) setLoading(true);
       try {
         const res = await Promise.all(
           Array.from({ length: n }, (_, i) => fetchPage(i + 1)),
         );
         if (id !== req.current) return;
+        const out = new Set([...leavingBefore, ...leavingNow()]);
+        let left = 0;
         const seen = new Set<string>();
         const rows: GroupedItem[] = [];
         for (const r of res)
@@ -131,20 +157,24 @@ export function useOutlookList(query: OutlookListQuery, enabled = true) {
             const k = itemKey(it);
             if (!seen.has(k)) {
               seen.add(k);
-              rows.push(it);
+              if (out.has(k)) left++;
+              else rows.push(it);
             }
           }
         const multi = (queryRef.current.categories?.length ?? 0) > 1;
         setItems(multi ? rows.sort(compareRows(queryRef.current.sort)) : rows);
-        setTotal(res[0]?.total ?? 0);
+        setTotal(Math.max(0, (res[0]?.total ?? 0) - left));
         if (res[0]?.tabCounts) setTabCounts(res[0].tabCounts);
         if (opts?.reset) setPages(1);
+        for (const k of goneBefore) if (!out.has(k)) gone.current.delete(k);
+        setEnded(false);
         setError(null);
       } catch (e) {
         if (id !== req.current) return;
         setError(e instanceof Error ? e.message : "Could not load mail");
       } finally {
         if (id === req.current) setLoading(false);
+        settle();
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
@@ -165,29 +195,50 @@ export function useOutlookList(query: OutlookListQuery, enabled = true) {
 
   useEffect(loadStats, [loadStats]);
 
-  const hasMore = items.length < total;
+  const hasMore = !ended && items.length < total;
   const loadMore = useCallback(async () => {
     if (loading || loadingMore || !hasMore) return;
-    const next = pagesRef.current + 1;
-    const id = req.current;
     setLoadingMore(true);
     try {
-      const res = await fetchPage(next);
+      // A refresh on its way loads the pages there were when it began.
+      await inFlight.current;
+      const id = req.current;
+      const next = pagesRef.current + 1;
+      // The first rows of the next page can have moved into the ones before.
+      const first = Math.max(1, next - Math.ceil(gone.current.size / PAGE));
+      const res = await Promise.all(
+        Array.from({ length: next - first + 1 }, (_, i) =>
+          fetchPage(first + i),
+        ),
+      );
       if (id !== req.current) return;
+      const seen = new Set([...itemsRef.current.map(itemKey), ...gone.current]);
+      const added: GroupedItem[] = [];
+      for (const row of res.flatMap((r) => r.data)) {
+        const k = itemKey(row);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        added.push(row);
+      }
+      if (added.length === 0) {
+        // Rows can have left the list somewhere else too: load what there is
+        // once more, then stop.
+        const again = load({ silent: true });
+        const last = req.current;
+        await again;
+        if (last === req.current) setEnded(true);
+        return;
+      }
       setItems((prev) => {
-        const seen = new Set(prev.map(itemKey));
-        const next = [
-          ...prev,
-          ...res.data.filter((r) => !seen.has(itemKey(r))),
-        ];
+        const all = [...prev, ...added];
         return (queryRef.current.categories?.length ?? 0) > 1
-          ? next.sort(compareRows(queryRef.current.sort))
-          : next;
+          ? all.sort(compareRows(queryRef.current.sort))
+          : all;
       });
-      setTotal(res.total);
+      setTotal(res[res.length - 1].total);
       setPages(next);
     } catch {
-      /* the sentinel retries on the next scroll */
+      await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
     } finally {
       setLoadingMore(false);
     }
@@ -202,10 +253,27 @@ export function useOutlookList(query: OutlookListQuery, enabled = true) {
   useRealtimeUpdates(refresh);
   useEffect(() => onInboxRefresh(refresh), [refresh]);
 
-  /** Patch rows in place (and optionally drop them from the view). */
+  /**
+   * Patch rows in place, or drop them from the view: `remove` is the write that
+   * takes them out, and a refresh before its answer does not bring them back.
+   */
   const patchLocal = useCallback(
-    (targets: GroupedItem[], patch: Partial<GroupedItem>, remove = false) => {
+    (
+      targets: GroupedItem[],
+      patch: Partial<GroupedItem>,
+      remove?: Promise<unknown> | false,
+    ) => {
       const keys = new Set(targets.map(itemKey));
+      if (remove) {
+        for (const k of keys) {
+          gone.current.add(k);
+          leaving.current.set(k, queryRef.current.folder);
+        }
+        const answered = () => {
+          for (const k of keys) leaving.current.delete(k);
+        };
+        remove.then(answered, answered);
+      }
       setItems((prev) => {
         const next = prev.map((it) =>
           keys.has(itemKey(it)) ? ({ ...it, ...patch } as GroupedItem) : it,
@@ -239,9 +307,10 @@ export function useOutlookList(query: OutlookListQuery, enabled = true) {
         local.snoozedUntil = patch.snoozedUntil;
       if (patch.trashed !== undefined)
         local.trashedAt = patch.trashed ? Math.floor(Date.now() / 1000) : null;
-      patchLocal(targets, local, remove);
+      const write = updateMailState(targets.map(itemRef), patch);
+      patchLocal(targets, local, remove && write);
       try {
-        return (await updateMailState(targets.map(itemRef), patch)).undo;
+        return (await write).undo;
       } catch (e) {
         showToast({
           kind: "error",
@@ -254,10 +323,15 @@ export function useOutlookList(query: OutlookListQuery, enabled = true) {
     [patchLocal, load],
   );
 
+  const { startCount, readStateChanged } = useUnreadCount(
+    query.folder,
+    query.recipient,
+  );
   const markRead = useCallback(
     async (targets: GroupedItem[]) => {
       const t = targets.filter((x) => x.unreadCount > 0);
       if (!t.length) return;
+      readStateChanged(t);
       patchLocal(t, { unreadCount: 0 });
       try {
         const people = t.filter((x) => x.type === "person").map((x) => x.id);
@@ -275,16 +349,45 @@ export function useOutlookList(query: OutlookListQuery, enabled = true) {
         void load({ silent: true });
       }
     },
-    [patchLocal, loadStats, load],
+    [patchLocal, loadStats, load, readStateChanged],
+  );
+
+  /**
+   * Mark only these messages of a person read: the ones the open conversation
+   * shows. The row then shows what is left, so its count is read again.
+   */
+  const markShown = useCallback(
+    async (item: GroupedPerson, emailIds: string[]) => {
+      if (!emailIds.length) return;
+      const count = startCount(item);
+      const { error: failed } = await markMessagesRead(
+        [item.id],
+        emailIds,
+        100,
+      );
+      if (failed)
+        showToast({
+          kind: "error",
+          message:
+            failed instanceof Error ? failed.message : "Could not mark read",
+        });
+      // A list load that began before the marking has the old count.
+      await inFlight.current;
+      const unreadCount = await count();
+      if (unreadCount !== null) patchLocal([item], { unreadCount });
+      loadStats();
+    },
+    [startCount, patchLocal, loadStats],
   );
 
   const deletePeople = useCallback(
     async (targets: GroupedItem[]) => {
       const people = targets.filter((t) => t.type === "person");
       if (!people.length) return;
-      patchLocal(people, {}, true);
+      const write = Promise.all(people.map((p) => deletePerson(p.id)));
+      patchLocal(people, {}, write);
       try {
-        await Promise.all(people.map((p) => deletePerson(p.id)));
+        await write;
         showToast({
           kind: "success",
           message:
@@ -319,6 +422,8 @@ export function useOutlookList(query: OutlookListQuery, enabled = true) {
     patchLocal,
     applyState,
     markRead,
+    markShown,
+    readStateChanged,
     deletePeople,
   };
 }

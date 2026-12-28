@@ -103,6 +103,84 @@ the audit log, once per person and channel.
 **Settings → Sending controls** lists today's counts, busiest first
 (`GET /api/admin/send-usage?day=YYYY-MM-DD`). Counts are kept for a week.
 
+## What Send checks in a new message
+
+**Send** and ⌘/Ctrl + Enter say what is missing and put the cursor there: a
+recipient, an address that does not look right (a CC address still being typed
+counts), a message (spaces alone do not
+count, an image does), or attachments over 25 MB. Without a subject, they ask
+first. Someone without an inbox cannot send. The server still checks every
+message itself.
+
+**Close** keeps the text as a draft and says "Draft saved." once the server has
+it. If only the browser tab could keep it, the message says that instead; if
+nothing could, the composer stays open. A new message that a link or a button
+filled in, and in which nobody wrote anything, leaves no draft; one that the
+assistant prepared does. In the Outlook layout, Escape, another conversation, a
+folder, a search and the links to other pages close a new message as **Close**
+does, and the browser's Back says where the text is. **Discard draft** deletes the draft, and keeps the text when
+the server could not do so.
+
+A quick message in a chat conversation where nothing was received yet goes on
+from the last message that went out: to its people
+([inboxes.md](inboxes.md#writing-again-before-an-answer)), as "Re: " and its
+subject.
+
+**Open in full compose** moves a chat reply, with its files, to the full
+editor. It is still a reply to the same message, so its **To** and subject are
+fixed there. From then on it is a draft: closing the editor leaves it in
+**Drafts**, and the conversation shows it as one line above the reply box, with
+**Open**.
+
+## Text that is not sent yet
+
+A failed send or a dropped connection does not lose what you wrote. In every
+layout:
+
+- What you type is saved as a draft on the server about a second and a half
+  after you stop typing, one save at a time, so the newest text is the one that
+  stays. Until the server confirms it, a copy is kept in the browser tab. It
+  comes back when you open that message or reply again, also after a reload,
+  and it wins over the draft on the server.
+- The chat quick reply keeps its text in the tab too, per conversation. It is
+  not saved as a server draft while you type.
+- If a send fails, the message opens again with everything you wrote. A quick
+  reply goes back in its box when the box is empty and still on screen.
+  Otherwise it is a draft, and a notice says so.
+- A quick reply that goes back in its box, after **Undo** or a failed send,
+  still answers the message it was written for, with the same recipients, also
+  when newer mail has arrived. The line above the box then says "Replying to an
+  earlier message from" and the sender. Text that was never sent answers the
+  newest message; that line always shows who the reply goes to and the subject.
+- Each text has a draft of its own, and no text takes the place of another. A
+  second message or reply gets a new draft, listed in **Drafts**. A send or a
+  discard deletes only the draft of its own text.
+- When the same draft is open in two tabs or on two devices, the second text to
+  be saved becomes a draft of its own, and a notice says so. Nothing is
+  overwritten. The same goes for a text whose draft was sent or discarded
+  somewhere else.
+- When the server accepts a message, it deletes the draft that it was written in
+  in the same step. A message that went out is never a draft in another tab,
+  also when the answer to the send was lost.
+- If the page is reloaded between Send and the answer, the message comes back
+  with "This message may have been sent. Check Sent before you send it again."
+  It keeps its [idempotency key](users-and-api-keys.md#retrying-a-send-safely),
+  so sending it again unchanged cannot send it twice, and a changed text is
+  refused the first time if the earlier one went out. Several messages that
+  were on their way are a draft each, with the same warning and a key each.
+  **Drafts** also lists what only this browser tab has.
+
+The copy belongs to the tab and to the signed-in user. It goes when the tab is
+closed or when you sign out there; other tabs do not see it. When you sign out,
+or another account signs in, in another tab, the copy stays: only you see it,
+once you sign in again in this tab. A message goes out, and a draft is saved or
+deleted, only while the person who wrote it is signed in: the server checks it
+with each request. A message that waits for **Undo** at that moment is not sent
+and is kept with the rest. Attachments are
+not in the copy: after a reload, add them again. When the browser blocks storage, or
+the text is too large for it (a big embedded image), there is no copy and only
+the server draft remains.
+
 ## API
 
 | Route                       | What it does                                                                                                                             |

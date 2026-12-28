@@ -1,25 +1,32 @@
 import { auditListMember } from "../lib/audit/crm-events";
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
-import { and, asc, desc, eq, gt, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { lists } from "../db/lists.schema";
 import { listMembers } from "../db/list-members.schema";
 import { contacts } from "../db/contacts.schema";
 import { asyncJobs } from "../db/async-jobs.schema";
 import { campaigns } from "../db/campaigns.schema";
+import {
+  afterCreatedCursor,
+  createdCursorOf,
+  parseCreatedCursor,
+} from "../lib/created-cursor";
 import { json200Response, json201Response } from "../lib/helpers";
 import {
   assertInboxAllowed,
   inboxFilter,
   type AllowedInboxes,
 } from "../lib/inbox-permissions";
-import { findOrCreateContact, sanitizeContactName } from "../lib/contacts";
+import { sanitizeContactName } from "../lib/contacts";
 import { csvRow } from "../lib/csv";
 import {
+  listFullCountOf,
   MAX_IMPORT_BYTES,
   sourceKey,
   type ListImportMessage,
 } from "../lib/list-import";
+import { addListMember, LIST_FULL_ERROR } from "../lib/list-members";
 import type { Variables } from "../variables";
 
 export const listsRouter = new OpenAPIHono<{
@@ -29,13 +36,6 @@ export const listsRouter = new OpenAPIHono<{
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
-
-/**
- * Hard cap per list. Bounds campaign fan-out to 100 coordinator pages of 100
- * recipients. Enforced on every path that can add a member, not just import —
- * a cap checked only at send time is a cap you discover too late.
- */
-export const MAX_LIST_MEMBERS = 10_000;
 
 // --- Schemas ---
 
@@ -179,20 +179,6 @@ async function memberCounts(db: Variables["db"], listId: string) {
   return counts;
 }
 
-/** Members that count against `MAX_LIST_MEMBERS` — everything not unsubscribed. */
-async function activeMemberCount(db: Variables["db"], listId: string) {
-  const rows = await db
-    .select({ n: sql<number>`count(*)` })
-    .from(listMembers)
-    .where(
-      and(
-        eq(listMembers.listId, listId),
-        sql`${listMembers.status} != 'unsubscribed'`,
-      ),
-    );
-  return Number(rows[0]?.n ?? 0);
-}
-
 function serializeList(row: typeof lists.$inferSelect) {
   return {
     id: row.id,
@@ -212,7 +198,7 @@ const listRoute = createRoute({
   path: "/",
   tags: ["Lists"],
   description:
-    "List subscriber lists, newest first. Archived lists are hidden unless `includeArchived=true`. Cursor is the `createdAt` of the last item returned.",
+    "List subscriber lists, newest first. Archived lists are hidden unless `includeArchived=true`. Cursor is the `nextCursor` of the previous page (`<createdAt>_<id>`).",
   request: {
     query: z.object({
       cursor: z.string().optional(),
@@ -220,7 +206,13 @@ const listRoute = createRoute({
       includeArchived: z.string().optional(),
     }),
   },
-  responses: { ...json200Response(ListsResponseSchema, "Lists") },
+  responses: {
+    ...json200Response(ListsResponseSchema, "Lists"),
+    400: {
+      description: "Malformed cursor",
+      content: { "application/json": { schema: ErrorSchema } },
+    },
+  },
 });
 
 listsRouter.openapi(listRoute, async (c) => {
@@ -230,7 +222,11 @@ listsRouter.openapi(listRoute, async (c) => {
   const limit = parseLimit(limitRaw);
 
   const conditions = [inboxFilter(allowed, lists.fromAddress)];
-  if (cursor) conditions.push(lt(lists.createdAt, Number.parseInt(cursor, 10)));
+  if (cursor) {
+    const after = parseCreatedCursor(cursor);
+    if (!after) return c.json({ error: "Invalid cursor" }, 400);
+    conditions.push(afterCreatedCursor(lists.createdAt, lists.id, after));
+  }
   if (includeArchived !== "true")
     conditions.push(sql`${lists.archivedAt} IS NULL`);
 
@@ -238,15 +234,18 @@ listsRouter.openapi(listRoute, async (c) => {
     .select()
     .from(lists)
     .where(and(...conditions.filter(Boolean)))
-    .orderBy(desc(lists.createdAt))
+    .orderBy(desc(lists.createdAt), desc(lists.id))
     .limit(limit + 1);
 
   const page = rows.slice(0, limit);
-  return c.json({
-    items: page.map(serializeList),
-    nextCursor:
-      rows.length > limit ? String(page[page.length - 1]!.createdAt) : null,
-  });
+  return c.json(
+    {
+      items: page.map(serializeList),
+      nextCursor:
+        rows.length > limit ? createdCursorOf(page[page.length - 1]!) : null,
+    },
+    200,
+  );
 });
 
 // --- POST / ---
@@ -552,7 +551,7 @@ const addMemberRoute = createRoute({
   path: "/{id}/members",
   tags: ["Lists"],
   description:
-    "Add a member directly (source `api`, subscribed at once). Creates a `contacts` row if needed — never a `people` row.",
+    "Add a member directly (source `api`, subscribed at once), or subscribe a former member again. Refused with `422` when the list has 10,000 subscribed members. Creates a `contacts` row if needed — never a `people` row.",
   request: {
     params: z.object({ id: z.string() }),
     body: {
@@ -589,114 +588,33 @@ listsRouter.openapi(addMemberRoute, async (c) => {
     return c.json({ error: "List is archived" }, 409);
   }
 
-  const ts = now();
-  const contact = await findOrCreateContact(
-    db,
-    body.email,
-    body.name ?? null,
-    ts,
-  );
-
-  const existing = await db
-    .select()
-    .from(listMembers)
-    .where(
-      and(eq(listMembers.listId, id), eq(listMembers.contactId, contact.id)),
-    )
-    .limit(1);
-
-  if (existing[0]) {
-    // Re-adding a previously unsubscribed member re-subscribes them; adding an
-    // already-subscribed member is a no-op. Either way this is idempotent
-    // rather than a 409, so a retried client request is harmless.
-    if (existing[0].status !== "subscribed") {
-      await db
-        .update(listMembers)
-        .set({
-          status: "subscribed",
-          subscribedAt: ts,
-          unsubscribedAt: null,
-          unsubscribeReason: null,
-        })
-        .where(eq(listMembers.id, existing[0].id));
-      await auditListMember(db, "added", {
-        listId: id,
-        listName: row.name,
-        memberId: existing[0].id,
-        email: existing[0].email,
-      });
-    }
-    const refreshed = await db
-      .select()
-      .from(listMembers)
-      .where(eq(listMembers.id, existing[0].id))
-      .limit(1);
-    const m = refreshed[0]!;
-    return c.json(
-      {
-        id: m.id,
-        listId: m.listId,
-        contactId: m.contactId,
-        email: m.email,
-        name: sanitizeContactName(body.name ?? null),
-        status: m.status,
-        source: m.source,
-        consentSource: m.consentSource,
-        consentAt: m.consentAt,
-        subscribedAt: m.subscribedAt,
-        unsubscribedAt: m.unsubscribedAt,
-        unsubscribeReason: m.unsubscribeReason ?? null,
-        createdAt: m.createdAt,
-      },
-      201,
-    );
-  }
-
-  if ((await activeMemberCount(db, id)) >= MAX_LIST_MEMBERS) {
-    return c.json(
-      { error: `List has reached the ${MAX_LIST_MEMBERS} member limit` },
-      422,
-    );
-  }
-
-  const member = {
-    id: nanoid(),
-    listId: id,
-    contactId: contact.id,
-    email: contact.email,
-    status: "subscribed" as const,
-    source: "api" as const,
-    consentSource: "api" as const,
-    consentAt: ts,
-    importJobId: null,
-    subscribedAt: ts,
-    unsubscribedAt: null,
-    unsubscribeReason: null,
-    createdAt: ts,
-  };
-  await db.insert(listMembers).values(member);
-  await auditListMember(db, "added", {
+  // Re-adding a former member subscribes them again; adding a subscribed
+  // member is a no-op. Either way this is idempotent rather than a 409, so a
+  // retried client request is harmless.
+  const result = await addListMember(db, {
     listId: id,
     listName: row.name,
-    memberId: member.id,
-    email: member.email,
+    email: body.email,
+    name: body.name ?? null,
+    resubscribe: true,
   });
-
+  if (result.error) return c.json({ error: LIST_FULL_ERROR }, 422);
+  const m = result.member!;
   return c.json(
     {
-      id: member.id,
-      listId: member.listId,
-      contactId: member.contactId,
-      email: member.email,
+      id: m.id,
+      listId: m.listId,
+      contactId: m.contactId,
+      email: m.email,
       name: sanitizeContactName(body.name ?? null),
-      status: member.status,
-      source: member.source,
-      consentSource: member.consentSource,
-      consentAt: member.consentAt,
-      subscribedAt: member.subscribedAt,
-      unsubscribedAt: member.unsubscribedAt,
-      unsubscribeReason: member.unsubscribeReason,
-      createdAt: member.createdAt,
+      status: m.status,
+      source: m.source,
+      consentSource: m.consentSource,
+      consentAt: m.consentAt,
+      subscribedAt: m.subscribedAt,
+      unsubscribedAt: m.unsubscribedAt,
+      unsubscribeReason: m.unsubscribeReason ?? null,
+      createdAt: m.createdAt,
     },
     201,
   );
@@ -890,6 +808,10 @@ const ImportJobSchema = z.object({
   processedRows: z.number(),
   importedCount: z.number(),
   skippedCount: z.number(),
+  listFullCount: z.number().openapi({
+    description:
+      "Rows left out because the list is full. They count in `skippedCount` too.",
+  }),
   errors: z.array(z.object({ row: z.number(), reason: z.string() })),
 });
 
@@ -980,6 +902,7 @@ function serializeJob(job: typeof asyncJobs.$inferSelect) {
     processedRows: job.processedRows,
     importedCount: job.importedCount,
     skippedCount: job.skippedCount,
+    listFullCount: listFullCountOf(job),
     errors: job.errorSummary
       ? (JSON.parse(job.errorSummary) as Array<{ row: number; reason: string }>)
       : [],

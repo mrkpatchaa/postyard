@@ -54,6 +54,11 @@ const SetupResponseSchema = z.object({
 
 const ErrorSchema = z.object({
   error: z.string(),
+  /**
+   * On a 403. `SETUP_CODE_INVALID`: the setup code was refused, setup is still
+   * open. `SETUP_CLOSED`: an account exists.
+   */
+  code: z.enum(["SETUP_CODE_INVALID", "SETUP_CLOSED"]).optional(),
 });
 
 async function countUsers(db: Variables["db"]): Promise<number> {
@@ -142,12 +147,24 @@ setupRouter.openapi(createRouteDef, async (c) => {
     throw err;
   }
   if (count > 0) {
-    return c.json({ error: "Setup has already been completed" }, 403);
+    return c.json(
+      {
+        error: "Setup has already been completed",
+        code: "SETUP_CLOSED" as const,
+      },
+      403,
+    );
   }
 
   const { name, email, password, code } = c.req.valid("json");
   if (!(await verifySetupCode(c.env, code))) {
-    return c.json({ error: "The setup code is missing or wrong." }, 403);
+    return c.json(
+      {
+        error: "The setup code is missing or wrong.",
+        code: "SETUP_CODE_INVALID" as const,
+      },
+      403,
+    );
   }
 
   const auth = createAuth(c.env);

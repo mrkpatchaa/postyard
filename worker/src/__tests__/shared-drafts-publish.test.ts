@@ -14,6 +14,8 @@ import { emails } from "../db/emails.schema";
 import { jmapDrafts } from "../db/jmap-drafts.schema";
 import { users } from "../db/auth.schema";
 import { resolveAllowedInboxes } from "../lib/inbox-permissions";
+import { getDraft } from "../lib/drafts";
+import { deleteSentDraft } from "../lib/idempotent-send-route";
 import { publicDraftEmailId } from "../jmap/public-ids";
 import { publishWebDraft } from "../jmap/web-drafts";
 import {
@@ -256,5 +258,24 @@ describe("shared drafts: publishing a web draft to JMAP", () => {
     const rows = await db.select().from(jmapDrafts);
     expect(rows).toHaveLength(1);
     expect(rows[0].id).toBe(await linkedId());
+  });
+
+  it("goes from the mail client when its message is sent, and stays when it was edited meanwhile", async () => {
+    const jmapDraft = (id: string) =>
+      getDb().select().from(jmapDrafts).where(eq(jmapDrafts.id, id));
+    const read = async () => (await getDraft(getDb(), authorId, "draft:one"))!;
+    const text = { fromAddress: INBOX, to: "alice@example.com" };
+
+    await save({ ...text, bodyText: "one" });
+    await publish();
+    const sent = await read();
+    await save({ ...text, bodyText: "one, edited" });
+    await deleteSentDraft(getDb(), env, sent);
+    expect((await read()).bodyText).toBe("one, edited");
+    expect(await jmapDraft(sent.jmapDraftId!)).toHaveLength(1);
+
+    await deleteSentDraft(getDb(), env, await read());
+    expect(await read()).toBeNull();
+    expect(await jmapDraft(sent.jmapDraftId!)).toHaveLength(0);
   });
 });

@@ -66,6 +66,10 @@ export type ListPersonEmailsOptions = {
   customerId?: string;
   page: number;
   limit: number;
+  /** Continue after an earlier answer's `nextCursor`; `page` is then ignored. */
+  cursor?: string;
+  /** The person's trashed messages, in place of the ones that are not. */
+  folder?: "trash";
   /**
    * Attach `deliveryProblems` and `followUpRecipients` to sent messages (the
    * web timeline).
@@ -76,6 +80,8 @@ export type ListPersonEmailsOptions = {
 export type ListPersonEmailsResult = {
   emails: PersonEmailRow[];
   inboxes: InboxMeta[];
+  /** Where the next (older) page starts; null when there is none. */
+  nextCursor: string | null;
 };
 
 export type ReceivedEmailDetail = Omit<
@@ -122,7 +128,7 @@ export async function listPersonEmails(
 ): Promise<ListPersonEmailsResult> {
   const { q, recipient, customerId, page, limit } = opts;
   const requested = Math.max(Math.floor(limit), 0);
-  if (requested === 0) return { emails: [], inboxes: [] };
+  if (requested === 0) return { emails: [], inboxes: [], nextCursor: null };
 
   const pageResult = await queryMessages(db, allowed, {
     personId: customerId ? undefined : personId,
@@ -130,13 +136,16 @@ export async function listPersonEmails(
     inboxes: recipient !== undefined ? [recipient] : undefined,
     search: q,
     searchMode: "subject",
-    offset: Math.max((page - 1) * requested, 0),
+    // `queryMessages` takes a cursor or an offset, never both.
+    ...(opts.cursor !== undefined
+      ? { cursor: opts.cursor }
+      : { offset: Math.max((page - 1) * requested, 0) }),
     limit: requested,
     withAttachmentCounts: true,
     withAttachments: true,
     withReplyTo: true,
     withDelivery: opts.withDelivery === true,
-    includeTrashed: false,
+    ...(opts.folder ? { folder: opts.folder } : { includeTrashed: false }),
     includeSpam: false,
   });
   await applyReplyGuard(db, pageResult.messages);
@@ -207,7 +216,7 @@ export async function listPersonEmails(
     };
   });
 
-  return { emails: result, inboxes };
+  return { emails: result, inboxes, nextCursor: pageResult.nextCursor };
 }
 
 /**

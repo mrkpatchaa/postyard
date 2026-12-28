@@ -16,8 +16,15 @@ authenticated side panel is the UI on top of that runtime.
 The agent button (a robot icon) in the header of every layout (default,
 Gmail-style and Outlook-style, see [Appearance](appearance.md)) opens a side
 panel from any authenticated page. The keyboard shortcut is **⌘J** on macOS and **Ctrl+J** on
-other platforms; pressing it again closes the panel. The open/closed preference
-is stored locally in the browser.
+other platforms; pressing it again closes the panel. From 1024 px wide the panel sits beside
+the page, and the open/closed preference is stored locally in the browser. On a
+narrower screen it lies over the page and starts closed after a reload. While it is open
+there, the page behind it cannot be used, also not from the keyboard; Escape or a press
+beside the panel closes it. It also closes when you go to another page, start a new
+message, open a draft from the chat, or make the screen narrower while a window is open.
+Closing it there only puts it out of sight: the
+session, the text you have not sent and an answer that is still being written are there
+when you open it again, until you reload.
 
 The panel lists the caller's agent sessions and supports creating, renaming,
 archiving/restoring, and deleting them. A session's transcript stays in its
@@ -206,10 +213,18 @@ Both the SDK's `onBeforeConnect` and `onBeforeRequest` hooks re-resolve the
 request's BetterAuth session or API key and reject an instance that does not
 belong to the caller.
 
+A socket that is already open is checked again at every message, before the chat
+library handles it: the chat must still exist and its owner must not be banned.
+If not, all sockets of the chat close with code `1008` and the transcript stays
+as it was. If the check itself fails, the socket closes with `1011` and the
+client connects again. Chats have no sub-agents: a request, a message or a turn
+on a `/sub/` path is refused before any user is looked up, and a socket still
+open on one closes when the chat wakes.
+
 The Durable Object does not trust lifecycle props for identity. At the start of
 every chat turn it matches `this.name` against the D1 session row, joins the
 owning user, and loads that user's current role. If the session row is gone, the
-turn returns 404. Every individual mail tool call then re-reads the user row
+turn returns 404 with nothing added to the transcript. Every individual mail tool call then re-reads the user row
 again before resolving `AllowedInboxes`, so a role or inbox-permission change
 takes effect between steps of the same model turn.
 
@@ -305,11 +320,13 @@ model to ask the user before doing more.
 
 Everything the agent changes is in the [audit log](audit-log.md) under
 `agent for <your email>`: an approved action that ran is `agent.action_executed`
-next to the change itself, and one you declined is `agent.action_denied`.
+next to the change itself, and one you declined is `agent.action_denied`, written
+as soon as you decline it, also while other actions wait for your answer.
 
 When the user presses **Deny**, the tool part ends as `output-denied` and the
 panel labels it **denied**; an `output-denied` part that carries a reason (an
-expired approval) keeps the **error** label and shows the reason. The agent's
+expired approval, or one refused by the [turn limit](#runtime-limits)) keeps the
+**error** label, shows the reason and offers **Retry**. The agent's
 instructions treat a denied result as the user declining, so it reports that it
 did not make the change rather than calling it a failure.
 
@@ -391,6 +408,40 @@ Each chat turn is capped at eight AI SDK steps. If the model calls a tool that
 does not exist, the runtime repairs that call to the read-only
 `get_playbook` tool so the model can recover against the actual tool
 surface rather than terminating the turn.
+
+A user may run 100 chat turns an hour, in all their chats together, in the
+browser and with an API key. A turn is a message, a Retry or the answer to an
+approval card; one that the runtime starts again after a restart counts again.
+Set [`AGENT_TURN_LIMIT_PER_HOUR`](configuration.md#wranglerjsonc) to raise,
+lower or turn off the limit. If the counter cannot be written, the turn runs.
+Local development and demo deploys are not limited.
+
+Past the limit the model is not called and no tool runs. The socket stays open
+and the turn ends with one frame that is both the error and the end of the turn:
+
+```json
+{
+  "type": "cf_agent_use_chat_response",
+  "id": "<request id>",
+  "error": true,
+  "done": true,
+  "body": "Too many messages to the mail agent. Try again in 40 minutes."
+}
+```
+
+The answer to an approval card gets the same frame, after
+`cf_agent_stream_resuming` and with `continuation: true`. A client that sends
+`cf_agent_stream_resume_ack` after it gets an empty closing frame
+(`"body": "", "done": true, "replay": true`): it does not take the error back.
+The web app shows the text with a Retry button in both cases. The approved
+action has not run, and its card is stored as `output-denied` with the text as
+its reason, so a reload and the user's other tabs show the refusal and Retry
+too. Retry removes the agent's last message, with the card that was answered:
+once a turn is allowed again, the agent starts that answer over and may ask for
+a new approval.
+
+Opening a connection with an API key counts with the calls to `/api/*`: see
+[Request limits](users-and-api-keys.md#request-limits).
 
 Agent-runtime dependencies are intentionally exact-pinned because the
 Cloudflare Agents and AI SDK APIs are moving quickly. See

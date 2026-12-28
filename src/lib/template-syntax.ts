@@ -117,3 +117,18 @@ export function renderPreview(
 ): string {
   return interpolate(template, variables as Parameters<typeof interpolate>[1]);
 }
+
+/**
+ * A rendered template without its hidden elements, for an editor. The preview
+ * line that mail clients show in their list is one: the editor drops the style
+ * that hides it, and it became the first sentence of the message.
+ */
+export function withoutHidden(html: string): string {
+  const { body } = new DOMParser().parseFromString(html, "text/html");
+  const hidden = [...body.querySelectorAll<HTMLElement>("[style]")].filter(
+    (el) => el.style.display === "none",
+  );
+  if (hidden.length === 0) return html;
+  for (const el of hidden) el.remove();
+  return body.innerHTML;
+}

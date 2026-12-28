@@ -6,7 +6,8 @@ import { useBranding } from "@/lib/branding";
 import { WordmarkLarge } from "@/components/Wordmark";
 
 /**
- * Copy shown for each scope on the authorization screen. Anything not listed
+ * Copy shown for each scope on the authorization screen: what its tools do
+ * (worker/src/mcp/server.ts), so change both together. Anything not listed
  * falls back to the raw scope string rather than being hidden — a user must
  * never approve a permission we failed to describe.
  */
@@ -15,9 +16,12 @@ const SCOPE_DESCRIPTIONS: Record<string, string> = {
   profile: "Read your name and profile details",
   email: "Read your email address",
   offline_access: "Stay connected when you are not using the app",
-  "email:read": "Read your mail, contacts, and templates",
-  "email:send": "Send mail and enroll contacts in sequences",
-  "email:manage": "Mark mail as read and delete mail",
+  "email:read":
+    "Read all mail in your inboxes: received, sent, archived, spam, trash and test mail. It gets the names of attachments, not the files. It also reads your contacts and the automation rules.",
+  "email:send":
+    "Send mail from your inboxes to anyone: new messages, replies and templates. It can also add people to sequences, and set the status of a support case when it replies.",
+  "email:manage":
+    "Mark mail as read or unread, star, snooze, archive or mark it as spam, move it to trash, and delete it for good. Most of these changes count for everyone who uses the inbox.",
 };
 
 /**
@@ -73,7 +77,21 @@ export default function ConsentPage() {
       const res = (await authClient.$fetch("/oauth2/consent", {
         method: "POST",
         body: { accept },
-      })) as { data?: { redirect?: boolean; url?: string } };
+      })) as {
+        data?: { redirect?: boolean; url?: string };
+        error?: { code?: string; message?: string } | null;
+      };
+
+      // The auth client answers with an error, it does not throw one.
+      if (res.error) {
+        setError(
+          res.error.code === "PASSKEY_REQUIRED"
+            ? `Your account needs a passkey first. Open ${brandName}, register one, then start again from the application you were connecting.`
+            : res.error.message || "Failed to process consent.",
+        );
+        setLoading(null);
+        return;
+      }
 
       if (res.data?.url) {
         window.location.href = res.data.url;
@@ -154,7 +172,14 @@ export default function ConsentPage() {
           </p>
         )}
 
-        <p className="font-label mb-2 text-text-tertiary">It will be able to</p>
+        <p className="mb-4 text-[13px] leading-relaxed text-text-secondary">
+          Every connected app sees your name, email address and role, and which
+          inboxes you can use.
+        </p>
+
+        <p className="font-label mb-2 text-text-tertiary">
+          It will also be able to
+        </p>
         <ul className="mb-4 space-y-2">
           {scopes.map((s) => {
             const elevated = ELEVATED_SCOPES.has(s);
@@ -223,7 +248,8 @@ export default function ConsentPage() {
         </div>
 
         <p className="mt-6 border-t border-border pt-4 text-center text-xs text-text-tertiary">
-          Only authorize applications you trust. You can revoke access later.
+          Only authorize applications you trust. An administrator can revoke
+          access later.
         </p>
       </div>
     </div>

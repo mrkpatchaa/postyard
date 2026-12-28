@@ -28,6 +28,8 @@ import {
   MenuSubContent,
   MenuSubTrigger,
 } from "./Menu";
+import { canArchiveRow } from "@/lib/archive-rows";
+import { useKeyHint } from "@/lib/default-layout-settings";
 import { SnoozeMenuItems } from "./Snooze";
 import {
   queueConversationCommand,
@@ -60,6 +62,7 @@ export default function RowMenu({
   mail: OutlookMail;
 }) {
   const ui = useMailUi();
+  const keyHint = useKeyHint();
   const single = items.length === 1 ? items[0] : null;
   const anyUnread = items.some((i) => i.unreadCount > 0);
   const allFlagged = items.every((i) => i.starred);
@@ -68,6 +71,7 @@ export default function RowMenu({
   // Sender overrides (Focused / Other) only apply to person rows.
   const anyPerson = items.some((i) => i.type === "person");
   const inTrash = mail.folder === "deleted";
+  const canArchive = items.some(canArchiveRow);
 
   const replyCmd = (cmd: ConversationCommand) => {
     if (!single) return;
@@ -134,13 +138,15 @@ export default function RowMenu({
           >
             Delete
           </MenuItem>
-          <MenuItem
-            icon={<Archive size={16} />}
-            onSelect={() => mail.ops.archive(items)}
-            shortcut="E"
-          >
-            Archive
-          </MenuItem>
+          {canArchive && (
+            <MenuItem
+              icon={<Archive size={16} />}
+              onSelect={() => mail.ops.archive(items)}
+              shortcut={keyHint("E")}
+            >
+              Archive
+            </MenuItem>
+          )}
         </>
       )}
       <MenuSub>
@@ -152,12 +158,14 @@ export default function RowMenu({
           >
             Inbox
           </MenuItem>
-          <MenuItem
-            icon={<Archive size={16} />}
-            onSelect={() => mail.ops.archive(items)}
-          >
-            Archive
-          </MenuItem>
+          {canArchive && (
+            <MenuItem
+              icon={<Archive size={16} />}
+              onSelect={() => mail.ops.archive(items)}
+            >
+              Archive
+            </MenuItem>
+          )}
           <MenuSeparator />
           <MenuItem
             icon={<FolderInput size={16} />}
@@ -174,11 +182,18 @@ export default function RowMenu({
           Flag
         </MenuSubTrigger>
         <MenuSubContent>
-          <MenuItem onSelect={() => flagAt("tomorrow")} shortcut="remind 8 AM">
-            Tomorrow
-          </MenuItem>
-          <MenuItem onSelect={() => flagAt("thisweek")}>This week</MenuItem>
-          <MenuItem onSelect={() => flagAt("nextweek")}>Next week</MenuItem>
+          {canArchive && (
+            <>
+              <MenuItem
+                onSelect={() => flagAt("tomorrow")}
+                shortcut="remind 8 AM"
+              >
+                Tomorrow
+              </MenuItem>
+              <MenuItem onSelect={() => flagAt("thisweek")}>This week</MenuItem>
+              <MenuItem onSelect={() => flagAt("nextweek")}>Next week</MenuItem>
+            </>
+          )}
           <MenuItem onSelect={() => mail.ops.flag(items, true)}>
             No date
           </MenuItem>
@@ -201,21 +216,23 @@ export default function RowMenu({
       <MenuItem
         icon={anyUnread ? <MailOpen size={16} /> : <Mail size={16} />}
         onSelect={() => mail.ops.toggleRead(items)}
-        shortcut={anyUnread ? "Q" : "U"}
+        shortcut={keyHint(anyUnread ? "Q" : "U")}
       >
         {anyUnread ? "Mark as read" : "Mark as unread"}
       </MenuItem>
-      <MenuSub>
-        <MenuSubTrigger icon={<Clock size={16} />}>Snooze</MenuSubTrigger>
-        <MenuSubContent>
-          <SnoozeMenuItems
-            onPick={(u) => mail.ops.snooze(items, u)}
-            onCustom={() => ui.requestSnooze(items)}
-          />
-        </MenuSubContent>
-      </MenuSub>
+      {canArchive && (
+        <MenuSub>
+          <MenuSubTrigger icon={<Clock size={16} />}>Snooze</MenuSubTrigger>
+          <MenuSubContent>
+            <SnoozeMenuItems
+              onPick={(u) => mail.ops.snooze(items, u)}
+              onCustom={() => ui.requestSnooze(items)}
+            />
+          </MenuSubContent>
+        </MenuSub>
+      )}
       <MenuSeparator />
-      {person && (
+      {person && mail.canBlock && (
         <MenuItem
           icon={<Ban size={16} />}
           onSelect={() => void mail.ops.block(person)}

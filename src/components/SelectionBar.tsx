@@ -16,6 +16,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { SnoozeItems } from "@/components/MailActions";
+import { useKeyHint } from "@/lib/default-layout-settings";
+import { withKey } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 
 interface SelectionBarProps {
@@ -32,6 +34,8 @@ interface SelectionBarProps {
   archiveLabel?: string;
   /** Bulk snooze until a unix-seconds time. */
   onSnooze?: (until: number | null) => void;
+  /** Set when archive and snooze apply to no selected row: why they are off. */
+  archiveOffReason?: string;
   /** Move to Trash (with Undo). */
   onTrash?: () => void;
   /** Restore from Trash. */
@@ -50,7 +54,7 @@ interface SelectionBarProps {
 }
 
 const btn =
-  "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50 data-[state=open]:bg-bg-muted [&_svg]:size-3.5";
+  "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 pointer-coarse:h-11 pointer-coarse:min-w-11 rounded-lg px-2.5 text-[13px] font-medium text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50 data-[state=open]:bg-bg-muted [&_svg]:size-3.5";
 
 /**
  * Bulk-action bar shown while rows are selected: mark read, archive,
@@ -66,6 +70,7 @@ export default function SelectionBar({
   onArchive,
   archiveLabel = "Archive",
   onSnooze,
+  archiveOffReason,
   onTrash,
   onRestore,
   onDeleteForever,
@@ -74,6 +79,7 @@ export default function SelectionBar({
   onSelectAllMatching,
   className,
 }: SelectionBarProps) {
+  const keyHint = useKeyHint();
   if (count === 0) return null;
   const shown = allMatching && matchingTotal ? matchingTotal : count;
   return (
@@ -121,7 +127,8 @@ export default function SelectionBar({
         <button
           type="button"
           onClick={onArchive}
-          disabled={busy}
+          disabled={busy || !!archiveOffReason}
+          title={archiveOffReason}
           className={btn}
         >
           {archiveLabel === "Archive" ? <Archive /> : <ArchiveRestore />}
@@ -132,7 +139,12 @@ export default function SelectionBar({
       {onSnooze && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <button type="button" disabled={busy} className={btn}>
+            <button
+              type="button"
+              disabled={busy || !!archiveOffReason}
+              title={archiveOffReason}
+              className={btn}
+            >
               <Clock />
               <span className="hidden sm:inline">Snooze</span>
             </button>
@@ -168,7 +180,7 @@ export default function SelectionBar({
           onClick={onTrash}
           disabled={busy}
           className={btn}
-          title="Move to Trash (#)"
+          title={withKey("Move to Trash", keyHint("#"))}
           data-testid="selection-trash"
         >
           <Trash2 />

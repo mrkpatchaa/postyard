@@ -37,13 +37,14 @@ import {
   type Mailbox,
   type Stats,
 } from "@/lib/api";
-import { sanitizeEmailHtml } from "@/lib/sanitize-html";
+import MailHtml from "@/components/MailHtml";
 import { showToast } from "@/lib/toast";
 import DeliveryBadge from "./DeliveryBadge";
 import DeliveryProblemBadge from "@/components/DeliveryProblemBadge";
 import InjectionChip from "@/components/InjectionChip";
 import CaseLabel from "@/components/cases/CaseLabel";
 import { useCaseInboxes } from "@/hooks/useCaseCounts";
+import { Button } from "@/components/ui/button";
 
 function addressLabel(
   address: { email: string; name?: string | null } | null,
@@ -220,7 +221,7 @@ export default function MailReadingPane({
   return (
     <>
       <section
-        className={`${visible ? "flex" : "hidden"} min-w-0 flex-1 flex-col bg-card md:flex`}
+        className={`${visible ? "flex" : "hidden"} min-w-0 flex-1 flex-col bg-card mail-wide:flex`}
       >
         {selectedRef ? (
           <>
@@ -228,7 +229,7 @@ export default function MailReadingPane({
               <button
                 type="button"
                 onClick={onBack}
-                className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-xs text-text-secondary hover:bg-bg-muted md:hidden"
+                className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-xs text-text-secondary hover:bg-bg-muted mail-wide:hidden"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 Back
@@ -240,7 +241,7 @@ export default function MailReadingPane({
                       type="button"
                       disabled={actionBusyRef === selectedMessage.ref}
                       onClick={() => setReplyOpen(true)}
-                      className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
+                      className="inline-flex items-center justify-center gap-1 pointer-coarse:min-h-11 pointer-coarse:min-w-11 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
                     >
                       <Reply className="h-3.5 w-3.5" />
                       Reply
@@ -251,7 +252,7 @@ export default function MailReadingPane({
                     disabled={actionBusyRef === selectedMessage.ref}
                     onClick={() => onToggleStar(selectedMessage)}
                     data-testid="mail-reading-star"
-                    className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
+                    className="inline-flex items-center justify-center gap-1 pointer-coarse:min-h-11 pointer-coarse:min-w-11 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
                   >
                     <Star
                       className={`h-3.5 w-3.5 ${
@@ -267,7 +268,7 @@ export default function MailReadingPane({
                         disabled={actionBusyRef === selectedMessage.ref}
                         onClick={() => onToggleArchive(selectedMessage)}
                         data-testid="mail-reading-archive"
-                        className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
+                        className="inline-flex items-center justify-center gap-1 pointer-coarse:min-h-11 pointer-coarse:min-w-11 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
                       >
                         <Archive className="h-3.5 w-3.5" />
                         {selectedMessage.state.archivedAt
@@ -278,7 +279,7 @@ export default function MailReadingPane({
                         type="button"
                         disabled={actionBusyRef === selectedMessage.ref}
                         onClick={() => onToggleSpam(selectedMessage)}
-                        className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
+                        className="inline-flex items-center justify-center gap-1 pointer-coarse:min-h-11 pointer-coarse:min-w-11 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
                       >
                         <ShieldAlert className="h-3.5 w-3.5" />
                         {selectedMessage.state.spamAt ? "Not spam" : "Spam"}
@@ -290,7 +291,7 @@ export default function MailReadingPane({
                     disabled={actionBusyRef === selectedMessage.ref}
                     onClick={() => onToggleTrash(selectedMessage)}
                     data-testid="mail-reading-trash"
-                    className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
+                    className="inline-flex items-center justify-center gap-1 pointer-coarse:min-h-11 pointer-coarse:min-w-11 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     {selectedMessage.state.trashedAt ? "Restore" : "Trash"}
@@ -311,7 +312,7 @@ export default function MailReadingPane({
                           type="button"
                           data-testid="mail-assign-menu"
                           disabled={actionBusyRef === selectedMessage.ref}
-                          className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
+                          className="inline-flex items-center justify-center gap-1 pointer-coarse:min-h-11 pointer-coarse:min-w-11 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
                         >
                           <UserRoundCheck className="h-3.5 w-3.5" />
                           Assign
@@ -346,7 +347,7 @@ export default function MailReadingPane({
                         <button
                           type="button"
                           disabled={actionBusyRef === selectedMessage.ref}
-                          className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
+                          className="inline-flex items-center justify-center gap-1 pointer-coarse:min-h-11 pointer-coarse:min-w-11 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
                         >
                           <Folder className="h-3.5 w-3.5" />
                           Folder
@@ -392,7 +393,7 @@ export default function MailReadingPane({
                     href={messageEmlUrl(selectedMessage.ref)}
                     download
                     data-testid="mail-download-eml"
-                    className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary"
+                    className="inline-flex items-center justify-center gap-1 pointer-coarse:min-h-11 pointer-coarse:min-w-11 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary"
                   >
                     <Download className="h-3.5 w-3.5" />
                     Download (.eml)
@@ -402,7 +403,7 @@ export default function MailReadingPane({
                     <button
                       type="button"
                       onClick={() => onOpenCustomer(selectedMessage)}
-                      className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary"
+                      className="inline-flex items-center justify-center gap-1 pointer-coarse:min-h-11 pointer-coarse:min-w-11 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary"
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
                       Open customer
@@ -427,17 +428,17 @@ export default function MailReadingPane({
                         className="mt-1 block rounded-[6px] border border-border bg-card px-2 py-1.5 text-xs text-text-primary outline-none focus:border-text-tertiary"
                       />
                     </label>
-                    <button
+                    <Button
                       type="button"
                       onClick={() => submitCustomSnooze(selectedMessage)}
-                      className="rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background"
+                      size="sm"
                     >
                       Snooze
-                    </button>
+                    </Button>
                     <button
                       type="button"
                       onClick={() => setCustomSnoozeOpen(false)}
-                      className="rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted"
+                      className="pointer-coarse:min-h-11 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted"
                     >
                       Cancel
                     </button>
@@ -447,7 +448,7 @@ export default function MailReadingPane({
                 <article data-testid="mail-reading-pane" className="p-5 md:p-7">
                   <div className="border-b border-border pb-5">
                     <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0">
+                      <div className="min-w-0 wrap-anywhere">
                         <h2 className="text-lg font-semibold text-text-primary">
                           {selectedMessage.subject || "(no subject)"}
                         </h2>
@@ -588,11 +589,9 @@ export default function MailReadingPane({
 
                   <div className="py-6">
                     {selectedMessage.bodyHtml ? (
-                      <div
-                        className="prose prose-sm max-w-none break-words text-text-primary"
-                        dangerouslySetInnerHTML={{
-                          __html: sanitizeEmailHtml(selectedMessage.bodyHtml),
-                        }}
+                      <MailHtml
+                        className="break-words text-text-primary"
+                        html={selectedMessage.bodyHtml}
                       />
                     ) : (
                       <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-6 text-text-primary">

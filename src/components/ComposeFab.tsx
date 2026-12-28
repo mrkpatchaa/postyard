@@ -6,7 +6,8 @@ interface ComposeFabProps {
 
 /**
  * Mobile-only floating action button for Compose.
- * Hidden on sm+ where the header has an inline Compose button.
+ * Hidden on sm+ where the header has an inline Compose button. Only over the
+ * mail lists (DashboardLayout), which leave room for it (`fab-room`).
  * Sits bottom-right with safe-area-aware spacing so it clears the
  * iOS home indicator and footer.
  */

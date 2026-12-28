@@ -1,5 +1,6 @@
 // e2e/specs/templates.spec.ts
-// Covers: template CRUD + iframe preview rendering.
+// Covers: template CRUD + iframe preview rendering + the reply composer's
+// template preview.
 //
 // Preview mechanics: TemplateEditorPage uses a Code/Split/Preview view
 // toggle that defaults to split-pane. Left pane = HTML Source
@@ -16,8 +17,9 @@
 
 import { test, expect } from "../fixtures/test";
 import { truncateAndReseed } from "../support/reset-db";
-import { BASE_URL } from "../support/login";
+import { BASE_URL, MEMBER, loginViaApi } from "../support/login";
 import { TEST_IDS } from "../support/selectors";
+import { createTemplate } from "../support/seed";
 
 test.describe.serial("templates CRUD", () => {
   test.beforeAll(() => {
@@ -170,5 +172,191 @@ test.describe.serial("templates CRUD", () => {
     // Confirm via API: template should be gone (404)
     const checkRes = await api.get(`${BASE_URL}/api/email-templates/${slug}`);
     expect(checkRes.status()).toBe(404);
+  });
+
+  // ── 4. Reply composer preview — a template's HTML must not run ───────────
+
+  test("reply composer preview keeps a template's HTML away from the composer", async ({
+    page,
+    api,
+    uniqueName,
+  }) => {
+    const suffix = uniqueName("preview");
+    const slug = `preview-${suffix.replace(/[^a-z0-9]/g, "").slice(0, 20)}`;
+    await createTemplate(api, {
+      slug,
+      name: `Preview Tpl ${suffix}`,
+      subject: "Preview subject",
+      bodyHtml:
+        '<p>Preview marker</p><img src="data:image/png;base64,AA" onerror="window.__templateRan = true">' +
+        `<style>[data-testid="${TEST_IDS.replySendButton}"] { display: none !important }</style>` +
+        '<form action="https://example.com" style="position:fixed;inset:0;z-index:99999"><button>Send reply</button></form>',
+    });
+
+    await page.goto("/");
+    await page.getByText("Alice Anderson").click();
+    await page
+      .locator(`[data-testid="inbox-tab"]`, { hasText: "marketing" })
+      .click();
+    const emailContainer = page.getByTestId(TEST_IDS.threadMessage).last();
+    await emailContainer.hover();
+    await emailContainer.getByRole("button", { name: "Reply" }).click();
+
+    const composer = page.getByTestId(TEST_IDS.replyComposer);
+    await composer
+      .getByRole("button", { name: "Template", exact: true })
+      .click();
+    await composer
+      .locator("select", { hasText: "Select a template…" })
+      .selectOption(slug);
+
+    const frame = composer.getByTestId(TEST_IDS.replyTemplatePreview);
+    const send = composer.getByTestId(TEST_IDS.replySendButton);
+    await expect(frame).toBeVisible();
+    await expect(send).toBeVisible();
+    await expect(frame).toHaveAttribute("sandbox", "");
+    const preview = frame.contentFrame();
+    await expect(preview.getByText("Preview marker")).toBeVisible();
+
+    // The image is broken on purpose: once it has settled, an onerror
+    // handler left in the page would have run.
+    const image = preview.locator("img");
+    await expect
+      .poll(() =>
+        image.evaluate((el: HTMLImageElement) => ({
+          complete: el.complete,
+          naturalWidth: el.naturalWidth,
+        })),
+      )
+      .toEqual({ complete: true, naturalWidth: 0 });
+    expect(
+      await page.evaluate(
+        () => (window as { __templateRan?: boolean }).__templateRan,
+      ),
+      "window.__templateRan",
+    ).toBeUndefined();
+    await expect(image).not.toHaveAttribute("onerror");
+
+    // The template's form covers nothing outside the frame: a real click
+    // reaches the composer's own button.
+    const [response] = await Promise.all([
+      page.waitForResponse((r) => r.url().includes("/api/send/reply/")),
+      send.click(),
+    ]);
+    expect(response.ok()).toBe(true);
+    expect(response.request().postData()).toContain(`"templateSlug":"${slug}"`);
+    await expect(composer).toBeHidden();
+  });
+
+  test("sending a template keeps the reply typed by hand", async ({
+    page,
+    api,
+    uniqueName,
+  }) => {
+    const slug = `keep-${uniqueName("k").replace(/[^a-z0-9]/g, "")}`.slice(
+      0,
+      30,
+    );
+    await createTemplate(api, {
+      slug,
+      name: `Keep Tpl ${slug}`,
+      subject: "Keep subject",
+      bodyHtml: "<p>From the template</p>",
+    });
+    const composer = page.getByTestId(TEST_IDS.replyComposer);
+    const openReply = async (older = false) => {
+      await page.goto("/");
+      await page.getByText("Bob Brown").click();
+      await page
+        .locator(`[data-testid="inbox-tab"]`, { hasText: "marketing" })
+        .click();
+      if (older)
+        await page.getByRole("button", { name: /previous messages/ }).click();
+      const message = page
+        .getByTestId(TEST_IDS.threadMessage)
+        .filter({ hasText: "Re: Your trial is ending" })
+        .first();
+      await message.hover();
+      await message.getByRole("button", { name: "Reply" }).click();
+    };
+
+    await openReply();
+    const saved = page.waitForResponse(
+      (r) => r.url().includes("/api/drafts") && r.request().method() === "PUT",
+    );
+    await composer.locator(".ProseMirror").click();
+    await page.keyboard.type("Half a reply by hand");
+    await saved;
+    await composer
+      .getByRole("button", { name: "Template", exact: true })
+      .click();
+    await composer
+      .locator("select", { hasText: "Select a template…" })
+      .selectOption(slug);
+    const [sent] = await Promise.all([
+      page.waitForResponse((r) => r.url().includes("/api/send/reply/")),
+      composer.getByTestId(TEST_IDS.replySendButton).click(),
+    ]);
+    expect(sent.ok()).toBe(true);
+    expect(sent.request().postData()).not.toContain('"draft"');
+
+    // openReply loads the page again. The template is now the newest message.
+    await openReply(true);
+    await expect(composer.locator(".ProseMirror")).toHaveText(
+      "Half a reply by hand",
+    );
+  });
+
+  // ── 5. A member creates a template for their inbox ───────────────────────
+
+  test("member creates a template for their inbox", async ({
+    api,
+    browser,
+    uniqueName,
+  }) => {
+    const slug = uniqueName("mbr").slice(0, 40);
+    const tplName = `Member ${slug}`;
+
+    const usersRes = await api.get("/api/admin/users");
+    const users = (await usersRes.json()) as { id: string; email: string }[];
+    const member = users.find((u) => u.email === MEMBER.email);
+    const assignRes = await api.put(
+      "/api/admin/inboxes/support@e2e.test/assignments",
+      { data: { userIds: [member!.id] } },
+    );
+    expect(assignRes.ok()).toBeTruthy();
+
+    const ctx = await browser.newContext({
+      baseURL: BASE_URL,
+      storageState: { cookies: [], origins: [] },
+    });
+    try {
+      await loginViaApi(ctx.request, MEMBER.email, MEMBER.password);
+      const page = await ctx.newPage();
+      await page.goto("/templates");
+      await page.getByRole("button", { name: "New template" }).click();
+      await expect(page.getByLabel("Inbox")).toHaveValue("support@e2e.test");
+
+      await page.getByPlaceholder("Welcome email").fill(tplName);
+      await page.getByPlaceholder("welcome-email").fill(slug);
+      await page.getByPlaceholder("Welcome, {{name}}!").fill("Hello");
+      await page.locator(".cm-content").click();
+      await page.keyboard.type("<p>Hello</p>");
+      await page.getByRole("button", { name: "Create template" }).click();
+
+      await expect(page).toHaveURL(/\/templates$/);
+      await expect(
+        page.locator(
+          `[data-testid="${TEST_IDS.templateRow}"][data-template-slug="${slug}"]`,
+        ),
+      ).toBeVisible();
+      const saved = await ctx.request.get(`/api/email-templates/${slug}`);
+      expect(await saved.json()).toMatchObject({
+        name: tplName,
+        fromAddress: "support@e2e.test",
+      });
+    } finally {
+      await ctx.close();
+    }
   });
 });

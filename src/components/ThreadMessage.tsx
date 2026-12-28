@@ -1,5 +1,5 @@
 import { Send, Inbox as InboxIcon, AlertTriangle, Clock } from "lucide-react";
-import { sanitizeEmailHtml } from "@/lib/sanitize-html";
+import MailHtml from "@/components/MailHtml";
 import type { Email } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import DeliveryBadge from "@/components/mail/DeliveryBadge";
@@ -108,11 +108,10 @@ export default function ThreadMessage({
         </span>
       </div>
       {email.bodyHtml ? (
-        <div
-          className="email-surface max-w-none overflow-x-auto rounded-lg px-3 py-2.5 text-[13px] leading-relaxed [&_img]:max-w-full [&_p]:my-1.5"
-          dangerouslySetInnerHTML={{
-            __html: sanitizeEmailHtml(email.bodyHtml),
-          }}
+        <MailHtml
+          look="thread"
+          className="email-surface max-w-none rounded-lg px-3 py-2.5 text-[13px] leading-relaxed"
+          html={email.bodyHtml}
         />
       ) : (
         <pre className="whitespace-pre-wrap break-words font-sans text-[13px] leading-relaxed text-text-secondary">

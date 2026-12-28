@@ -57,7 +57,7 @@ function excerpt(body: string | null, max = 200): string | null {
  *
  * This is the compatibility wrapper behind GET /api/emails/search and MCP.
  * Received messages reuse the existing emails_fts index; sent messages use
- * LIKE on subject/body. queryMessages owns the union, permission scoping and
+ * `containsText` on subject/body. queryMessages owns the union, permission scoping and
  * deterministic cross-source ordering.
  */
 export async function searchEmails(

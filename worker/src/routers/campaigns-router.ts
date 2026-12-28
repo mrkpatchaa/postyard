@@ -1,10 +1,10 @@
 import { AUDIT_ACTIONS } from "../lib/audit/events";
 import { recordAudit } from "../lib/audit/record";
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
-import { and, desc, eq, gte, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lt, notExists, sql } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { asyncJobs } from "../db/async-jobs.schema";
-import { campaigns } from "../db/campaigns.schema";
+import { campaigns, type Campaign } from "../db/campaigns.schema";
 import { campaignRecipients } from "../db/campaign-recipients.schema";
 import { campaignEvents } from "../db/campaign-events.schema";
 import { campaignLinks } from "../db/campaign-links.schema";
@@ -15,10 +15,14 @@ import {
   resolveCreateBody,
   resolveUpdateBody,
 } from "../lib/template-body";
-import { listMembers } from "../db/list-members.schema";
 import { lists } from "../db/lists.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import { deliveryEvents } from "../db/delivery-events.schema";
+import {
+  afterCreatedCursor,
+  createdCursorOf,
+  parseCreatedCursor,
+} from "../lib/created-cursor";
 import { json200Response, json201Response } from "../lib/helpers";
 import {
   assertInboxAllowed,
@@ -28,17 +32,21 @@ import {
 } from "../lib/inbox-permissions";
 import {
   buildV2UnsubscribeUrl,
+  checkCampaignCompletion,
+  recipientIsInOutbox,
   snapshotCampaign,
   type CampaignFanOutMessage,
   type CampaignSendMessage,
 } from "../lib/campaign-sender";
 import { resolveMarkersToDestinations } from "../lib/campaign-tracking";
 import { canPerform, type CampaignAction } from "../lib/campaign-states";
+import { deleteCampaign, updateCampaign } from "../lib/campaign-write";
 import { createEmailSender } from "../lib/email-sender";
+import { settleStoppedCampaignMail } from "../lib/outbox";
 import { formatFromAddress } from "../lib/format-from-address";
 import { interpolate } from "../lib/interpolate";
 import { sendWithSuppressionCheck } from "../lib/send";
-import { MAX_LIST_MEMBERS } from "./lists-router";
+import { activeMemberCount, MAX_LIST_MEMBERS } from "../lib/list-members";
 import type { Variables } from "../variables";
 
 export const campaignsRouter = new OpenAPIHono<{
@@ -90,7 +98,11 @@ const StatsSchema = z.object({
   complaints: z.number(),
 });
 
-const CampaignDetailSchema = CampaignSchema.extend({ stats: StatsSchema });
+const CampaignDetailSchema = CampaignSchema.extend({
+  stats: StatsSchema,
+  /** Whether DELETE would accept it now. */
+  canDelete: z.boolean(),
+});
 
 /**
  * `templateSlug` is optional and means "seed this campaign's content from that
@@ -169,6 +181,51 @@ function transitionError(action: CampaignAction, status: string) {
 }
 
 /**
+ * Why a campaign write found nothing: the campaign is no longer what this
+ * request read. Answers from what it is now, by the rules of a first request
+ * (403 when its inbox is not the caller's).
+ */
+async function changedMeanwhile(
+  db: Variables["db"],
+  allowed: AllowedInboxes,
+  action: CampaignAction,
+  id: string,
+): Promise<{ status: 404 | 409; error: string }> {
+  const campaign = await loadForCaller(db, allowed, id);
+  if (!campaign) return { status: 404, error: "Campaign not found" };
+  return {
+    status: 409,
+    error: canPerform(action, campaign.status)
+      ? "This campaign was changed in the meantime. Reload the page and try again."
+      : transitionError(action, campaign.status).error,
+  };
+}
+
+/** No recipient row: nothing was prepared or sent. For a campaigns query. */
+function withoutRecipients(db: Variables["db"]) {
+  return notExists(
+    db
+      .select({ one: sql`1` })
+      .from(campaignRecipients)
+      .where(eq(campaignRecipients.campaignId, campaigns.id)),
+  );
+}
+
+/** What DELETE checks in its own statement, for the page to offer it. */
+async function canDelete(
+  db: Variables["db"],
+  campaign: Campaign,
+): Promise<boolean> {
+  if (!canPerform("delete", campaign.status)) return false;
+  if (campaign.status !== "cancelled") return true;
+  const rows = await db
+    .select({ id: campaigns.id })
+    .from(campaigns)
+    .where(and(eq(campaigns.id, campaign.id), withoutRecipients(db)));
+  return rows.length > 0;
+}
+
+/**
  * Live-computed stats.
  *
  * Read from the ledgers rather than the cached `stats*` columns, which are
@@ -238,7 +295,8 @@ const listRoute = createRoute({
   method: "get",
   path: "/",
   tags: ["Campaigns"],
-  description: "List campaigns, newest first.",
+  description:
+    "List campaigns, newest first. Cursor is the `nextCursor` of the previous page (`<createdAt>_<id>`).",
   request: {
     query: z.object({
       cursor: z.string().optional(),
@@ -253,6 +311,10 @@ const listRoute = createRoute({
       }),
       "Campaigns",
     ),
+    400: {
+      description: "Malformed cursor",
+      content: { "application/json": { schema: ErrorSchema } },
+    },
   },
 });
 
@@ -267,22 +329,29 @@ campaignsRouter.openapi(listRoute, async (c) => {
 
   const conditions = [inboxFilter(allowed, campaigns.fromAddress)];
   if (cursor) {
-    conditions.push(lt(campaigns.createdAt, Number.parseInt(cursor, 10)));
+    const after = parseCreatedCursor(cursor);
+    if (!after) return c.json({ error: "Invalid cursor" }, 400);
+    conditions.push(
+      afterCreatedCursor(campaigns.createdAt, campaigns.id, after),
+    );
   }
 
   const rows = await db
     .select()
     .from(campaigns)
     .where(and(...conditions.filter(Boolean)))
-    .orderBy(desc(campaigns.createdAt))
+    .orderBy(desc(campaigns.createdAt), desc(campaigns.id))
     .limit(limit + 1);
 
   const page = rows.slice(0, limit);
-  return c.json({
-    items: page.map(serialize),
-    nextCursor:
-      rows.length > limit ? String(page[page.length - 1]!.createdAt) : null,
-  });
+  return c.json(
+    {
+      items: page.map(serialize),
+      nextCursor:
+        rows.length > limit ? createdCursorOf(page[page.length - 1]!) : null,
+    },
+    200,
+  );
 });
 
 // --- POST / ---
@@ -413,6 +482,7 @@ campaignsRouter.openapi(getRoute, async (c) => {
   return c.json({
     ...serialize(campaign),
     stats: await liveStats(db, campaign),
+    canDelete: await canDelete(db, campaign),
   });
 });
 
@@ -492,13 +562,17 @@ campaignsRouter.openapi(updateRoute, async (c) => {
     patch.fromAddress = fromAddress;
   }
 
-  await db.update(campaigns).set(patch).where(eq(campaigns.id, id));
-  const updated = await db
-    .select()
-    .from(campaigns)
-    .where(eq(campaigns.id, id))
-    .limit(1);
-  return c.json(serialize(updated[0]!));
+  const [updated] = await updateCampaign(db, campaign, patch);
+  if (!updated) {
+    const { status, error } = await changedMeanwhile(
+      db,
+      c.get("allowedInboxes")!,
+      "edit",
+      id,
+    );
+    return c.json({ error }, status);
+  }
+  return c.json(serialize(updated));
 });
 
 // --- DELETE /:id ---
@@ -508,7 +582,7 @@ const deleteRoute = createRoute({
   path: "/{id}",
   tags: ["Campaigns"],
   description:
-    "Delete a draft. A campaign that has sent anything is never deleted — its recipient ledger is the record of who received what.",
+    "Delete a draft, or a cancelled campaign that has no recipients. A campaign that has prepared or sent mail is never deleted — its recipient ledger is the record of who received what.",
   request: { params: z.object({ id: z.string() }) },
   responses: {
     ...json200Response(z.object({ deleted: z.literal(true) }), "Deleted"),
@@ -517,7 +591,8 @@ const deleteRoute = createRoute({
       content: { "application/json": { schema: ErrorSchema } },
     },
     409: {
-      description: "Not deletable in this state",
+      description:
+        "Not deletable in this state, or a cancelled campaign that has recipients",
       content: { "application/json": { schema: ErrorSchema } },
     },
   },
@@ -531,8 +606,31 @@ campaignsRouter.openapi(deleteRoute, async (c) => {
   if (!canPerform("delete", campaign.status)) {
     return c.json(transitionError("delete", campaign.status), 409);
   }
-  await db.delete(campaigns).where(eq(campaigns.id, id));
-  return c.json({ deleted: true as const });
+  const [deleted] = await deleteCampaign(
+    db,
+    campaign,
+    campaign.status === "cancelled" ? withoutRecipients(db) : undefined,
+  );
+  if (deleted) return c.json({ deleted: true as const });
+
+  const { status, error } = await changedMeanwhile(
+    db,
+    c.get("allowedInboxes")!,
+    "delete",
+    id,
+  );
+  // Nothing changes a cancelled campaign, so one that is still there was kept
+  // for its recipients.
+  if (status === 409 && campaign.status === "cancelled") {
+    return c.json(
+      {
+        error:
+          "This campaign has already prepared or sent mail, so it is kept as a record.",
+      },
+      409,
+    );
+  }
+  return c.json({ error }, status);
 });
 
 // --- Shared start-sending path ---
@@ -547,18 +645,17 @@ campaignsRouter.openapi(deleteRoute, async (c) => {
 /** `null` when sending started; otherwise why it could not. */
 export type BeginSendFailure = { status: 404 | 409 | 422; error: string };
 
+/**
+ * `campaign` is the row the caller read and decided on: it is sent only while
+ * it still has that state, inbox, list and time. `allowed` is who asks.
+ */
 export async function beginCampaignSend(
   db: Variables["db"],
   env: CloudflareBindings,
-  campaignId: string,
+  campaign: Campaign,
+  allowed: AllowedInboxes,
 ): Promise<BeginSendFailure | null> {
-  const rows = await db
-    .select()
-    .from(campaigns)
-    .where(eq(campaigns.id, campaignId))
-    .limit(1);
-  const campaign = rows[0];
-  if (!campaign) return { status: 404, error: "Campaign not found" };
+  const campaignId = campaign.id;
   if (!canPerform("send", campaign.status)) {
     return {
       status: 409,
@@ -566,16 +663,7 @@ export async function beginCampaignSend(
     };
   }
 
-  const subscribed = await db
-    .select({ n: sql<number>`count(*)` })
-    .from(listMembers)
-    .where(
-      and(
-        eq(listMembers.listId, campaign.listId),
-        eq(listMembers.status, "subscribed"),
-      ),
-    );
-  const target = Number(subscribed[0]?.n ?? 0);
+  const target = await activeMemberCount(db, campaign.listId);
   if (target === 0) {
     return { status: 422, error: "The list has no subscribers" };
   }
@@ -609,35 +697,40 @@ export async function beginCampaignSend(
   if (capacity) return { status: 422, error: capacity };
 
   const ts = now();
-  await db
-    .update(campaigns)
-    .set({ status: "preparing", updatedAt: ts })
-    .where(eq(campaigns.id, campaignId));
+  const [started] = await updateCampaign(
+    db,
+    campaign,
+    { status: "preparing", updatedAt: ts },
+    // The checks above were about this list, and a campaign scheduled for
+    // another time is not due.
+    sql`${campaigns.listId} = ${campaign.listId} AND ${campaigns.scheduledAt} IS ${campaign.scheduledAt}`,
+  );
+  if (!started) return changedMeanwhile(db, allowed, "send", campaignId);
 
   const snapshotError = await snapshotCampaign(db, campaignId, ts);
   if (snapshotError !== null) {
     // Put it back rather than stranding it in `preparing` with nothing to send.
-    await db
-      .update(campaigns)
-      .set({ status: campaign.status, updatedAt: ts })
-      .where(eq(campaigns.id, campaignId));
+    const [restored] = await updateCampaign(db, started, {
+      status: campaign.status,
+      updatedAt: ts,
+    });
+    if (!restored) return changedMeanwhile(db, allowed, "send", campaignId);
     return { status: 422, error: snapshotError };
   }
 
+  // Together, so there is never a running job for a campaign that was
+  // cancelled or deleted: the cancel stops the job it finds.
   const jobId = nanoid();
-  await db.insert(asyncJobs).values({
-    id: jobId,
-    jobType: "campaign_fan_out",
-    refId: campaignId,
-    status: "running",
-    cursor: null,
-    createdAt: ts,
-    updatedAt: ts,
-  });
-  await db
-    .update(campaigns)
-    .set({ fanOutJobId: jobId, updatedAt: ts })
-    .where(eq(campaigns.id, campaignId));
+  const [[attached]] = await db.batch([
+    updateCampaign(db, started, { fanOutJobId: jobId, updatedAt: ts }),
+    // Every column, in the table's order.
+    db.insert(asyncJobs).select(
+      sql`SELECT ${jobId}, 'campaign_fan_out', id, 'running', NULL, NULL, NULL,
+            0, 0, 0, NULL, NULL, NULL, ${ts}, ${ts}
+          FROM campaigns WHERE id = ${campaignId} AND fan_out_job_id = ${jobId}`,
+    ),
+  ]);
+  if (!attached) return changedMeanwhile(db, allowed, "send", campaignId);
 
   const message: CampaignFanOutMessage = {
     type: "campaign_fan_out",
@@ -726,7 +819,12 @@ campaignsRouter.openapi(sendRoute, async (c) => {
   const campaign = await loadForCaller(db, c.get("allowedInboxes")!, id);
   if (!campaign) return c.json({ error: "Campaign not found" }, 404);
 
-  const failure = await beginCampaignSend(db, c.env, id);
+  const failure = await beginCampaignSend(
+    db,
+    c.env,
+    campaign,
+    c.get("allowedInboxes")!,
+  );
   if (failure !== null) {
     return c.json({ error: failure.error }, failure.status);
   }
@@ -784,10 +882,20 @@ campaignsRouter.openapi(scheduleRoute, async (c) => {
     return c.json({ error: "scheduledAt must be in the future" }, 422);
   }
 
-  await db
-    .update(campaigns)
-    .set({ status: "scheduled", scheduledAt, updatedAt: now() })
-    .where(eq(campaigns.id, id));
+  const [scheduled] = await updateCampaign(db, campaign, {
+    status: "scheduled",
+    scheduledAt,
+    updatedAt: now(),
+  });
+  if (!scheduled) {
+    const { status, error } = await changedMeanwhile(
+      db,
+      c.get("allowedInboxes")!,
+      "schedule",
+      id,
+    );
+    return c.json({ error }, status);
+  }
   // Cron starts it later as the system; this row says who decided it.
   await recordAudit(db, {
     action: AUDIT_ACTIONS.campaignScheduled,
@@ -797,12 +905,7 @@ campaignsRouter.openapi(scheduleRoute, async (c) => {
     summary: `Scheduled the campaign '${campaign.name}' for ${new Date(scheduledAt * 1000).toISOString()}`,
     details: { scheduledAt },
   });
-  const updated = await db
-    .select()
-    .from(campaigns)
-    .where(eq(campaigns.id, id))
-    .limit(1);
-  return c.json(serialize(updated[0]!));
+  return c.json(serialize(scheduled));
 });
 
 // --- POST /:id/cancel ---
@@ -812,7 +915,7 @@ const cancelRoute = createRoute({
   path: "/{id}/cancel",
   tags: ["Campaigns"],
   description:
-    "Cancel a campaign. Mail already accepted by the provider cannot be recalled; this stops further fan-out and sending.",
+    "Cancel a campaign. This stops further fan-out and sending, retries waiting in the outbox included. A message whose send was already under way may still go out, and mail the provider accepted cannot be recalled.",
   request: { params: z.object({ id: z.string() }) },
   responses: {
     ...json200Response(CampaignSchema, "Cancelled"),
@@ -837,10 +940,19 @@ campaignsRouter.openapi(cancelRoute, async (c) => {
   }
 
   const ts = now();
-  await db
-    .update(campaigns)
-    .set({ status: "cancelled", updatedAt: ts })
-    .where(eq(campaigns.id, id));
+  const [cancelled] = await updateCampaign(db, campaign, {
+    status: "cancelled",
+    updatedAt: ts,
+  });
+  if (!cancelled) {
+    const { status, error } = await changedMeanwhile(
+      db,
+      c.get("allowedInboxes")!,
+      "cancel",
+      id,
+    );
+    return c.json({ error }, status);
+  }
   // Stop the coordinator at its next cancellation check.
   await db
     .update(asyncJobs)
@@ -860,26 +972,45 @@ campaignsRouter.openapi(cancelRoute, async (c) => {
     summary: `Cancelled the campaign '${campaign.name}' (it was ${campaign.status})`,
     details: { previousStatus: campaign.status },
   });
-
-  const updated = await db
-    .select()
-    .from(campaigns)
-    .where(eq(campaigns.id, id))
-    .limit(1);
-  return c.json(serialize(updated[0]!));
+  // Nothing waits for this: no claim takes the rows now, and the hourly run
+  // ends whatever is left.
+  await settleStoppedCampaignMail(db).catch((err) =>
+    console.error(`[campaign] waiting mail of ${id} not settled:`, err),
+  );
+  return c.json(serialize(cancelled));
 });
 
 // --- POST /:id/retry ---
+
+/** Why a retry had nobody to send to. */
+function nothingToRetry(campaign: Campaign, inOutbox: number): string {
+  if (campaign.status === "sent") {
+    return "Nothing was left to send. The campaign is now marked as sent.";
+  }
+  if (inOutbox > 0) {
+    return `${inOutbox} ${inOutbox === 1 ? "recipient has" : "recipients have"} a message in the Outbox. One that waits there is sent by itself, one that failed can be sent again there.`;
+  }
+  if (campaign.status === "completed_with_failures") {
+    return "Nobody is left to send to again: the other recipients were permanently rejected.";
+  }
+  if (!campaign.fanOutJobId) {
+    return "This campaign stopped before it reached anybody and cannot be retried. Create it again to send it.";
+  }
+  return "Nothing was sent again: it is not known whether the remaining recipients got the campaign, and nobody gets it twice.";
+}
 
 const retryRoute = createRoute({
   method: "post",
   path: "/{id}/retry",
   tags: ["Campaigns"],
   description:
-    "Re-enqueue recoverable recipients. Only `queued`, `retrying` and `retryable_failed` rows are re-sent — `permanent_failed` and `unknown` are excluded and never resent, automatically or manually.",
+    "Re-enqueue recoverable recipients, and carry on through the list when the campaign stopped before its end. Only `queued`, `retrying` and `retryable_failed` rows are re-sent — `permanent_failed` and `unknown` are excluded and never resent, automatically or manually. `message` says in words what was done, or why there was nothing to do.",
   request: { params: z.object({ id: z.string() }) },
   responses: {
-    ...json200Response(z.object({ requeued: z.number() }), "Retry started"),
+    ...json200Response(
+      z.object({ requeued: z.number(), message: z.string() }),
+      "Retry started, or there was nothing to retry",
+    ),
     404: {
       description: "Not found",
       content: { "application/json": { schema: ErrorSchema } },
@@ -907,29 +1038,89 @@ campaignsRouter.openapi(retryRoute, async (c) => {
       and(
         eq(campaignRecipients.campaignId, id),
         sql`${campaignRecipients.status} IN ('queued', 'retrying', 'retryable_failed')`,
+        sql`NOT ${recipientIsInOutbox}`,
       ),
     );
 
-  if (recoverable.length === 0) return c.json({ requeued: 0 });
+  // Still running: part of the list was never prepared, and the message that
+  // would have gone on with it may be lost.
+  const [fanOut] = await db
+    .select({ id: asyncJobs.id })
+    .from(asyncJobs)
+    .where(
+      and(
+        eq(asyncJobs.jobType, "campaign_fan_out"),
+        eq(asyncJobs.refId, id),
+        eq(asyncJobs.status, "running"),
+      ),
+    )
+    .limit(1);
 
-  await db
-    .update(campaigns)
-    .set({ status: "sending", updatedAt: now() })
-    .where(eq(campaigns.id, id));
-
-  // Chunked to the same limit the coordinator uses.
-  for (let i = 0; i < recoverable.length; i += 100) {
-    await c.env.EMAIL_QUEUE.sendBatch(
-      recoverable.slice(i, i + 100).map((r) => ({
-        body: {
-          type: "campaign_send",
-          campaignId: id,
-          campaignRecipientId: r.id,
-        } satisfies CampaignSendMessage,
-      })),
-    );
+  if (recoverable.length === 0 && !fanOut) {
+    await checkCampaignCompletion(db, id);
+    const after = await loadForCaller(db, c.get("allowedInboxes")!, id);
+    const [inOutbox] = await db
+      .select({ n: sql<number>`count(*)` })
+      .from(campaignRecipients)
+      .where(
+        and(
+          eq(campaignRecipients.campaignId, id),
+          inArray(campaignRecipients.status, ["processing", "retrying"]),
+          recipientIsInOutbox,
+        ),
+      );
+    return c.json({
+      requeued: 0,
+      message: nothingToRetry(after ?? campaign, Number(inOutbox?.n ?? 0)),
+    });
   }
-  return c.json({ requeued: recoverable.length });
+
+  const [resumed] = await updateCampaign(db, campaign, {
+    status: "sending",
+    updatedAt: now(),
+  });
+  if (!resumed) {
+    const { status, error } = await changedMeanwhile(
+      db,
+      c.get("allowedInboxes")!,
+      "retry",
+      id,
+    );
+    return c.json({ error }, status);
+  }
+
+  try {
+    if (fanOut) {
+      await c.env.EMAIL_QUEUE.send({
+        type: "campaign_fan_out",
+        campaignId: id,
+        jobId: fanOut.id,
+      } satisfies CampaignFanOutMessage);
+    }
+    // Chunked to the same limit the coordinator uses.
+    for (let i = 0; i < recoverable.length; i += 100) {
+      await c.env.EMAIL_QUEUE.sendBatch(
+        recoverable.slice(i, i + 100).map((r) => ({
+          body: {
+            type: "campaign_send",
+            campaignId: id,
+            campaignRecipientId: r.id,
+          } satisfies CampaignSendMessage,
+        })),
+      );
+    }
+  } catch (err) {
+    // Not queued, or only in part. As `stalled` it can be retried at once, and
+    // what did get into the queue still goes on; nobody is claimed twice.
+    await updateCampaign(db, resumed, { status: "stalled", updatedAt: now() });
+    throw err;
+  }
+  return c.json({
+    requeued: recoverable.length,
+    message: fanOut
+      ? "Sending goes on with the rest of the list."
+      : `Sending again to ${recoverable.length} ${recoverable.length === 1 ? "recipient" : "recipients"}.`,
+  });
 });
 
 // --- GET /:id/preview ---

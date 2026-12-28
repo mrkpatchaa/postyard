@@ -10,7 +10,7 @@ import type { ComposePrefill } from "@/pages/ComposeModal";
  */
 export interface ThemeShellProps {
   children: ReactNode;
-  onCompose: (prefill?: ComposePrefill) => void;
+  onCompose: (prefill?: ComposePrefill, contextKey?: string) => void;
 }
 
 export interface MailThemeModule {

@@ -174,7 +174,7 @@ test.describe.serial("conventional mailbox", () => {
     await expect(
       page.getByTestId("compose-metadata").locator("select"),
     ).toHaveValue("support@e2e.test");
-    await page.getByRole("button", { name: "Close" }).click();
+    await page.getByRole("button", { name: "Close", exact: true }).click();
 
     page.once("dialog", (dialog) => dialog.accept());
     await deleteDraft

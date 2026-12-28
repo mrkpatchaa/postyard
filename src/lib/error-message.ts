@@ -26,3 +26,13 @@ export function serverErrorMessage(e: unknown): string | null {
   if (message === "" || BARE_STATUS.test(message)) return null;
   return message;
 }
+
+/**
+ * What to say about a failed request: the server's reason when it gave one,
+ * else `fallback`. Only an answer from the API counts: the browser's own
+ * "Failed to fetch" explains nothing.
+ */
+export function failureMessage(e: unknown, fallback: string): string {
+  const answered = e instanceof Error && e.name === "ApiError";
+  return (answered ? serverErrorMessage(e) : null) ?? fallback;
+}

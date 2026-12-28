@@ -17,7 +17,7 @@ export interface ReadDeps {
   getSession: () => Promise<any>;
   fetchLists: (p?: any) => Promise<any>;
   fetchList: (id: string) => Promise<any>;
-  fetchCampaigns: () => Promise<any>;
+  fetchCampaigns: (p?: any) => Promise<any>;
   fetchCampaign: (id: string) => Promise<any>;
 }
 
@@ -308,11 +308,19 @@ export function createReadTools(deps: ReadDeps): WebMcpToolDescriptor[] {
             description:
               "Include lists that were archived because they have campaign history.",
           },
+          cursor: {
+            type: "string",
+            description:
+              "The nextCursor of the previous page, to read the next one.",
+          },
         },
       },
       execute: async (args: any) =>
         okJson(
-          await deps.fetchLists({ includeArchived: !!args?.includeArchived }),
+          await deps.fetchLists({
+            includeArchived: !!args?.includeArchived,
+            cursor: args?.cursor,
+          }),
         ),
     },
     {
@@ -335,8 +343,18 @@ export function createReadTools(deps: ReadDeps): WebMcpToolDescriptor[] {
       name: "list_campaigns",
       description:
         "List newsletter campaigns, newest first, with their current status (draft, scheduled, sending, sent, completed_with_failures, stalled, cancelled).",
-      inputSchema: { type: "object", properties: {} },
-      execute: async () => okJson(await deps.fetchCampaigns()),
+      inputSchema: {
+        type: "object",
+        properties: {
+          cursor: {
+            type: "string",
+            description:
+              "The nextCursor of the previous page, to read the next one.",
+          },
+        },
+      },
+      execute: async (args: any) =>
+        okJson(await deps.fetchCampaigns({ cursor: args?.cursor })),
     },
     {
       name: "get_campaign_stats",

@@ -339,17 +339,15 @@ describe("list API without subscribe forms", () => {
       expect(res.status, path).toBe(400);
     }
 
-    // The admin form endpoints are gone: no JSON API answer, no new rows.
-    // The path falls through to the static assets, which answer a GET with
-    // the app's HTML shell when a front end is built and 404 when not.
+    // The admin form endpoints are gone: no such address, no new rows.
     const formsGet = await authFetch("/api/subscribe-forms", { apiKey });
-    expect(formsGet.headers.get("Content-Type") ?? "").not.toContain("json");
+    expect(formsGet.status).toBe(404);
     const formsPost = await authFetch("/api/subscribe-forms", {
       apiKey,
       method: "POST",
       body: JSON.stringify({ listId: list.id, name: "Footer" }),
     });
-    expect(formsPost.ok).toBe(false);
+    expect(formsPost.status).toBe(404);
     expect(
       await all(`SELECT name FROM sqlite_master WHERE name LIKE 'subscribe_%'`),
     ).toEqual([]);

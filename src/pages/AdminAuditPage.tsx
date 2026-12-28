@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Download, ScrollText } from "lucide-react";
 import PageHeader, { PageContainer } from "@/components/PageHeader";
+import LoadError from "@/components/LoadError";
 import { SectionHeader } from "@/components/PageForm";
 import {
   auditExportUrl,
@@ -12,6 +13,7 @@ import {
   type AuditEvent,
   type AuditFilters,
 } from "@/lib/api";
+import { Button } from "@/components/ui/button";
 
 interface FilterForm {
   /** "" for all, "prefix:mail." for a group, "action:mail.sent" for one. */
@@ -104,6 +106,10 @@ export default function AdminAuditPage() {
   const [events, setEvents] = useState<AuditEvent[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // Whether `events` answers the filters on screen.
+  const [loaded, setLoaded] = useState(false);
+  // Bumped by "Try again".
+  const [attempt, setAttempt] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<Set<string>>(new Set());
@@ -111,19 +117,23 @@ export default function AdminAuditPage() {
   const [actions, setActions] = useState<string[]>([]);
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [inboxes, setInboxes] = useState<string[]>([]);
+  const [choicesFailed, setChoicesFailed] = useState(false);
 
   // The choices of the filter bar. Each is optional: the log still loads
   // without them.
+  async function loadChoices() {
+    const results = await Promise.allSettled([
+      fetchAuditActions().then((res) => setActions(res.actions)),
+      fetchAdminUsers().then(setUsers),
+      fetchAdminInboxes().then((rows) =>
+        setInboxes(rows.map((row) => row.email)),
+      ),
+    ]);
+    setChoicesFailed(results.some((result) => result.status === "rejected"));
+  }
+
   useEffect(() => {
-    fetchAuditActions()
-      .then((res) => setActions(res.actions))
-      .catch(() => {});
-    fetchAdminUsers()
-      .then(setUsers)
-      .catch(() => {});
-    fetchAdminInboxes()
-      .then((rows) => setInboxes(rows.map((row) => row.email)))
-      .catch(() => {});
+    void loadChoices();
   }, []);
 
   const filters = useMemo(() => toFilters(applied), [applied]);
@@ -135,6 +145,7 @@ export default function AdminAuditPage() {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setLoaded(false);
     setError(null);
     fetchAuditEvents(filters)
       .then((res) => {
@@ -142,17 +153,17 @@ export default function AdminAuditPage() {
         setEvents(res.events);
         setNextCursor(res.nextCursor);
         setOpen(new Set());
+        setLoaded(true);
       })
-      .catch(() => {
-        if (!cancelled) setError("Failed to load the audit log.");
-      })
+      // `loaded` stays false: LoadError takes the place of the list.
+      .catch(() => {})
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [filters]);
+  }, [filters, attempt]);
 
   async function loadMore() {
     if (!nextCursor || loadingMore) return;
@@ -199,19 +210,33 @@ export default function AdminAuditPage() {
         title="Audit log"
         subtitle="Who did what: sends, deletions, shared mail state, settings, access and credentials."
         action={
-          <a
-            href={auditExportUrl(filters)}
-            download
-            data-testid="audit-export"
-            className="inline-flex items-center gap-1.5 rounded-[8px] border border-border bg-card px-4 py-2 text-sm font-medium text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary"
-          >
-            <Download size={14} />
-            Download CSV
-          </a>
+          <div className="flex flex-wrap items-center gap-3">
+            <p className="max-w-[260px] text-xs text-text-tertiary">
+              Up to the newest 10,000 events that match. For older ones, choose
+              dates.
+            </p>
+            <a
+              href={auditExportUrl(filters)}
+              download
+              data-testid="audit-export"
+              className="inline-flex items-center gap-1.5 rounded-[8px] border border-border bg-card px-4 py-2 text-sm font-medium text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary"
+            >
+              <Download size={14} />
+              Download CSV
+            </a>
+          </div>
         }
       />
 
       <div className="space-y-6">
+        {choicesFailed && (
+          <LoadError
+            message="Some choices of the filters could not be loaded."
+            onRetry={loadChoices}
+            inline
+            className="rounded-[8px] bg-card ring-1 ring-border"
+          />
+        )}
         <form
           data-testid="audit-filters"
           onSubmit={(event) => {
@@ -325,19 +350,16 @@ export default function AdminAuditPage() {
             />
           </div>
           <div className="flex items-center gap-2 sm:col-span-2 lg:col-span-6">
-            <button
-              type="submit"
-              className="rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background shadow-sm transition-colors hover:bg-text-primary/90"
-            >
+            <Button type="submit" size="sm">
               Apply filters
-            </button>
+            </Button>
             <button
               type="button"
               onClick={() => {
                 setForm(EMPTY);
                 setApplied(EMPTY);
               }}
-              className="rounded-[6px] border border-border bg-card px-3 py-1.5 text-xs font-medium text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary"
+              className="pointer-coarse:min-h-11 rounded-[6px] border border-border bg-card px-3 py-1.5 text-xs font-medium text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary"
             >
               Reset
             </button>
@@ -348,7 +370,11 @@ export default function AdminAuditPage() {
           <div className="border-b border-border px-5 py-4">
             <SectionHeader
               icon={ScrollText}
-              title={`Events (${events.length}${nextCursor ? "+" : ""})`}
+              title={
+                loaded
+                  ? `Events (${events.length}${nextCursor ? "+" : ""})`
+                  : "Events"
+              }
               subtitle="Newest first. Open a row for its details."
             />
           </div>
@@ -356,7 +382,7 @@ export default function AdminAuditPage() {
           {error && (
             <div
               role="alert"
-              className="border-b border-border bg-rose-50/60 px-5 py-2 text-xs font-medium text-rose-700"
+              className="border-b border-border bg-destructive-subtle px-5 py-2 text-xs font-medium text-destructive"
             >
               {error}
             </div>
@@ -366,6 +392,11 @@ export default function AdminAuditPage() {
             <p className="px-5 py-8 text-center text-sm text-text-tertiary">
               Loading…
             </p>
+          ) : !loaded ? (
+            <LoadError
+              message="The audit log could not be loaded."
+              onRetry={() => setAttempt((n) => n + 1)}
+            />
           ) : events.length === 0 ? (
             <p className="px-5 py-8 text-center text-sm text-text-tertiary">
               No events match these filters.
@@ -392,12 +423,19 @@ export default function AdminAuditPage() {
                     <Fragment key={event.id}>
                       <tr
                         data-testid="audit-row"
+                        // The button has no handler of its own: its press ends here.
                         onClick={() => toggle(event.id)}
-                        aria-expanded={open.has(event.id)}
                         className="cursor-pointer align-top text-text-secondary hover:bg-bg-muted/60"
                       >
                         <td className="px-4 py-2 text-text-tertiary">
-                          {formatTime(event.at)}
+                          <button
+                            type="button"
+                            aria-expanded={open.has(event.id)}
+                            aria-label={`Details, ${formatTime(event.at)}`}
+                            className="rounded-sm text-left"
+                          >
+                            {formatTime(event.at)}
+                          </button>
                         </td>
                         <td className="break-words px-4 py-2 text-text-primary">
                           {event.actorLabel}

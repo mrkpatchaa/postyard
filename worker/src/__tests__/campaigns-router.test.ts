@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
 import {
@@ -8,6 +8,7 @@ import {
   createTestUser,
   getDb,
   withQueryBudget,
+  withWriteBefore,
 } from "./helpers";
 import { createDb } from "../db/client";
 import { asyncJobs } from "../db/async-jobs.schema";
@@ -124,6 +125,15 @@ async function setStatus(id: string, status: string) {
     .where(eq(campaigns.id, id));
 }
 
+/** Start a send of the campaign as it is stored now, as an admin or cron. */
+async function startSend(e: CloudflareBindings, id: string) {
+  const [campaign] = await getDb()
+    .select()
+    .from(campaigns)
+    .where(eq(campaigns.id, id));
+  return beginCampaignSend(getDb(), e, campaign, { isAdmin: true });
+}
+
 const ALL_STATUSES: CampaignStatus[] = [
   "draft",
   "scheduled",
@@ -152,13 +162,6 @@ describe("campaign state machine", () => {
       }
     },
   );
-
-  it("never allows editing or deleting anything but a draft", () => {
-    // Content is snapshotted on leaving draft; editing later would mean two
-    // different emails going out under one campaign name.
-    expect(ALLOWED_TRANSITIONS.edit).toEqual(["draft"]);
-    expect(ALLOWED_TRANSITIONS.delete).toEqual(["draft"]);
-  });
 
   it("never allows sending a campaign that already sent", () => {
     for (const status of ["sent", "completed_with_failures", "sending"]) {
@@ -326,6 +329,43 @@ describe("campaigns CRUD", () => {
     });
     expect(ok.status).toBe(200);
     expect(await getDb().select().from(campaigns)).toHaveLength(0);
+  });
+
+  it("deletes a cancelled campaign only while it has no recipient", async () => {
+    const apiKey = await adminKey();
+    await seedListAndTemplate();
+    const { body: kept } = await createCampaign(apiKey);
+    const { body: empty } = await createCampaign(apiKey);
+    await setStatus(kept.id, "cancelled");
+    await setStatus(empty.id, "cancelled");
+    await getDb()
+      .insert(campaignRecipients)
+      .values({
+        id: "cr-kept",
+        campaignId: kept.id,
+        contactId: "c-0",
+        email: "u0@example.com",
+        idempotencyKey: `${kept.id}:c-0`,
+        queuedAt: ts(),
+      });
+    // Cancelled after the audience was counted, before anybody was added.
+    await getDb().update(campaigns).set({ statsTargeted: 3 });
+    const remove = (id: string) =>
+      authFetch(`/api/campaigns/${id}`, { apiKey, method: "DELETE" });
+    const offered = async (id: string) =>
+      (await (await authFetch(`/api/campaigns/${id}`, { apiKey })).json<any>())
+        .canDelete;
+    expect(await offered(empty.id)).toBe(true);
+    expect(await offered(kept.id)).toBe(false);
+
+    expect((await remove(empty.id)).status).toBe(200);
+    const refused = await remove(kept.id);
+    expect(refused.status).toBe(409);
+    expect((await refused.json<any>()).error).toBe(
+      "This campaign has already prepared or sent mail, so it is kept as a record.",
+    );
+    const left = await getDb().select({ id: campaigns.id }).from(campaigns);
+    expect(left).toEqual([{ id: kept.id }]);
   });
 
   it("returns live stats computed from the ledgers", async () => {
@@ -531,6 +571,21 @@ describe("schedule and cancel", () => {
     expect(audit.every((row) => row.inbox === FROM)).toBe(true);
   });
 
+  it("cancels a stalled campaign, which could go on by itself", async () => {
+    const apiKey = await adminKey();
+    await seedListAndTemplate(1);
+    const { body } = await createCampaign(apiKey);
+    await setStatus(body.id, "stalled");
+
+    const res = await authFetch(`/api/campaigns/${body.id}/cancel`, {
+      apiKey,
+      method: "POST",
+    });
+
+    expect(res.status).toBe(200);
+    expect((await res.json<any>()).status).toBe("cancelled");
+  });
+
   it("refuses to cancel an already-sent campaign", async () => {
     const apiKey = await adminKey();
     await seedListAndTemplate();
@@ -542,6 +597,192 @@ describe("schedule and cancel", () => {
       method: "POST",
     });
     expect(res.status).toBe(409);
+  });
+});
+
+describe("a campaign that changes while an action runs", () => {
+  const OTHER = "other@example.com";
+  const UPDATE = /^update "campaigns"/i;
+  const post = (path: string, body?: object) => (id: string, apiKey: string) =>
+    authFetch(`/api/campaigns/${id}/${path}`, {
+      apiKey,
+      method: "POST",
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+  const edit = (id: string, apiKey: string) =>
+    authFetch(`/api/campaigns/${id}`, {
+      apiKey,
+      method: "PATCH",
+      body: JSON.stringify({ subject: "Edited" }),
+    });
+  const remove = (id: string, apiKey: string) =>
+    authFetch(`/api/campaigns/${id}`, { apiKey, method: "DELETE" });
+  const ACTIONS = [
+    ["edit", edit, UPDATE, "draft"],
+    ["delete", remove, /^delete from "campaigns"/i, "draft"],
+    ["send", post("send"), UPDATE, "draft"],
+    [
+      "schedule",
+      post("schedule", { scheduledAt: ts() + 3600 }),
+      UPDATE,
+      "draft",
+    ],
+    ["cancel", post("cancel"), UPDATE, "draft"],
+    ["retry", post("retry"), UPDATE, "stalled"],
+  ] as const;
+
+  /** A stored campaign, and a member who may use its inbox only. */
+  async function seedForMember(status: CampaignStatus) {
+    await seedListAndTemplate(1);
+    const { apiKey } = await createTestUser({
+      id: "u-m1",
+      role: "member",
+      email: "m1@example.com",
+    });
+    await getDb().insert(inboxPermissions).values({
+      userId: "u-m1",
+      email: FROM,
+      createdAt: ts(),
+      createdBy: null,
+    });
+    const { body } = await createCampaign(apiKey);
+    await setStatus(body.id, status);
+    if (status === "stalled") {
+      await getDb()
+        .insert(campaignRecipients)
+        .values({
+          id: "cr-1",
+          campaignId: body.id,
+          contactId: "c-0",
+          email: "u0@example.com",
+          status: "queued",
+          idempotencyKey: `${body.id}:c-0`,
+          queuedAt: ts(),
+        });
+    }
+    return { id: body.id as string, apiKey };
+  }
+  const stored = async (id: string) =>
+    (await getDb().select().from(campaigns).where(eq(campaigns.id, id)))[0];
+  const running = async () =>
+    (await getDb().select().from(asyncJobs)).filter(
+      (job) => job.status === "running",
+    );
+
+  it.each(ACTIONS)(
+    "%s leaves a campaign that moved to another inbox alone",
+    async (_name, act, statement, status) => {
+      const { id, apiKey } = await seedForMember(status);
+      const res = await withWriteBefore(
+        statement,
+        () =>
+          getDb()
+            .update(campaigns)
+            .set({ fromAddress: OTHER })
+            .where(eq(campaigns.id, id)),
+        () => act(id, apiKey),
+      );
+      // What a first request on that campaign answers.
+      expect(res.status).toBe(403);
+      expect(await stored(id)).toMatchObject({
+        fromAddress: OTHER,
+        status,
+        subject: "This week",
+      });
+      expect(await getDb().select().from(auditEvents)).toHaveLength(0);
+      expect(await running()).toHaveLength(0);
+    },
+  );
+
+  it.each(ACTIONS)(
+    "%s answers 404 for a campaign that was deleted",
+    async (_name, act, statement, status) => {
+      const { id, apiKey } = await seedForMember(status);
+      const res = await withWriteBefore(
+        statement,
+        () => getDb().delete(campaigns).where(eq(campaigns.id, id)),
+        () => act(id, apiKey),
+      );
+      expect(res.status).toBe(404);
+      expect(await getDb().select().from(auditEvents)).toHaveLength(0);
+      expect(await running()).toHaveLength(0);
+    },
+  );
+
+  it.each(ACTIONS)(
+    "%s leaves a campaign alone that reached another state",
+    async (name, act, statement, status) => {
+      const { id, apiKey } = await seedForMember(status);
+      const reached = name === "cancel" ? "sent" : "cancelled";
+      const res = await withWriteBefore(
+        statement,
+        () => setStatus(id, reached),
+        () => act(id, apiKey),
+      );
+      expect(res.status).toBe(409);
+      expect(await stored(id)).toMatchObject({
+        status: reached,
+        subject: "This week",
+      });
+      expect(await getDb().select().from(auditEvents)).toHaveLength(0);
+      expect(await running()).toHaveLength(0);
+    },
+  );
+
+  // The later steps of a send: freezing the content, putting the campaign back
+  // when it has none, and handing it to its job.
+  it.each([
+    ["the snapshot", /^update "campaigns" set "content_snapshot_at"/i, 1, "x"],
+    ["the way back", /^update "campaigns" set "status"/i, 2, " "],
+    ["the job", /^update "campaigns" set "fan_out_job_id"/i, 1, "x"],
+  ])(
+    "a cancel or a delete before %s ends the send",
+    async (_name, statement, nth, bodyHtml) => {
+      const { id, apiKey } = await seedForMember("draft");
+      for (const [other, answer] of [
+        [() => setStatus(id, "cancelled"), 409],
+        [() => getDb().delete(campaigns).where(eq(campaigns.id, id)), 404],
+      ] as const) {
+        await getDb()
+          .update(campaigns)
+          .set({ status: "draft", bodyHtml })
+          .where(eq(campaigns.id, id));
+        const res = await withWriteBefore(
+          statement,
+          other,
+          () => post("send")(id, apiKey),
+          nth,
+        );
+        expect(res.status).toBe(answer);
+        if (answer === 409) {
+          expect((await stored(id)).status).toBe("cancelled");
+        }
+        expect(await getDb().select().from(asyncJobs)).toHaveLength(0);
+        expect(await getDb().select().from(auditEvents)).toHaveLength(0);
+      }
+    },
+  );
+
+  it("does not start a campaign that was given a later time", async () => {
+    const { id, apiKey } = await seedForMember("scheduled");
+    const later = ts() + 7 * 24 * 3600;
+    const res = await withWriteBefore(
+      UPDATE,
+      () =>
+        getDb()
+          .update(campaigns)
+          .set({ scheduledAt: later })
+          .where(eq(campaigns.id, id)),
+      () => post("send")(id, apiKey),
+    );
+    expect(res.status).toBe(409);
+    expect((await res.json<any>()).error).toBe(
+      "This campaign was changed in the meantime. Reload the page and try again.",
+    );
+    expect(await stored(id)).toMatchObject({
+      status: "scheduled",
+      scheduledAt: later,
+    });
   });
 });
 
@@ -615,6 +856,116 @@ describe("retry", () => {
       method: "POST",
     });
     expect((await res.json<any>()).requeued).toBe(0);
+  });
+
+  it("carries on with a list that was not finished, with no recipient to retry", async () => {
+    const apiKey = await adminKey();
+    await seedListAndTemplate();
+    const { body } = await createCampaign(apiKey);
+    await authFetch(`/api/campaigns/${body.id}/send`, {
+      apiKey,
+      method: "POST",
+    });
+    await setStatus(body.id, "stalled");
+    const queued = vi.spyOn(env.EMAIL_QUEUE, "send");
+
+    const res = await authFetch(`/api/campaigns/${body.id}/retry`, {
+      apiKey,
+      method: "POST",
+    });
+
+    expect((await res.json<any>()).message).toMatch(/rest of the list/);
+    const [c] = await getDb().select().from(campaigns);
+    expect(c.status).toBe("sending");
+    expect(queued.mock.calls.map(([m]) => m)).toEqual([
+      { type: "campaign_fan_out", campaignId: body.id, jobId: c.fanOutJobId },
+    ]);
+    queued.mockRestore();
+  });
+
+  it("can be retried again when the queue refused it", async () => {
+    const apiKey = await adminKey();
+    await seedListAndTemplate();
+    const { body } = await createCampaign(apiKey);
+    await setStatus(body.id, "completed_with_failures");
+    await seedRecipients(body.id);
+    const retry = () =>
+      authFetch(`/api/campaigns/${body.id}/retry`, { apiKey, method: "POST" });
+    const refused = vi
+      .spyOn(env.EMAIL_QUEUE, "sendBatch")
+      .mockRejectedValueOnce(new Error("queue down"));
+
+    expect((await retry()).status).toBe(500);
+    const res = await retry();
+    refused.mockRestore();
+    expect(res.status).toBe(200);
+    expect((await res.json<any>()).requeued).toBe(3);
+  });
+
+  it("leaves a message that is in the outbox to the outbox, and says so", async () => {
+    const apiKey = await adminKey();
+    await seedListAndTemplate();
+    const { body } = await createCampaign(apiKey);
+    await setStatus(body.id, "stalled");
+    await getDb().insert(campaignRecipients).values({
+      id: "cr-held",
+      campaignId: body.id,
+      contactId: "c-held",
+      email: "held@example.com",
+      status: "retrying",
+      idempotencyKey: "k-held",
+      attempts: 1,
+      queuedAt: ts(),
+    });
+    await getDb().insert(outboxEmails).values({
+      id: "ob-held",
+      sentEmailId: "se-held",
+      campaignRecipientId: "cr-held",
+      fromAddress: "news@postyard.test",
+      toAddress: "held@example.com",
+      subject: "This week",
+      transactional: 0,
+      status: "pending",
+      attempts: 1,
+      nextRetryAt: ts(),
+      createdAt: ts(),
+      updatedAt: ts(),
+    });
+
+    const res = await authFetch(`/api/campaigns/${body.id}/retry`, {
+      apiKey,
+      method: "POST",
+    });
+    const answer = await res.json<any>();
+    expect(answer.requeued).toBe(0);
+    expect(answer.message).toMatch(/1 recipient has a message in the outbox/i);
+  });
+
+  it("marks a stalled campaign that was delivered in full as sent, and says so", async () => {
+    const apiKey = await adminKey();
+    await seedListAndTemplate();
+    const { body } = await createCampaign(apiKey);
+    await setStatus(body.id, "stalled");
+    await getDb().insert(asyncJobs).values({
+      id: "job-done",
+      jobType: "campaign_fan_out",
+      refId: body.id,
+      status: "completed",
+      createdAt: ts(),
+      updatedAt: ts(),
+    });
+
+    const res = await authFetch(`/api/campaigns/${body.id}/retry`, {
+      apiKey,
+      method: "POST",
+    });
+
+    expect(await res.json()).toEqual({
+      requeued: 0,
+      message: "Nothing was left to send. The campaign is now marked as sent.",
+    });
+    const [c] = await getDb().select().from(campaigns);
+    expect(c.status).toBe("sent");
   });
 });
 
@@ -1154,11 +1505,7 @@ describe("provider daily send limit", () => {
     await seedSentToday(9);
 
     // 9 already sent + 3 targeted = 12, past a limit of 10.
-    const failure = await beginCampaignSend(
-      getDb(),
-      envWithLimit("10"),
-      CAMPAIGN,
-    );
+    const failure = await startSend(envWithLimit("10"), CAMPAIGN);
     expect(failure).not.toBeNull();
 
     // Refused up front: the campaign stays a draft rather than going out
@@ -1174,9 +1521,7 @@ describe("provider daily send limit", () => {
     await draftCampaign();
     await seedSentToday(5);
 
-    expect(
-      await beginCampaignSend(getDb(), envWithLimit("100"), CAMPAIGN),
-    ).toBeNull();
+    expect(await startSend(envWithLimit("100"), CAMPAIGN)).toBeNull();
     const c = (
       await getDb().select().from(campaigns).where(eq(campaigns.id, CAMPAIGN))
     )[0];
@@ -1188,9 +1533,7 @@ describe("provider daily send limit", () => {
     await seedSentToday(500);
 
     // Unset is the default, and must commit no operator to configuring it.
-    expect(
-      await beginCampaignSend(getDb(), envWithLimit(undefined), CAMPAIGN),
-    ).toBeNull();
+    expect(await startSend(envWithLimit(undefined), CAMPAIGN)).toBeNull();
   });
 
   it("counts only the sending identity's own recent mail", async () => {
@@ -1199,9 +1542,7 @@ describe("provider daily send limit", () => {
     // consume this one's.
     await seedSentToday(50, "other@example.com");
 
-    expect(
-      await beginCampaignSend(getDb(), envWithLimit("10"), CAMPAIGN),
-    ).toBeNull();
+    expect(await startSend(envWithLimit("10"), CAMPAIGN)).toBeNull();
   });
 
   it("ignores mail older than the 24-hour window", async () => {
@@ -1222,9 +1563,7 @@ describe("provider daily send limit", () => {
         });
     }
 
-    expect(
-      await beginCampaignSend(getDb(), envWithLimit("10"), CAMPAIGN),
-    ).toBeNull();
+    expect(await startSend(envWithLimit("10"), CAMPAIGN)).toBeNull();
   });
 });
 
@@ -1252,8 +1591,7 @@ describe("unsubscribe secret preflight", () => {
       updatedAt: t,
     });
 
-    const failure = await beginCampaignSend(
-      getDb(),
+    const failure = await startSend(
       { ...cfEnv(), UNSUBSCRIBE_SECRET: "" } as CloudflareBindings,
       "camp-nosecret",
     );
@@ -1289,6 +1627,6 @@ describe("unsubscribe secret preflight", () => {
       updatedAt: t,
     });
 
-    expect(await beginCampaignSend(getDb(), cfEnv(), "camp-secret")).toBeNull();
+    expect(await startSend(cfEnv(), "camp-secret")).toBeNull();
   });
 });

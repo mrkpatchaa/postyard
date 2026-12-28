@@ -138,6 +138,11 @@ export async function applyListUnsubscribe(
  * Drops the attribution as well as restoring the membership, because
  * `statsUnsubscribes` is a live `COUNT(*)` over that table — an undone
  * unsubscribe that stayed counted would permanently overstate the campaign.
+ *
+ * Deliberately not checked against `MAX_LIST_MEMBERS`: the person takes back
+ * their own click, and that must not fail because the list filled up
+ * meanwhile. The list can then hold a few members more than the limit, and a
+ * campaign to it is refused with its reason until someone is removed.
  */
 export async function undoListUnsubscribe(
   db: Db,

@@ -47,6 +47,10 @@ interface BlockEditorProps {
   /** The stored document, or null for a new template. */
   value: BlockDocument | null;
   onChange: (doc: BlockDocument) => void;
+  /** Show the document without the toolbar. Fixed when the editor mounts. */
+  readOnly?: boolean;
+  /** What a screen reader calls the text area. */
+  ariaLabel?: string;
 }
 
 function ToolbarButton({
@@ -207,7 +211,12 @@ function Toolbar({
   );
 }
 
-export default function BlockEditor({ value, onChange }: BlockEditorProps) {
+export default function BlockEditor({
+  value,
+  onChange,
+  readOnly = false,
+  ariaLabel = "Message",
+}: BlockEditorProps) {
   const [uploadError, setUploadError] = useState("");
   const [uploading, setUploading] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -235,13 +244,21 @@ export default function BlockEditor({ value, onChange }: BlockEditorProps) {
       }),
     ],
     content: value ? (deserialize(value) as never) : undefined,
+    editable: !readOnly,
     editorProps: {
       attributes: {
         class: "notion-editor block-editor focus:outline-none",
+        "aria-multiline": "true",
+        "aria-label": ariaLabel,
       },
     },
-    onUpdate: ({ editor }) => {
-      onChangeRef.current(serialize(editor.getJSON() as TiptapNode));
+    onUpdate: ({ editor, transaction }) => {
+      const doc = serialize(editor.getJSON() as TiptapNode);
+      // The first click in a document that ends in a heading, a list or a
+      // button adds an empty paragraph after it. That is not an edit.
+      const before = serialize(transaction.before.toJSON() as TiptapNode);
+      if (JSON.stringify(doc) === JSON.stringify(before)) return;
+      onChangeRef.current(doc);
     },
   });
 
@@ -280,7 +297,7 @@ export default function BlockEditor({ value, onChange }: BlockEditorProps) {
 
   // A pasted or dropped image uploads rather than becoming a data URI.
   useEffect(() => {
-    if (!editor) return;
+    if (!editor || readOnly) return;
     const dom = editor.view.dom;
 
     const imageFrom = (e: ClipboardEvent | DragEvent): File | null => {
@@ -304,17 +321,19 @@ export default function BlockEditor({ value, onChange }: BlockEditorProps) {
       dom.removeEventListener("paste", handle as EventListener);
       dom.removeEventListener("drop", handle as EventListener);
     };
-  }, [editor, insertUploaded]);
+  }, [editor, insertUploaded, readOnly]);
 
   if (!editor) return null;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <Toolbar
-        editor={editor}
-        uploading={uploading}
-        onInsertImage={() => fileInput.current?.click()}
-      />
+      {!readOnly && (
+        <Toolbar
+          editor={editor}
+          uploading={uploading}
+          onInsertImage={() => fileInput.current?.click()}
+        />
+      )}
       <input
         ref={fileInput}
         type="file"
@@ -329,7 +348,7 @@ export default function BlockEditor({ value, onChange }: BlockEditorProps) {
       {uploadError && (
         <p
           role="alert"
-          className="border-b border-border bg-red-500/5 px-5 py-2 text-xs text-red-600 dark:text-red-400"
+          className="border-b border-border bg-destructive-subtle px-5 py-2 text-xs text-destructive"
         >
           {uploadError}
         </p>

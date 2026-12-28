@@ -13,6 +13,9 @@ import { sequences } from "../db/sequences.schema";
 import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
 import { sequenceEmails } from "../db/sequence-emails.schema";
 import { sentEmails } from "../db/sent-emails.schema";
+import { auditEvents } from "../db/audit-events.schema";
+import { emailTemplates } from "../db/email-templates.schema";
+import { inboxPermissions } from "../db/inbox-permissions.schema";
 import { suppressions } from "../db/suppressions.schema";
 import { outboxEmails } from "../db/outbox-emails.schema";
 import { eq } from "drizzle-orm";
@@ -20,6 +23,7 @@ import {
   handleScheduled,
   processSequenceEmail,
 } from "../lib/sequence-processor";
+import { enrollPersonInSequence } from "../lib/enroll-sequence";
 import type { EmailSender, SendEmailParams } from "../lib/email-sender";
 import { captureQueue } from "./webhook-fixtures";
 
@@ -799,5 +803,143 @@ describe("sequence processor - template rendering", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0].subject).toBe("Hi O'Brien & friends");
     expect(sent[0].bodyHtml).toContain("Hi O&#39;Brien");
+  });
+
+  describe("the template of a step", () => {
+    const MINE = "test@test.com";
+    const sent: string[] = [];
+    const sender = {
+      send: async ({ subject }: { subject: string }) => {
+        sent.push(subject);
+        return { id: "sent" };
+      },
+    } as never;
+    const isolated = {
+      ...(env as object),
+      EMAIL_QUEUE: { send: async () => {} },
+    } as unknown as CloudflareBindings;
+
+    /** A member of one inbox enrolls their own contact; the step is queued. */
+    async function enrolled() {
+      const db = getDb();
+      await createTestUser({
+        id: "member",
+        role: "member",
+        email: "member@test.com",
+      });
+      await db.insert(inboxPermissions).values({
+        userId: "member",
+        email: MINE,
+        createdAt: 1,
+        createdBy: null,
+      });
+      await createTestTemplate({ slug: "hello", subject: "Ours" });
+      await db.insert(sequences).values({
+        id: "seq",
+        name: "Hello",
+        steps: '[{"order":1,"templateSlug":"hello","delayHours":0}]',
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      const result = await enrollPersonInSequence({
+        db,
+        env: isolated,
+        sequenceId: "seq",
+        allowed: { isAdmin: false, inboxes: [MINE] },
+        enrolledBy: "member",
+        input: {
+          personEmail: "me@test.com",
+          fromAddress: MINE,
+          variables: {},
+          skipSteps: [],
+          delayOverrides: {},
+        },
+      });
+      if ("message" in result) throw new Error(result.message);
+      sent.length = 0;
+      return { db, id: result.scheduledEmails[0].id };
+    }
+    /** Deletes the template and gives its slug to a new one. */
+    async function replaceTemplate(fromAddress: string | null) {
+      const db = getDb();
+      await db.delete(emailTemplates);
+      await createTestTemplate({
+        id: "another",
+        slug: "hello",
+        subject: "Another",
+        fromAddress,
+      });
+    }
+    const stepStatus = async (id: string) =>
+      (
+        await getDb()
+          .select({ status: sequenceEmails.status })
+          .from(sequenceEmails)
+          .where(eq(sequenceEmails.id, id))
+      )[0].status;
+    const failures = () =>
+      getDb()
+        .select({ summary: auditEvents.summary })
+        .from(auditEvents)
+        .where(eq(auditEvents.action, "sequence.step_failed"));
+
+    it("is not sent when its name now belongs to one the enroller may not use", async () => {
+      const { db, id } = await enrolled();
+      await replaceTemplate("other@test.com");
+      await processSequenceEmail(db as never, sender, isolated, id);
+
+      expect(sent).toEqual([]);
+      expect(await stepStatus(id)).toBe("failed");
+      expect((await db.select().from(sequenceEnrollments))[0].status).toBe(
+        "completed",
+      );
+      expect(await failures()).toEqual([
+        {
+          summary:
+            'Step 1 of an enrollment was not sent: the name "hello" now belongs to another template, which the person who enrolled the contact may not use',
+        },
+      ]);
+    });
+
+    it("says so when it was deleted", async () => {
+      const { db, id } = await enrolled();
+      await db.delete(emailTemplates);
+      await processSequenceEmail(db as never, sender, isolated, id);
+      expect(await stepStatus(id)).toBe("failed");
+      expect(await failures()).toEqual([
+        {
+          summary:
+            'Step 1 of an enrollment was not sent: its template "hello" no longer exists',
+        },
+      ]);
+    });
+
+    it("is sent when the new one is shared, when it only moved, and for an older enrollment", async () => {
+      const shared = await enrolled();
+      await replaceTemplate(null);
+      await processSequenceEmail(
+        shared.db as never,
+        sender,
+        isolated,
+        shared.id,
+      );
+      expect(sent).toEqual(["Another"]);
+
+      await cleanDb();
+      const moved = await enrolled();
+      await moved.db
+        .update(emailTemplates)
+        .set({ fromAddress: "other@test.com" });
+      await processSequenceEmail(moved.db as never, sender, isolated, moved.id);
+      expect(sent).toEqual(["Ours"]);
+
+      await cleanDb();
+      const older = await enrolled();
+      await older.db.update(sequenceEnrollments).set({ enrolledBy: null });
+      await older.db.update(sequenceEmails).set({ templateId: null });
+      await replaceTemplate("other@test.com");
+      await processSequenceEmail(older.db as never, sender, isolated, older.id);
+      expect(sent).toEqual(["Another"]);
+    });
   });
 });

@@ -68,9 +68,19 @@ Review that diff carefully; newly added worker files should be error-free rather
 
 Web tests use jsdom for `localStorage` and `sessionStorage`. Node 25 and newer also provide experimental built-in web storage, which can shadow jsdom's globals, so `vitest.config.web.ts` passes `--no-experimental-webstorage` to its test workers. Node 22 accepts the same negated flag, keeping local and CI behavior aligned.
 
-## API explorer
+## API description
 
-The API is generated from Zod schemas in `worker/src/routers/`. Each running worker exposes an OpenAPI 3.0 spec at `/doc` (JSON) and an interactive explorer at `/swagger-ui`. Both are public — no auth required to read the spec.
+The API is generated from Zod schemas in `worker/src/routers/`. Each running worker exposes an OpenAPI 3.0 spec at `/doc` (JSON). It is public — no auth required to read it. To browse it, open that address or a saved copy in the OpenAPI viewer of your choice: Postyard has no viewer page of its own, because the usual ones run a script from another host with the rights of your site.
+
+## Scripts in a page
+
+HTML pages are sent with `script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'` (`applyHtmlHeaders` in `worker/src/index.ts`). So a script is always a file of the app: no inline `<script>`, no other host, and no `eval` or `new Function`. The script that sets the theme before the first paint is `public/theme.js`.
+
+`yarn dev` sends pages without that policy, because Vite's development server puts a script of its own in the page. After adding a package to the web app, check the built app too: `yarn build`, then `yarn vite preview`, and look for policy errors in the browser's console.
+
+## The HTML of a message
+
+Anything that shows the HTML of a message or a signature uses `src/components/MailHtml.tsx`, never `dangerouslySetInnerHTML`; a print window uses `printMail` in `src/lib/mail-box.ts`. It sanitizes the HTML, leaves out the controls of a form, and puts it in a shadow root inside a box that keeps its painting and positions. The app's styles do not reach in there: how the app styles mail text (paragraphs, links, quotes, images) is in `src/styles/mail-html.css`, one `look` for each view. In a unit test, read the message through `shadowRoot`; Playwright's locators find it as usual. For HTML that goes out in a reply or a forward, use `sanitizeEmailHtml`.
 
 ## End-to-end tests
 

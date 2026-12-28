@@ -1,13 +1,17 @@
 import { useState } from "react";
 import { authClient } from "@/lib/auth-client";
 import { WordmarkLarge } from "@/components/Wordmark";
+import { useBranding } from "@/lib/branding";
+import { useSignOut } from "@/lib/use-sign-out";
 
 export default function SetupPasskeyPage() {
+  const { brandName } = useBranding();
   const [error, setError] = useState("");
-  const [loading, setLoading] = useState(false);
+  const signOut = useSignOut(setError);
+  const [loading, setLoading] = useState<"register" | "sign-out" | null>(null);
 
   async function handleRegister() {
-    setLoading(true);
+    setLoading("register");
     setError("");
     try {
       const result = await authClient.passkey.addPasskey();
@@ -19,8 +23,16 @@ export default function SetupPasskeyPage() {
     } catch {
       setError("Passkey registration failed. Please try again.");
     } finally {
-      setLoading(false);
+      setLoading(null);
     }
+  }
+
+  // The way to another account: /login sends a signed-in person back here.
+  async function handleSignOut() {
+    setLoading("sign-out");
+    setError("");
+    await signOut();
+    setLoading(null);
   }
 
   return (
@@ -28,11 +40,12 @@ export default function SetupPasskeyPage() {
       <WordmarkLarge />
       <div className="pt-auth-card">
         <div className="mb-6">
-          <h2 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-text-primary">
+          <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-text-primary">
             Register a passkey
-          </h2>
+          </h1>
           <p className="mt-1.5 text-[13.5px] leading-relaxed text-text-secondary">
-            For security, you must register a passkey before accessing Postyard.
+            For security, you must register a passkey before accessing{" "}
+            {brandName}.
           </p>
         </div>
         {error && (
@@ -46,9 +59,17 @@ export default function SetupPasskeyPage() {
         <button
           className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-accent px-4 text-[13.5px] font-medium text-accent-foreground shadow-card transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
           onClick={handleRegister}
-          disabled={loading}
+          disabled={loading !== null}
         >
-          {loading ? "Registering…" : "Register passkey"}
+          {loading === "register" ? "Registering…" : "Register passkey"}
+        </button>
+        <button
+          type="button"
+          onClick={handleSignOut}
+          disabled={loading !== null}
+          className="mt-4 block w-full text-center text-[13px] text-text-secondary transition-colors hover:text-text-primary"
+        >
+          {loading === "sign-out" ? "Signing out…" : "Sign out"}
         </button>
       </div>
     </div>

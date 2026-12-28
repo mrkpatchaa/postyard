@@ -20,6 +20,9 @@ import {
 } from "lucide-react";
 import { usePreferences } from "@/lib/preferences";
 import { useSession } from "@/lib/auth-client";
+import { useKeyHint } from "@/lib/default-layout-settings";
+import { findOpener, returnFocus } from "@/lib/return-focus";
+import { useMyInboxes } from "@/hooks/useMyInboxes";
 import { fetchGroupedPeople, type GroupedItem } from "@/lib/api";
 import { ADMIN_LINKS, MAIL_VIEWS, mailViewHref } from "./nav";
 import { useWorkspaceLinks } from "./useWorkspaceLinks";
@@ -50,9 +53,12 @@ export default function CommandPalette({
 
 function Palette_({ onCompose }: { onCompose?: () => void }) {
   const { resolvedMode, setPreferences } = usePreferences();
+  const keyHint = useKeyHint();
   const navigate = useNavigate();
   const { data: session } = useSession();
   const isAdmin = session?.user?.role === "admin";
+  const { inboxes } = useMyInboxes(!isAdmin);
+  const canCreateTemplate = isAdmin || (inboxes !== null && inboxes.length > 0);
   const [q, setQ] = useState("");
   const [people, setPeople] = useState<GroupedItem[]>([]);
   const [sel, setSel] = useState(0);
@@ -61,7 +67,9 @@ function Palette_({ onCompose }: { onCompose?: () => void }) {
   const close = () => shellStore.set({ cmdk: false });
 
   useEffect(() => {
+    const opener = findOpener();
     inputRef.current?.focus();
+    return () => returnFocus(opener);
   }, []);
 
   useEffect(() => {
@@ -143,28 +151,32 @@ function Palette_({ onCompose }: { onCompose?: () => void }) {
               key: "a:compose",
               group: "Actions" as const,
               label: "New message",
-              meta: "C",
+              meta: keyHint("C"),
               icon: PenSquare,
               run: act(onCompose),
             },
           ]
         : []),
-      {
-        key: "a:template",
-        group: "Actions",
-        label: "New template",
-        icon: FilePlus2,
-        run: go("/templates/new"),
-      },
-      {
-        key: "a:sequence",
-        group: "Actions",
-        label: "New sequence",
-        icon: ListPlus,
-        run: go("/sequences/new"),
-      },
+      ...(canCreateTemplate
+        ? [
+            {
+              key: "a:template",
+              group: "Actions" as const,
+              label: "New template",
+              icon: FilePlus2,
+              run: go("/templates/new"),
+            },
+          ]
+        : []),
       ...(isAdmin
         ? [
+            {
+              key: "a:sequence",
+              group: "Actions" as const,
+              label: "New sequence",
+              icon: ListPlus,
+              run: go("/sequences/new"),
+            },
             {
               key: "a:invite",
               group: "Actions" as const,
@@ -200,7 +212,7 @@ function Palette_({ onCompose }: { onCompose?: () => void }) {
         key: "a:keys",
         group: "Actions",
         label: "Keyboard shortcuts",
-        meta: "?",
+        meta: keyHint("?"),
         icon: Keyboard,
         run: act(() => shellStore.set({ keys: true })),
       },
@@ -235,7 +247,17 @@ function Palette_({ onCompose }: { onCompose?: () => void }) {
     );
     return [...peopleEntries, ...matchedActions, ...matchedPages];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, people, isAdmin, navigate, onCompose, resolvedMode, workspaceLinks]);
+  }, [
+    q,
+    people,
+    isAdmin,
+    canCreateTemplate,
+    navigate,
+    onCompose,
+    resolvedMode,
+    workspaceLinks,
+    keyHint,
+  ]);
 
   useEffect(() => setSel(0), [q, people]);
 
@@ -246,17 +268,30 @@ function Palette_({ onCompose }: { onCompose?: () => void }) {
     el?.scrollIntoView({ block: "nearest" });
   }, [sel]);
 
+  function moveTo(next: number, e: React.KeyboardEvent) {
+    e.preventDefault();
+    setSel(next);
+    // On a result, the focus moves with the highlight: Enter presses the result
+    // that has the focus.
+    if (e.target !== inputRef.current)
+      listRef.current
+        ?.querySelector<HTMLElement>(`[data-idx="${next}"]`)
+        ?.focus();
+  }
+
   function onKey(e: React.KeyboardEvent) {
+    // From the result that has the focus: results that arrive later put the
+    // highlight back on the first one.
+    const at = Number((e.target as HTMLElement).dataset.idx ?? sel);
     if (e.key === "Escape") {
       e.preventDefault();
       close();
     } else if (e.key === "ArrowDown") {
-      e.preventDefault();
-      setSel((s) => Math.min(entries.length - 1, s + 1));
+      moveTo(Math.min(entries.length - 1, at + 1), e);
     } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setSel((s) => Math.max(0, s - 1));
-    } else if (e.key === "Enter") {
+      moveTo(Math.max(0, at - 1), e);
+    } else if (e.key === "Enter" && e.target === inputRef.current) {
+      // On a result, Enter presses that result.
       e.preventDefault();
       entries[sel]?.run();
     }
@@ -315,6 +350,7 @@ function Palette_({ onCompose }: { onCompose?: () => void }) {
                         className="pt-cmd-item"
                         data-selected={i === sel}
                         onMouseMove={() => setSel(i)}
+                        onFocus={() => setSel(i)}
                         onClick={e.run}
                       >
                         <span className="ic">

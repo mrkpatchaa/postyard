@@ -176,6 +176,7 @@ cp .dev.vars.example .dev.vars
 
 Edit `.dev.vars`:
 
+- `DEMO_MODE` — the example sets it to `1`, because the end-to-end tests need it. **No mail leaves while it is on**: a send looks sent, but only an inbox pointed at a connected Gmail or Outlook mailbox really sends. Remove the line to send real mail from `yarn dev`, and never set it in production
 - `BAVIMAIL_API_KEY` and `BAVIMAIL_ALIAS_ID` — your Bavimail bearer token and alias UUID (only if using Bavimail; both must be set)
 - `POSTMARK_API_KEY` — your Postmark server API token (only if using Postmark)
 - `RESEND_API_KEY` — your Resend API key (omit if using Cloudflare Email Sending, Bavimail, or Postmark)
@@ -224,6 +225,8 @@ yarn deploy
 ```
 
 Visit your deployed URL to create your first admin account. Once signed in, go to **Inboxes** to name your inbound addresses and **Users** to invite additional team members.
+
+An install asks search engines not to list it (`noindex, nofollow` in every page and header). `robots.txt` blocks nothing, because a search engine must read a page to see that rule. The app loads its fonts from itself, not from another host.
 
 With Cloudflare Email Sending, subscribe the queue to each sending domain's events so bounces and complaints reach Postyard ([Email providers](email-providers.md#bounces-and-complaints)).
 

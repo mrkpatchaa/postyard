@@ -1,14 +1,19 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { authClient } from "@/lib/auth-client";
+import SetupUnchecked from "@/components/SetupUnchecked";
 import { WordmarkLarge } from "@/components/Wordmark";
 import { useBranding } from "@/lib/branding";
+import { fetchSetupStatus } from "@/lib/setup-status";
 
-type Status = "checking" | "available" | "unavailable" | "migration-required";
+type Status =
+  | "checking"
+  | "available"
+  | "unavailable"
+  | "unchecked"
+  | "migration-required";
 
-type SetupStatusResponse = {
-  setupRequired?: boolean;
-  codeRequired?: boolean;
+type SetupRefusal = {
   error?: string;
   code?: string;
   command?: string;
@@ -18,6 +23,7 @@ export default function OnboardingPage() {
   const navigate = useNavigate();
   const { passkeyRequired } = useBranding();
   const [status, setStatus] = useState<Status>("checking");
+  const [attempt, setAttempt] = useState(0);
   const [codeRequired, setCodeRequired] = useState(false);
   const [code, setCode] = useState("");
   const [name, setName] = useState("");
@@ -25,31 +31,32 @@ export default function OnboardingPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [migrationRequired, setMigrationRequired] =
-    useState<SetupStatusResponse | null>(null);
+    useState<SetupRefusal | null>(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch("/api/setup/status");
-        const data = (await res.json()) as SetupStatusResponse;
+        const setup = await fetchSetupStatus();
         if (cancelled) return;
-        if (!res.ok && data.code === "DATABASE_MIGRATION_REQUIRED") {
-          setMigrationRequired(data);
+        if (setup.state === "migration-required") {
+          setMigrationRequired(setup);
           setStatus("migration-required");
-          return;
+        } else if (setup.state === "open") {
+          setCodeRequired(setup.codeRequired);
+          setStatus("available");
+        } else {
+          setStatus("unavailable");
         }
-        setCodeRequired(data.codeRequired === true);
-        setStatus(data.setupRequired ? "available" : "unavailable");
       } catch {
-        if (!cancelled) setStatus("unavailable");
+        if (!cancelled) setStatus("unchecked");
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [attempt]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -67,15 +74,15 @@ export default function OnboardingPage() {
         }),
       });
       if (!res.ok) {
-        const data = (await res
-          .json()
-          .catch(() => ({}))) as SetupStatusResponse;
+        const data = (await res.json().catch(() => ({}))) as SetupRefusal;
         setError(data.error || "Setup failed");
         if (res.status === 503 && data.code === "DATABASE_MIGRATION_REQUIRED") {
           setMigrationRequired(data);
           setStatus("migration-required");
         }
-        if (res.status === 403) setStatus("unavailable");
+        // Any other refusal, a wrong setup code for one, leaves setup open:
+        // the form stays, with the server's text.
+        if (data.code === "SETUP_CLOSED") setStatus("unavailable");
         return;
       }
       const result = await authClient.signIn.email({ email, password });
@@ -95,14 +102,25 @@ export default function OnboardingPage() {
     return <p className="text-sm text-chrome-dim">Loading…</p>;
   }
 
+  if (status === "unchecked") {
+    return (
+      <SetupUnchecked
+        onRetry={() => {
+          setStatus("checking");
+          setAttempt((n) => n + 1);
+        }}
+      />
+    );
+  }
+
   if (status === "migration-required") {
     return (
       <div className="flex w-full max-w-[420px] flex-col items-center gap-7">
         <WordmarkLarge />
         <div className="pt-auth-card">
-          <h2 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-text-primary">
+          <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-text-primary">
             Database migration required
-          </h2>
+          </h1>
           <p className="mt-3 text-[13.5px] leading-relaxed text-text-secondary">
             {migrationRequired?.error ||
               "The production database has not been initialized yet."}
@@ -127,9 +145,9 @@ export default function OnboardingPage() {
       <div className="flex w-full max-w-[420px] flex-col items-center gap-7">
         <WordmarkLarge />
         <div className="pt-auth-card">
-          <h2 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-text-primary">
+          <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-text-primary">
             Setup complete
-          </h2>
+          </h1>
           <p className="mt-3 text-[13.5px] leading-relaxed text-text-secondary">
             An administrator account already exists. Please sign in instead.
           </p>
@@ -149,9 +167,9 @@ export default function OnboardingPage() {
       <WordmarkLarge />
       <div className="pt-auth-card">
         <div className="mb-6">
-          <h2 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-text-primary">
+          <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-text-primary">
             Welcome
-          </h2>
+          </h1>
           <p className="mt-1.5 text-[13.5px] leading-relaxed text-text-secondary">
             Create the first administrator account to get started.
           </p>

@@ -21,11 +21,14 @@ import {
   X,
 } from "lucide-react";
 import { fetchGroupedPeople, type GroupedItem } from "@/lib/api";
-import { signOut, useSession } from "@/lib/auth-client";
+import { useSession } from "@/lib/auth-client";
+import { readRecentSearches, writeRecentSearches } from "@/lib/recent-searches";
+import { useSignOut } from "@/lib/use-sign-out";
 import { useBranding } from "@/lib/branding";
+import { useKeyHint } from "@/lib/default-layout-settings";
 import { itemTitle } from "@/hooks/useMailList";
 import { cn } from "@/lib/utils";
-import { useOutlook } from "./context";
+import { useGo, useOutlook } from "./context";
 import {
   Menu,
   MenuContent,
@@ -68,36 +71,13 @@ export function useAppLinks() {
   );
 }
 
-export async function doSignOut(navigate: (to: string) => void) {
-  try {
-    await signOut();
-  } finally {
-    navigate("/login");
-  }
-}
-
-const RECENT_KEY = "saasmail.outlook.recentSearches";
-function readRecent(): string[] {
-  try {
-    const v = JSON.parse(window.localStorage.getItem(RECENT_KEY) || "[]");
-    return Array.isArray(v)
-      ? v.filter((x) => typeof x === "string").slice(0, 6)
-      : [];
-  } catch {
-    return [];
-  }
-}
 function rememberSearch(q: string) {
-  try {
-    const next = [q, ...readRecent().filter((r) => r !== q)].slice(0, 6);
-    window.localStorage.setItem(RECENT_KEY, JSON.stringify(next));
-  } catch {
-    /* ignore */
-  }
+  const others = readRecentSearches("outlook").filter((r) => r !== q);
+  writeRecentSearches("outlook", [q, ...others].slice(0, 6));
 }
 
 function SearchBox() {
-  const navigate = useNavigate();
+  const go = useGo();
   const location = useLocation();
   const [params] = useSearchParams();
   const onInbox =
@@ -108,7 +88,10 @@ function SearchBox() {
     params.get("scope") === "current" ? "current" : "all",
   );
   const [focused, setFocused] = useState(false);
-  const recent = useMemo(() => (focused ? readRecent() : []), [focused]);
+  const recent = useMemo(
+    () => (focused ? readRecentSearches("outlook") : []),
+    [focused],
+  );
   const [suggestions, setSuggestions] = useState<GroupedItem[]>([]);
   const [active, setActive] = useState(-1);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -157,13 +140,13 @@ function SearchBox() {
       next.delete("q");
       next.delete("scope");
     }
-    navigate(`/?${next.toString()}`);
+    go(`/?${next.toString()}`);
     setFocused(false);
     inputRef.current?.blur();
   }
 
   function openItem(it: GroupedItem) {
-    navigate(`/?open=${it.type}:${encodeURIComponent(it.id)}`);
+    go(`/?open=${it.type}:${encodeURIComponent(it.id)}`);
     setFocused(false);
     inputRef.current?.blur();
   }
@@ -331,7 +314,10 @@ function SearchBox() {
 }
 
 export default function SuiteHeader() {
+  const keyHint = useKeyHint();
+  const signOut = useSignOut();
   const navigate = useNavigate();
+  const go = useGo();
   const { brandName } = useBranding();
   const { data: session } = useSession();
   const apps = useAppLinks();
@@ -355,7 +341,7 @@ export default function SuiteHeader() {
                   key={a.path}
                   label={a.label}
                   icon={<a.icon size={20} />}
-                  onSelect={() => navigate(a.path)}
+                  onSelect={() => go(a.path)}
                 />
               ))}
             </div>
@@ -363,7 +349,7 @@ export default function SuiteHeader() {
         </Menu>
         <button
           type="button"
-          onClick={() => navigate("/")}
+          onClick={() => go("/")}
           className="ol-suite-brand"
         >
           {brandName}
@@ -396,7 +382,7 @@ export default function SuiteHeader() {
             <MenuItem
               icon={<Keyboard size={16} />}
               onSelect={() => setShortcutsOpen(true)}
-              shortcut="?"
+              shortcut={keyHint("?")}
             >
               Keyboard shortcuts
             </MenuItem>
@@ -406,7 +392,7 @@ export default function SuiteHeader() {
           <MenuTrigger asChild>
             <button
               type="button"
-              className="ol-suite-me"
+              className="ol-suite-me tap relative"
               aria-label="Account manager"
               title={userName}
             >
@@ -428,13 +414,13 @@ export default function SuiteHeader() {
             <MenuSeparator />
             <MenuItem
               icon={<Settings size={16} />}
-              onSelect={() => navigate("/settings")}
+              onSelect={() => go("/settings")}
             >
               Account settings
             </MenuItem>
             <MenuItem
               icon={<LogOut size={16} />}
-              onSelect={() => void doSignOut(navigate)}
+              onSelect={() => void signOut()}
             >
               Sign out
             </MenuItem>

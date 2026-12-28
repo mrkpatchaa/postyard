@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
+import { sendIdempotency } from "../db/send-idempotency.schema";
 import type { ParsedFile } from "./multipart-send";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -65,7 +67,7 @@ export function idempotencyKeyOf(
       };
 }
 
-async function sha256Hex(data: Uint8Array | string): Promise<string> {
+export async function sha256Hex(data: Uint8Array | string): Promise<string> {
   const bytes =
     typeof data === "string" ? new TextEncoder().encode(data) : data;
   const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
@@ -240,6 +242,11 @@ export async function withIdempotency<T>(
     now?: number;
     /** The status a send accepted before its request finished answers with. */
     acceptedStatus?: number;
+    /**
+     * Runs in one transaction with the key's completion, once the message is
+     * accepted. Nothing of it runs for a send that failed.
+     */
+    onAccepted?: BatchItem<"sqlite"> | null;
   },
   run: () => Promise<IdempotentResponse<T>>,
 ): Promise<IdempotentOutcome<T>> {
@@ -291,23 +298,29 @@ export async function withIdempotency<T>(
   // This claim only: a takeover has a later created_at.
   const ours = sql`user_id = ${userId} AND key = ${key} AND created_at = ${now}`;
   const complete = async (response: IdempotentResponse<T>) => {
-    const write = () =>
-      db.run(sql`
-        UPDATE send_idempotency SET
-          status = 'completed',
-          response_status = ${response.status},
-          response_body = ${JSON.stringify(response.body)},
-          sent_email_id = ${response.sentEmailId ?? null},
-          completed_at = ${Math.floor(Date.now() / 1000)}
-        WHERE ${ours}
-      `);
+    const isAccepted = response.status >= 200 && response.status < 300;
+    const write = async (also = claim.onAccepted) => {
+      const completion = db
+        .update(sendIdempotency)
+        .set({
+          status: "completed",
+          responseStatus: response.status,
+          responseBody: JSON.stringify(response.body),
+          sentEmailId: response.sentEmailId ?? null,
+          completedAt: Math.floor(Date.now() / 1000),
+        })
+        .where(ours);
+      if (also && isAccepted) await db.batch([completion, also]);
+      else await completion;
+    };
     // The message is out: failing here must not fail the request, but a key
     // left pending could be taken over later, so try twice.
     try {
       await write();
     } catch {
       try {
-        await write();
+        // Without the rest: the key matters most.
+        await write(null);
       } catch (error) {
         console.error(`[idempotency] key ${key} not completed:`, error);
       }
@@ -351,6 +364,27 @@ export async function withIdempotency<T>(
 
   await complete(response);
   return { ...response, replayed: false };
+}
+
+/**
+ * Whether the message with this key was accepted, or may be at any moment: its
+ * text is no draft any more.
+ */
+export async function isSentOrSending(
+  db: Db,
+  userId: string,
+  key: string,
+  now = Math.floor(Date.now() / 1000),
+): Promise<boolean> {
+  const rows = await db.all(sql`
+    SELECT 1 FROM send_idempotency
+    WHERE user_id = ${userId} AND key = ${key}
+      AND (
+        (status = 'completed' AND response_status < 300)
+        OR (status = 'pending' AND created_at >= ${now - IDEMPOTENCY_STALE_SECONDS})
+      )
+  `);
+  return rows.length > 0;
 }
 
 /**

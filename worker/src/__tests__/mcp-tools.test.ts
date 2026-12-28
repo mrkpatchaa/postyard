@@ -16,6 +16,7 @@ import { auditEvents } from "../db/audit-events.schema";
 import { emails } from "../db/emails.schema";
 import { customerPeople, customers } from "../db/customers.schema";
 import { people } from "../db/people.schema";
+import { outboxEmails } from "../db/outbox-emails.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import {
   ALL_SCOPES,
@@ -689,6 +690,33 @@ describe("MCP tools", () => {
         recipient: "everyone",
       });
       expect(invalid.isError).toBe(true);
+    });
+
+    it("reports a template of another inbox as not found, and sends nothing", async () => {
+      await createTestTemplate({
+        slug: "theirs",
+        subject: "Theirs",
+        bodyHtml: "<p>Theirs</p>",
+        fromAddress: OTHER,
+      });
+      const before = await getDb().select().from(sentEmails);
+
+      const sent = await callTool(memberToken, "send_template", {
+        slug: "theirs",
+        to: "alice@example.com",
+        fromAddress: MINE,
+      });
+      const replied = await callTool(memberToken, "reply_email", {
+        emailId: "e-mine",
+        fromAddress: MINE,
+        templateSlug: "theirs",
+      });
+
+      expect([sent.isError, replied.isError]).toEqual([true, true]);
+      expect(sent.text).toContain("Template not found");
+      expect(replied.text).toContain("Template not found");
+      expect(await getDb().select().from(sentEmails)).toEqual(before);
+      expect(await getDb().select().from(outboxEmails)).toHaveLength(0);
     });
 
     it("sends once for a repeated idempotencyKey and replays the result", async () => {

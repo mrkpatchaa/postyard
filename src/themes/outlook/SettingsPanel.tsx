@@ -1,11 +1,11 @@
 import { useEffect, useRef } from "react";
-import { useNavigate } from "react-router-dom";
 import { ExternalLink, Monitor, Moon, Sun, X } from "lucide-react";
 import { usePreferences } from "@/lib/preferences";
 import type { UiTheme } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import {
   ALL_QUICK_ACTIONS,
+  useGo,
   useOutlook,
   type QuickAction,
   type ReadingPanePos,
@@ -57,7 +57,7 @@ function Radio<T extends string>({
  * which mail layout to use, with a link to the full settings page.
  */
 export function SettingsBody({ onDone }: { onDone?: () => void }) {
-  const navigate = useNavigate();
+  const go = useGo();
   const { colorMode, density, uiTheme, setPreferences } = usePreferences();
   const o = useOutlook();
   const [common, setCommon] = useUndoSendSetting();
@@ -302,7 +302,7 @@ export function SettingsBody({ onDone }: { onDone?: () => void }) {
         className="ol-link inline-flex items-center gap-1.5 self-start text-[14px]"
         onClick={() => {
           onDone?.();
-          navigate("/settings");
+          go("/settings");
         }}
       >
         View all settings

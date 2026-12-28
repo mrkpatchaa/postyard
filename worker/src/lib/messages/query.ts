@@ -3,7 +3,7 @@ import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { attachments } from "../../db/attachments.schema";
 import { messageMailboxes } from "../../db/message-mailboxes.schema";
 import { conversationKeySql } from "./conversation-state";
-import { escapeFts, escapeLike } from "../helpers";
+import { containsText, escapeFts } from "../helpers";
 import {
   inboxScopeSql,
   jsonList,
@@ -256,7 +256,7 @@ function threadKeysScope(
 
 function fromScope(column: SQL, value: string | undefined): SQL {
   if (value === undefined) return sql``;
-  return sql`AND lower(${column}) LIKE ${`%${escapeLike(value.toLowerCase())}%`} ESCAPE '\\'`;
+  return sql`AND ${containsText(column, value.toLowerCase())}`;
 }
 
 function equalsScope(column: SQL, value: string | undefined): SQL {
@@ -633,13 +633,13 @@ function receivedSearch(
   if (mode === "body") {
     return {
       join: sql``,
-      where: sql`AND e.body_text LIKE ${`%${escapeLike(value)}%`} ESCAPE '\\'`,
+      where: sql`AND ${containsText(sql`e.body_text`, value)}`,
     };
   }
 
   return {
     join: sql``,
-    where: sql`AND e.subject LIKE ${`%${escapeLike(value)}%`} ESCAPE '\\'`,
+    where: sql`AND ${containsText(sql`e.subject`, value)}`,
   };
 }
 
@@ -647,16 +647,15 @@ function sentSearch(search: string | undefined, mode: MessageSearchMode): SQL {
   const value = search?.trim();
   if (!value) return sql``;
 
-  const pattern = `%${escapeLike(value)}%`;
   if (mode === "body") {
-    return sql`AND se.body_text LIKE ${pattern} ESCAPE '\\'`;
+    return sql`AND ${containsText(sql`se.body_text`, value)}`;
   }
   return mode === "fulltext"
     ? sql`AND (
-        se.subject LIKE ${pattern} ESCAPE '\\'
-        OR se.body_text LIKE ${pattern} ESCAPE '\\'
+        ${containsText(sql`se.subject`, value)}
+        OR ${containsText(sql`se.body_text`, value)}
       )`
-    : sql`AND se.subject LIKE ${pattern} ESCAPE '\\'`;
+    : sql`AND ${containsText(sql`se.subject`, value)}`;
 }
 
 type ArmWindow = {

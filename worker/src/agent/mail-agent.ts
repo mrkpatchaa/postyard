@@ -8,8 +8,6 @@ import { eq, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import {
   convertToModelMessages,
-  createUIMessageStream,
-  createUIMessageStreamResponse,
   getToolName,
   InvalidToolApprovalSignatureError,
   isStepCount,
@@ -24,6 +22,8 @@ import { agentSessions } from "../db/agent-sessions.schema";
 import { users } from "../db/auth.schema";
 import { senderIdentities } from "../db/sender-identities.schema";
 import { createDb } from "../db/client";
+import { limitAgentTurn } from "../lib/api-rate-limit";
+import { isBanned } from "../lib/ban";
 import { AGENT_PLAYBOOK_INTRO } from "../lib/agent/playbook";
 import {
   isInboxAllowed,
@@ -123,6 +123,8 @@ export async function resolveMailAgentUser(
       name: users.name,
       email: users.email,
       role: users.role,
+      banned: users.banned,
+      banExpires: users.banExpires,
     })
     .from(agentSessions)
     .innerJoin(users, eq(agentSessions.userId, users.id))
@@ -131,7 +133,11 @@ export async function resolveMailAgentUser(
     )
     .limit(1);
 
-  return row ?? null;
+  // An open agent socket is authorised only when it connects, so each message
+  // and each turn checks for a ban again.
+  if (!row || isBanned(row)) return null;
+  const { banned: _banned, banExpires: _banExpires, ...user } = row;
+  return user;
 }
 
 const MAIL_AGENT_BASE_INSTRUCTIONS = `You are Postyard's native mail agent. You act only as the signed-in user and only through the provided tools.
@@ -422,11 +428,13 @@ function expireInvalidApprovedResponses(messages: UIMessage[]): {
   };
 }
 
-function persistableExpiredMessages(
+/** Settles these approvals as not run, for the reason the card then shows. */
+function denyApprovals(
   messages: UIMessage[],
-  expiredApprovalIds: Set<string>,
+  approvalIds: Set<string>,
+  reason: string,
 ): UIMessage[] {
-  if (expiredApprovalIds.size === 0) return messages;
+  if (approvalIds.size === 0) return messages;
 
   return messages.map((message) => {
     if (message.role !== "assistant") return message;
@@ -434,25 +442,33 @@ function persistableExpiredMessages(
     let changed = false;
     const parts = message.parts.map((part) => {
       const approval = toolApproval(part);
-      if (
-        typeof approval?.id !== "string" ||
-        !expiredApprovalIds.has(approval.id)
-      ) {
+      if (typeof approval?.id !== "string" || !approvalIds.has(approval.id)) {
         return part;
       }
       changed = true;
       return {
         ...part,
         state: "output-denied",
-        approval: {
-          ...approval,
-          approved: false,
-          reason: AGENT_APPROVAL_EXPIRED_MESSAGE,
-        },
+        approval: { ...approval, approved: false, reason },
       } as typeof part;
     });
     return changed ? { ...message, parts } : message;
   });
+}
+
+/** The approvals the user just gave, whose actions have not run yet. */
+function approvedNow(messages: UIMessage[]): Set<string> {
+  const ids = new Set<string>();
+  const last = messages[messages.length - 1];
+  if (last?.role !== "assistant") return ids;
+  for (const part of last.parts) {
+    if ((part as { state?: string }).state !== "approval-responded") continue;
+    const approval = toolApproval(part);
+    if (approval?.approved === true && typeof approval.id === "string") {
+      ids.add(approval.id);
+    }
+  }
+  return ids;
 }
 
 export async function prepareApprovalMessages(
@@ -473,7 +489,11 @@ export async function prepareApprovalMessages(
     messages: expired.messages,
     persistedRepair:
       expired.expiredApprovalIds.size > 0
-        ? persistableExpiredMessages(messages, expired.expiredApprovalIds)
+        ? denyApprovals(
+            messages,
+            expired.expiredApprovalIds,
+            AGENT_APPROVAL_EXPIRED_MESSAGE,
+          )
         : null,
     settledApprovalIds: [...settled],
     hasCurrentExpiredApproval: expired.currentExpiredApprovalIds.size > 0,
@@ -544,39 +564,53 @@ function terminalToolCallIdsFromStep(content: readonly unknown[]): string[] {
 }
 
 /**
- * Records the approvals the user declined in the turn they are answered: a
- * tool part still in `approval-responded` with `approved: false`. Once the
- * turn has run the part is `output-denied`, so a later turn does not record
- * it again. (A finished step never carries the denial: the SDK reports it
- * before the step starts.) An expired approval is the system's doing and is
- * not recorded here.
+ * Records the approvals the user declined. The chat library settles a declined
+ * card as `output-denied` at once, with no reason; one with a reason was
+ * settled by the system and is not recorded here. The ledger holds the approval
+ * until its decline is recorded, and the event is stored under the approval's
+ * id, so that it is recorded once.
  */
 export async function auditDeclinedApprovals(
   audit: { db: DrizzleD1Database<any>; actor: AuditActor },
   messages: UIMessage[],
+  approvalLedger: AgentApprovalLedger,
 ): Promise<void> {
-  const last = messages[messages.length - 1];
-  if (!last || last.role !== "assistant") return;
-  for (const part of last.parts) {
-    if (!isToolUIPart(part)) continue;
-    const approval = toolApproval(part);
-    if (
-      (part as { state?: string }).state !== "approval-responded" ||
-      approval?.approved !== false
-    ) {
-      continue;
+  const declined = new Map<string, { tool: string; toolCallId?: string }>();
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    for (const part of message.parts) {
+      if (!isToolUIPart(part)) continue;
+      const approval = toolApproval(part);
+      if (
+        (part as { state?: string }).state !== "output-denied" ||
+        approval?.approved !== false ||
+        approval.reason ||
+        typeof approval.id !== "string"
+      ) {
+        continue;
+      }
+      declined.set(approval.id, {
+        tool: getToolName(part),
+        toolCallId: (part as { toolCallId?: string }).toolCallId,
+      });
     }
-    const toolName = getToolName(part);
+  }
+  if (declined.size === 0) return;
+
+  for (const { approvalId } of await approvalLedger.lookup([
+    ...declined.keys(),
+  ])) {
+    const details = declined.get(approvalId);
+    if (!details) continue;
     await runWithAudit(audit.actor, () =>
       recordAudit(audit.db, {
+        id: `agent-denied-${approvalId}`,
         action: AUDIT_ACTIONS.agentActionDenied,
-        summary: `The agent's request to run ${toolName} was declined`,
-        details: {
-          tool: toolName,
-          toolCallId: (part as { toolCallId?: string }).toolCallId,
-        },
+        summary: `The agent's request to run ${details.tool} was declined`,
+        details,
       }),
     );
+    await approvalLedger.remove([approvalId]);
   }
 }
 
@@ -636,6 +670,25 @@ export async function streamMailAgentTurn({
   });
 }
 
+/**
+ * Ends a turn with an error the chat shows; the model does not run.
+ *
+ * The stream fails instead of carrying an `error` part: for a part the chat
+ * library sends the error and the end of the turn as two frames, and a client
+ * that has not yet acknowledged a continued answer (an approval) gets only
+ * the end. A failed stream is one frame, both the error and the end.
+ */
+function refuseTurn(errorText: string): Response {
+  return new Response(
+    new ReadableStream({
+      pull(controller) {
+        controller.error(new Error(errorText));
+      },
+    }),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+}
+
 export async function runMailAgentChat({
   db,
   env,
@@ -659,7 +712,8 @@ export async function runMailAgentChat({
 }): Promise<Response> {
   const user = await resolveMailAgentUser(db, instanceName);
   if (!user) {
-    return Response.json({ error: "Agent session not found" }, { status: 404 });
+    // No body: the chat library would store one as the agent's answer.
+    return new Response(null, { status: 404 });
   }
 
   let model = modelOverride;
@@ -674,14 +728,36 @@ export async function runMailAgentChat({
     model = selected.model;
   }
 
+  if (approvalLedger) {
+    await auditDeclinedApprovals(
+      {
+        db,
+        actor: agentActor(
+          user,
+          mailAgentSessionIdForUser(instanceName, user.id),
+        ),
+      },
+      messages,
+      approvalLedger,
+    );
+  }
+
+  // Every turn passes here, also one that continues after an approval.
+  const wait = await limitAgentTurn(db, env as CloudflareBindings, user.id);
+  if (wait !== null) {
+    const minutes = Math.ceil(wait / 60);
+    const refusal = `Too many messages to the mail agent. Try again in ${minutes} ${minutes === 1 ? "minute" : "minutes"}.`;
+    // An action approved just now does not run. Stored on its card, or a
+    // reload and the user's other tabs would show it as approved.
+    const refused = approvedNow(messages);
+    if (refused.size > 0) {
+      await persistMessages?.(denyApprovals(messages, refused, refusal));
+      await approvalLedger?.remove([...refused]);
+    }
+    return refuseTurn(refusal);
+  }
+
   const prepared = await prepareApprovalMessages(messages, approvalLedger);
-  await auditDeclinedApprovals(
-    {
-      db,
-      actor: agentActor(user, mailAgentSessionIdForUser(instanceName, user.id)),
-    },
-    messages,
-  );
   if (prepared.persistedRepair && persistMessages) {
     await persistMessages(prepared.persistedRepair);
   }
@@ -696,16 +772,7 @@ export async function runMailAgentChat({
     // updates the DO transcript first; making the repair terminal
     // (output-denied) also means agents@0.24.0 reconcileMessages() overlays the
     // server denial onto any stale client approval-responded snapshot.
-    return createUIMessageStreamResponse({
-      stream: createUIMessageStream({
-        execute: ({ writer }) => {
-          writer.write({
-            type: "error",
-            errorText: AGENT_APPROVAL_EXPIRED_MESSAGE,
-          });
-        },
-      }),
-    });
+    return refuseTurn(AGENT_APPROVAL_EXPIRED_MESSAGE);
   }
 
   const toolApprovalSecret = await resolveAgentApprovalSecret(env);
@@ -760,7 +827,115 @@ type AgentApprovalLedgerRow = {
   created_at: number;
 };
 
+/** The WebSocket close code for "this connection is not allowed". */
+const POLICY_VIOLATION = 1008;
+
 export class MailAgent extends AIChatAgent<CloudflareBindings> {
+  #ownerCheck: Promise<unknown> = Promise.resolve();
+
+  constructor(ctx: DurableObjectState, env: CloudflareBindings) {
+    super(ctx, env);
+    // The route checks a socket only when it opens. The chat library stores,
+    // clears and answers from this handler, which it sets in its own
+    // constructor, so the check goes around it.
+    const handle = this.onMessage;
+    this.onMessage = async (connection, message) => {
+      if (this.isSubAgentPath() || !this.ownConnections().has(connection)) {
+        connection.close(POLICY_VIOLATION, "Not found");
+        return;
+      }
+      let allowed: boolean;
+      try {
+        allowed = await this.ownerMayGoOn();
+      } catch (error) {
+        console.error("[mail-agent] owner not checked:", error);
+        connection.close(1011, "Try again");
+        return;
+      }
+      if (!allowed) {
+        this.closeConnections();
+        return;
+      }
+      return handle(connection, message);
+    };
+
+    // The library settles a declined card here at once, but starts a turn only
+    // when every card of the batch is answered.
+    const settling = this as unknown as {
+      _applyToolApproval(toolCallId: string, ok: boolean): Promise<boolean>;
+    };
+    const settle = settling._applyToolApproval.bind(this);
+    settling._applyToolApproval = async (toolCallId, approved) => {
+      const settled = await settle(toolCallId, approved);
+      if (settled && !approved) this.ctx.waitUntil(this.auditDeclined());
+      return settled;
+    };
+  }
+
+  /** A card declined while the answer was still written is stored only now. */
+  protected async onChatResponse(): Promise<void> {
+    await this.auditDeclined();
+  }
+
+  private async auditDeclined(): Promise<void> {
+    if (this.isSubAgentPath()) return;
+    try {
+      const db = createDb(this.env);
+      const user = await resolveMailAgentUser(db, this.name);
+      if (!user) return;
+      const sessionId = mailAgentSessionIdForUser(this.name, user.id);
+      await auditDeclinedApprovals(
+        { db, actor: agentActor(user, sessionId) },
+        this.messages,
+        this.approvalLedger(),
+      );
+    } catch (error) {
+      console.error("[mail-agent] declined action not recorded:", error);
+    }
+  }
+
+  /** Runs at every wake: closes sockets opened on a sub-agent path. */
+  async onStart(): Promise<void> {
+    if (this.isSubAgentPath()) return;
+    const own = this.ownConnections();
+    for (const socket of this.ctx.getWebSockets()) {
+      if (!own.has(socket)) socket.close(POLICY_VIOLATION, "Not found");
+    }
+  }
+
+  /** True in a chat that another one opened under `/sub/`. */
+  private isSubAgentPath(): boolean {
+    return this.parentPath.length > 0;
+  }
+
+  /** The sockets to this chat, without those that lead to a sub-agent. */
+  private ownConnections(): Set<unknown> {
+    return new Set(
+      [...this.getConnections()].filter(
+        (connection) => !this._cf_connectionTargetsSubAgent(connection),
+      ),
+    );
+  }
+
+  private closeConnections(): void {
+    for (const connection of this.getConnections()) {
+      connection.close(POLICY_VIOLATION, "Not allowed");
+    }
+  }
+
+  /**
+   * Whether the chat still exists and its owner is not banned. One check at a
+   * time, so that messages are handled in the order they came in.
+   */
+  private ownerMayGoOn(): Promise<boolean> {
+    const check = this.#ownerCheck.then(
+      async () =>
+        (await resolveMailAgentUser(createDb(this.env), this.name)) !== null,
+    );
+    this.#ownerCheck = check.catch(() => undefined);
+    return check;
+  }
+
   private ensureApprovalLedger(): void {
     this.sql`
       CREATE TABLE IF NOT EXISTS agent_approval_ledger (
@@ -894,13 +1069,22 @@ export class MailAgent extends AIChatAgent<CloudflareBindings> {
     };
   }
 
+  /**
+   * No sub-agents here: the route checks the owner of the chat it names, not
+   * of one named after `/sub/`, which would run as that chat's user.
+   */
+  async onBeforeSubAgent(): Promise<Response> {
+    return Response.json({ error: "Not found" }, { status: 404 });
+  }
+
   async onChatMessage(
     _onFinish: unknown,
     options?: OnChatMessageOptions,
   ): Promise<Response> {
+    if (this.isSubAgentPath()) return new Response(null, { status: 404 });
     const db = createDb(this.env);
     const approvalLedger = this.approvalLedger();
-    return runMailAgentChat({
+    const response = await runMailAgentChat({
       db,
       env: this.env as MailAgentEnv,
       instanceName: this.name,
@@ -910,5 +1094,7 @@ export class MailAgent extends AIChatAgent<CloudflareBindings> {
       approvalLedger,
       persistMessages: (messages) => this.persistMessages(messages),
     });
+    if (response.status === 404) this.closeConnections();
+    return response;
   }
 }

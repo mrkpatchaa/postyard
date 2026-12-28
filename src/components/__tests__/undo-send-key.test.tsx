@@ -26,6 +26,8 @@ import {
   type Email,
 } from "@/lib/api";
 import { showToast, type ToastInit } from "@/lib/toast";
+import { copyOwner } from "@/lib/draft-copy";
+import { tabDrafts } from "@/lib/unsent-drafts";
 
 /**
  * Undo Send and the send's idempotency key are one flow in each composer
@@ -46,6 +48,9 @@ vi.mock("@/lib/api", () => ({
   saveDraft: vi.fn(),
   deleteDraft: vi.fn(),
   publishDraft: vi.fn(),
+}));
+vi.mock("@/lib/auth-client", () => ({
+  useSession: () => ({ data: { user: { id: "u1" } } }),
 }));
 vi.mock("@/lib/toast", () => ({ showToast: vi.fn() }));
 vi.mock("@/lib/default-layout-settings", () => ({
@@ -102,7 +107,7 @@ beforeEach(() => {
   vi.mocked(fetchTemplates).mockReset().mockResolvedValue([]);
   vi.mocked(fetchPersonEmails)
     .mockReset()
-    .mockResolvedValue({ emails: [], inboxes: [] });
+    .mockResolvedValue({ emails: [], inboxes: [], nextCursor: null });
   vi.mocked(fetchDraft).mockReset().mockResolvedValue(null);
   vi.mocked(fetchStats)
     .mockReset()
@@ -113,7 +118,7 @@ beforeEach(() => {
   vi.mocked(saveDraft)
     .mockReset()
     .mockResolvedValue({} as never);
-  vi.mocked(deleteDraft).mockReset().mockResolvedValue(undefined);
+  vi.mocked(deleteDraft).mockReset().mockResolvedValue(true);
   vi.mocked(publishDraft)
     .mockReset()
     .mockResolvedValue({} as never);
@@ -218,6 +223,15 @@ const PREFILL: ComposePrefill = {
   bodyText: "Hello there",
 };
 
+/** PREFILL as the server keeps it. */
+const SAVED = {
+  toAddress: PREFILL.to,
+  subject: PREFILL.subject,
+  bodyHtml: PREFILL.bodyHtml,
+  bodyText: PREFILL.bodyText,
+  updatedAt: 1,
+};
+
 /** A compose window whose owner reopens it on Undo or a failed send. */
 function ComposeHarness() {
   const [state, setState] = useState<{
@@ -237,7 +251,7 @@ function ComposeHarness() {
 /** The draft the window was opened from, as the server holds it. */
 function savedDraftOn(contextKey: string) {
   vi.mocked(fetchDraft).mockImplementation(async (key) =>
-    key === contextKey ? ({ contextKey, updatedAt: 1 } as Draft) : null,
+    key === contextKey ? ({ ...SAVED, contextKey } as Draft) : null,
   );
 }
 
@@ -339,7 +353,10 @@ describe("ComposeModal: Undo Send and the send key", () => {
     expect(keyOf(mSend.mock.calls[1])).toBe(key);
     expect(sessionStorage.getItem(SLOT_KEY)).toBeNull();
     // The sent message's own draft slot is the one removed.
-    expect(vi.mocked(deleteDraft)).toHaveBeenCalledWith("draft:x1");
+    expect(vi.mocked(deleteDraft)).toHaveBeenCalledWith(
+      "draft:x1",
+      expect.objectContaining(SAVED),
+    );
   });
 });
 
@@ -376,11 +393,16 @@ describe("a /mail draft sent while a new message is open", () => {
     act(() => api!.open("draft:B"));
     await afterWindow();
     expect(mSend).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(deleteDraft)).toHaveBeenCalledWith("draft:A");
+    expect(vi.mocked(deleteDraft)).toHaveBeenCalledWith(
+      "draft:A",
+      expect.objectContaining(SAVED),
+    );
   });
 });
 
 // ── ChatQuickReply ──────────────────────────────────────────────────────
+
+const BOX_KEY = "saasmail:send-key:send:box:support@acme.dev:buyer@example.com";
 
 function renderQuick() {
   return render(
@@ -406,27 +428,27 @@ describe("ChatQuickReply: Undo Send and the send key", () => {
   it("Undo comes before any request and forgets the key", async () => {
     renderQuick();
     await sendQuick("see you then");
-    expect(sessionStorage.getItem(REPLY_KEY)).toBeTruthy();
+    expect(sessionStorage.getItem(BOX_KEY)).toBeTruthy();
 
     pressUndo();
     expect(mReply).not.toHaveBeenCalled();
-    expect(sessionStorage.getItem(REPLY_KEY)).toBeNull();
+    expect(sessionStorage.getItem(BOX_KEY)).toBeNull();
   });
 
   it("closing during the undo window still sends once, with the key", async () => {
     settings.seconds = 0.05;
     const view = renderQuick();
     await sendQuick("see you then");
-    const key = sessionStorage.getItem(REPLY_KEY);
+    const key = sessionStorage.getItem(BOX_KEY);
     expect(key).toBeTruthy();
 
     view.unmount();
-    expect(sessionStorage.getItem(REPLY_KEY)).toBe(key);
+    expect(sessionStorage.getItem(BOX_KEY)).toBe(key);
 
     await afterWindow();
     expect(mReply).toHaveBeenCalledTimes(1);
     expect(keyOf(mReply.mock.calls[0])).toBe(key);
-    expect(sessionStorage.getItem(REPLY_KEY)).toBeNull();
+    expect(sessionStorage.getItem(BOX_KEY)).toBeNull();
   });
 
   it("a retry after a failed send reuses the same key", async () => {
@@ -449,9 +471,9 @@ describe("ChatQuickReply: Undo Send and the send key", () => {
     mReply.mockRejectedValueOnce(new Error("network down"));
     renderQuick();
     const box = await sendQuick("first");
-    const first = sessionStorage.getItem(REPLY_KEY);
+    const first = sessionStorage.getItem(BOX_KEY);
     await sendQuick("second");
-    const second = sessionStorage.getItem(REPLY_KEY);
+    const second = sessionStorage.getItem(BOX_KEY);
     expect(first).toBeTruthy();
     expect(second).toBeTruthy();
     expect(second).not.toBe(first);
@@ -470,16 +492,16 @@ describe("ChatQuickReply: Undo Send and the send key", () => {
     expect(byText.get("second")).toBe(second);
     // The failed message is back in the box and still owns its key.
     await waitFor(() => expect(box.value).toBe("first"));
-    expect(sessionStorage.getItem(REPLY_KEY)).toBe(first);
+    expect(sessionStorage.getItem(BOX_KEY)).toBe(first);
 
     await sendQuick("");
     await afterWindow();
     expect(mReply).toHaveBeenCalledTimes(3);
     expect(keyOf(mReply.mock.calls[2])).toBe(first);
-    expect(sessionStorage.getItem(REPLY_KEY)).toBeNull();
+    expect(sessionStorage.getItem(BOX_KEY)).toBeNull();
   });
 
-  it("two overlapping sends that both fail come back together with a warning to check Sent, and their retry gets a new key", async () => {
+  it("two overlapping sends that both fail keep a key each, in a place each", async () => {
     settings.seconds = 0.05;
     mReply
       .mockRejectedValueOnce(new Error("network down"))
@@ -489,23 +511,21 @@ describe("ChatQuickReply: Undo Send and the send key", () => {
     await sendQuick("second");
 
     await afterWindow();
-    expect(mReply).toHaveBeenCalledTimes(2);
     const [first, second] = mReply.mock.calls.map((c) => keyOf(c));
-    expect(first).toBeTruthy();
-    expect(second).toBeTruthy();
     expect(first).not.toBe(second);
-    // Both are back in the box; no one key covers the two of them.
-    await waitFor(() => expect(box.value).toContain("first"));
-    expect(box.value).toContain("second");
-    expect(sessionStorage.getItem(REPLY_KEY)).toBeNull();
-    expect(await screen.findByText(/Check Sent/)).toBeTruthy();
+    // One is back in the box; the other is a draft, which has its key.
+    await waitFor(() => expect(box.value).toBe("first"));
+    expect(tabDrafts(copyOwner("u1"))).toEqual([
+      expect.objectContaining({
+        id: `tab:${second}`,
+        replyToEmailId: "em_1",
+        maybeSent: true,
+      }),
+    ]);
 
     await sendQuick("");
     await afterWindow();
     expect(mReply).toHaveBeenCalledTimes(3);
-    const retry = keyOf(mReply.mock.calls[2]);
-    expect(retry).toBeTruthy();
-    expect(retry).not.toBe(first);
-    expect(retry).not.toBe(second);
+    expect(keyOf(mReply.mock.calls[2])).toBe(first);
   });
 });

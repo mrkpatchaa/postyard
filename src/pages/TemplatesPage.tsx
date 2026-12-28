@@ -1,12 +1,25 @@
 import { useState, useEffect } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { Plus, FileText, Pencil, Trash2, Hash, Blocks } from "lucide-react";
+import {
+  Plus,
+  FileText,
+  Eye,
+  Pencil,
+  Trash2,
+  Hash,
+  Blocks,
+} from "lucide-react";
 import { fetchTemplates, deleteTemplate } from "@/lib/api";
 import type { EmailTemplate } from "@/lib/api";
+import { useSession } from "@/lib/auth-client";
+import { useMyInboxes } from "@/hooks/useMyInboxes";
 import PageHeader, { PageContainer } from "@/components/PageHeader";
+import LoadError from "@/components/LoadError";
 import TemplateTabs from "@/components/TemplateTabs";
 import { Button } from "@/components/ui/button";
 import { analyzeTemplateClient } from "@/lib/template-syntax";
+import { failureMessage } from "@/lib/error-message";
+import { showToast } from "@/lib/toast";
 
 /**
  * Count the top-level names a caller can supply — shown as a small badge on
@@ -34,20 +47,42 @@ function countVariables(t: EmailTemplate): number {
 }
 
 export default function TemplatesPage() {
+  const { data: session } = useSession();
+  const isAdmin = session?.user?.role === "admin";
+  // A member creates templates for their own inboxes, so they need one.
+  const {
+    inboxes,
+    failed: inboxesFailed,
+    retry: retryInboxes,
+  } = useMyInboxes(!isAdmin);
+  const canCreate = isAdmin || (inboxes !== null && inboxes.length > 0);
   const [templates, setTemplates] = useState<EmailTemplate[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const navigate = useNavigate();
 
-  useEffect(() => {
+  function load() {
+    setLoading(true);
+    setLoadFailed(false);
     fetchTemplates()
       .then(setTemplates)
+      .catch(() => setLoadFailed(true))
       .finally(() => setLoading(false));
-  }, []);
+  }
+
+  useEffect(load, []);
 
   async function handleDelete(slug: string) {
     if (!confirm("Delete this template?")) return;
-    await deleteTemplate(slug);
-    setTemplates((prev) => prev.filter((t) => t.slug !== slug));
+    try {
+      await deleteTemplate(slug);
+      setTemplates((prev) => prev.filter((t) => t.slug !== slug));
+    } catch (err) {
+      showToast({
+        kind: "error",
+        message: failureMessage(err, "The template could not be deleted."),
+      });
+    }
   }
 
   return (
@@ -57,26 +92,36 @@ export default function TemplatesPage() {
         subtitle="Reusable HTML emails with {{variable}} interpolation. Send from the app or the API."
         tabs={<TemplateTabs />}
         action={
-          <div className="flex items-center gap-2">
-            {/* Two entry points rather than a format switch inside the editor:
+          canCreate && (
+            <div className="flex items-center gap-2">
+              {/* Two entry points rather than a format switch inside the editor:
                 converting HTML to blocks is refused by the API (the parse would
                 be lossy), so the choice belongs at creation time. */}
-            <Button
-              variant="outline"
-              onClick={() => navigate("/templates/new?format=block")}
-            >
-              <Blocks />
-              New block template
-            </Button>
-            <Button onClick={() => navigate("/templates/new")}>
-              <Plus />
-              New template
-            </Button>
-          </div>
+              <Button
+                variant="outline"
+                onClick={() => navigate("/templates/new?format=block")}
+              >
+                <Blocks />
+                New block template
+              </Button>
+              <Button onClick={() => navigate("/templates/new")}>
+                <Plus />
+                New template
+              </Button>
+            </div>
+          )
         }
       />
 
       <div>
+        {inboxesFailed && (
+          <LoadError
+            message="Your inboxes could not be loaded, so you cannot create a template yet."
+            onRetry={retryInboxes}
+            inline
+            className="pt-card mb-4"
+          />
+        )}
         {loading ? (
           <div
             className="pt-card divide-y divide-border-subtle"
@@ -92,22 +137,33 @@ export default function TemplatesPage() {
               </div>
             ))}
           </div>
+        ) : loadFailed ? (
+          <LoadError
+            message="The templates could not be loaded."
+            onRetry={load}
+            className="pt-card"
+          />
         ) : templates.length === 0 ? (
           <div className="pt-card pt-empty">
             <span className="ic">
               <FileText size={18} />
             </span>
             <p>
-              No templates yet. Create one to reuse it from the composer,
-              sequences or the API.
+              {canCreate
+                ? "No templates yet. Create one to reuse it from the composer, sequences or the API."
+                : inboxes
+                  ? "No templates yet. You need an inbox to create one."
+                  : "No templates yet."}
             </p>
-            <Button
-              variant="outline"
-              onClick={() => navigate("/templates/new")}
-            >
-              <Plus />
-              Create a template
-            </Button>
+            {canCreate && (
+              <Button
+                variant="outline"
+                onClick={() => navigate("/templates/new")}
+              >
+                <Plus />
+                Create a template
+              </Button>
+            )}
           </div>
         ) : (
           <div className="pt-card overflow-hidden">
@@ -123,6 +179,8 @@ export default function TemplatesPage() {
             <ul className="divide-y divide-border-subtle">
               {templates.map((t) => {
                 const varCount = countVariables(t);
+                // Only an admin changes a template shared by every inbox.
+                const canEdit = isAdmin || t.fromAddress !== null;
                 return (
                   <li
                     key={t.id}
@@ -166,24 +224,28 @@ export default function TemplatesPage() {
                         </span>
                       )}
                     </span>
-                    <div className="flex shrink-0 items-center justify-end sm:w-[104px] gap-0.5 opacity-70 transition-opacity group-hover:opacity-100">
+                    <div className="flex shrink-0 items-center justify-end sm:w-[104px] gap-0.5">
                       <Button
                         variant="ghost"
                         size="sm"
                         onClick={() => navigate(`/templates/${t.slug}/edit`)}
                       >
-                        <Pencil />
-                        <span className="max-sm:sr-only">Edit</span>
+                        {canEdit ? <Pencil /> : <Eye />}
+                        <span className="max-sm:sr-only">
+                          {canEdit ? "Edit" : "View"}
+                        </span>
                       </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        onClick={() => handleDelete(t.slug)}
-                        aria-label="Delete"
-                        className="h-8 w-8 hover:bg-destructive-subtle hover:text-destructive"
-                      >
-                        <Trash2 />
-                      </Button>
+                      {canEdit && (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          onClick={() => handleDelete(t.slug)}
+                          aria-label="Delete"
+                          className="h-8 w-8 hover:bg-destructive-subtle hover:text-destructive"
+                        >
+                          <Trash2 />
+                        </Button>
+                      )}
                     </div>
                   </li>
                 );

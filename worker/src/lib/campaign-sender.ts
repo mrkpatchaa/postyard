@@ -1,5 +1,5 @@
 import { threadKeyForNewMessage } from "./messages/thread-key";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { nanoid } from "nanoid";
 import { asyncJobs } from "../db/async-jobs.schema";
@@ -12,6 +12,11 @@ import { listMembers } from "../db/list-members.schema";
 import { lists } from "../db/lists.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import { outboxEmails } from "../db/outbox-emails.schema";
+import {
+  cacheCampaignStats,
+  sweepCampaigns,
+  updateCampaign,
+} from "./campaign-write";
 import type { EmailSender } from "./email-sender";
 import { findPersonIdByEmail } from "./find-person";
 import { formatFromAddress } from "./format-from-address";
@@ -20,6 +25,7 @@ import {
   rewriteCampaignLinks,
 } from "./campaign-tracking";
 import { htmlToText } from "./html-to-text";
+import { jsonList } from "./inbox-permissions";
 import { interpolate } from "./interpolate";
 import {
   bracketedMessageId,
@@ -54,16 +60,6 @@ export interface CampaignSendMessage {
  */
 export const FAN_OUT_PAGE_SIZE = 100;
 
-/**
- * Statement-level chunk sizes, set by D1's cap on bound variables per query.
- *
- * These are not tuning knobs. A `campaign_recipients` row binds 12 variables,
- * so 8 rows is 96 — under the cap with room to spare if a column is ever added.
- * An `IN` list binds one per id, plus one for the campaign id.
- */
-const INSERT_CHUNK_ROWS = 8;
-const SELECT_CHUNK_IDS = 80;
-
 /** Reserved variables every campaign template can use. */
 export type ReservedVars = {
   unsubscribe_url: string;
@@ -96,7 +92,9 @@ export async function snapshotCampaign(
     .where(eq(campaigns.id, campaignId))
     .limit(1);
   const campaign = rows[0];
-  if (!campaign) return "Campaign not found";
+  if (campaign?.status !== "preparing") {
+    return "Campaign is no longer being prepared";
+  }
 
   // An empty body is refused here rather than mailing a blank message to a
   // list. This is the last point at which the operator can still fix it — once
@@ -124,24 +122,29 @@ export async function snapshotCampaign(
     now,
   );
 
-  await db
-    .update(campaigns)
-    .set({
-      contentSnapshotAt: now,
-      subjectSnapshot: subject,
-      htmlSnapshot: html,
-      textSnapshot: text,
-      fromAddressSnapshot: campaign.fromAddress.trim().toLowerCase(),
-      templateRevision: `${campaign.id}@${campaign.updatedAt}`,
-      updatedAt: now,
-    })
-    .where(eq(campaigns.id, campaignId));
+  const [frozen] = await updateCampaign(db, campaign, {
+    contentSnapshotAt: now,
+    subjectSnapshot: subject,
+    htmlSnapshot: html,
+    textSnapshot: text,
+    fromAddressSnapshot: campaign.fromAddress.trim().toLowerCase(),
+    templateRevision: `${campaign.id}@${campaign.updatedAt}`,
+    updatedAt: now,
+  });
 
   // null means "snapshotted"; a string is the reason it could not be.
-  return null;
+  return frozen ? null : "Campaign is no longer being prepared";
 }
 
 // --- Fan-out ---
+
+/** End a job that is still running; a cancelled one stays cancelled. */
+async function completeFanOutJob(db: Db, jobId: string, now: number) {
+  await db
+    .update(asyncJobs)
+    .set({ status: "completed", updatedAt: now })
+    .where(and(eq(asyncJobs.id, jobId), eq(asyncJobs.status, "running")));
+}
 
 /**
  * Enumerate one page of subscribed members and enqueue a send for each.
@@ -174,13 +177,21 @@ export async function runCampaignFanOutPage(
     .where(eq(campaigns.id, campaignId))
     .limit(1);
   const campaign = rows[0];
-  if (!campaign) throw new Error(`Campaign ${campaignId} not found`);
-  if (campaign.status === "cancelled") return;
+  // Cancelled or deleted: there is nothing to enumerate. `stalled` only says
+  // that nothing moved for a day, and this page is the campaign moving again.
+  if (
+    campaign?.status !== "preparing" &&
+    campaign?.status !== "sending" &&
+    campaign?.status !== "stalled"
+  ) {
+    return;
+  }
 
   const now = Math.floor(Date.now() / 1000);
 
-  // First invocation: fix the target count and flip to sending.
-  if (campaign.status === "preparing") {
+  // First invocation: fix the target count and flip to sending. A campaign can
+  // stall before that, and Retry can have flipped it since.
+  if (campaign.statsTargeted === 0) {
     const counted = await db
       .select({ n: sql<number>`count(*)` })
       .from(listMembers)
@@ -190,14 +201,19 @@ export async function runCampaignFanOutPage(
           eq(listMembers.status, "subscribed"),
         ),
       );
-    await db
-      .update(campaigns)
-      .set({
-        status: "sending",
-        statsTargeted: Number(counted[0]?.n ?? 0),
-        updatedAt: now,
-      })
-      .where(eq(campaigns.id, campaignId));
+    const [sending] = await updateCampaign(db, campaign, {
+      status: "sending",
+      statsTargeted: Number(counted[0]?.n ?? 0),
+      updatedAt: now,
+    });
+    // Cancelled just now, or another delivery of this message took it.
+    if (!sending) return;
+  } else if (campaign.status !== "sending") {
+    const [resumed] = await updateCampaign(db, campaign, {
+      status: "sending",
+      updatedAt: now,
+    });
+    if (!resumed) return;
   }
 
   const cursor = job.cursor;
@@ -219,65 +235,58 @@ export async function runCampaignFanOutPage(
     .limit(FAN_OUT_PAGE_SIZE);
 
   if (page.length === 0) {
-    await db
-      .update(asyncJobs)
-      .set({ status: "completed", updatedAt: now })
-      .where(eq(asyncJobs.id, jobId));
+    await completeFanOutJob(db, jobId, now);
     // Enumeration is done; delivery may still be in flight.
     await checkCampaignCompletion(db, campaignId);
     return;
   }
 
-  const recipients = page.map((m) => ({
-    id: nanoid(),
-    campaignId,
-    contactId: m.contactId,
-    email: m.email,
-    status: "queued" as const,
-    idempotencyKey: `${campaignId}:${m.contactId}`,
-    outboxId: null,
-    sentEmailId: null,
-    attempts: 0,
-    lastError: null,
-    queuedAt: now,
-    processedAt: null,
-  }));
-
+  // One statement for the page, and only while the campaign is being sent and
+  // its job is running, both of which a cancel ends. (The stall sweep can mark
+  // it meanwhile; that ends nothing.) The page is bound once, as JSON: D1 takes
+  // at most 100 bound variables per statement.
+  //
   // Conflict-ignored: a unique index alone does not make a replayed INSERT a
   // no-op, it makes the statement throw. Without this a replayed page fails
   // forever instead of being harmlessly redundant.
-  //
-  // Chunked because D1 caps bound variables per statement: a whole page in one
-  // INSERT is 100 rows x 12 columns = 1200 variables, which fails outright with
-  // "too many SQL variables". The page size stays 100 — it is the coordinator's
-  // unit of work and the queue batch size, not a statement size.
-  for (let i = 0; i < recipients.length; i += INSERT_CHUNK_ROWS) {
-    await db
+  const stillSending = sql`EXISTS (
+    SELECT 1 FROM campaigns c JOIN async_jobs j ON j.ref_id = c.id
+    WHERE c.id = ${campaignId} AND c.status IN ('sending', 'stalled')
+      AND j.id = ${jobId} AND j.status = 'running')`;
+  const members = JSON.stringify(
+    page.map((m) => ({ id: nanoid(), contactId: m.contactId, email: m.email })),
+  );
+  // Read back in the same batch: on a replay the ids above are fresh but the
+  // stored rows are the originals, and the queue must reference the rows that
+  // actually exist.
+  const [, stored] = await db.batch([
+    // Every column, in the table's order.
+    db
       .insert(campaignRecipients)
-      .values(recipients.slice(i, i + INSERT_CHUNK_ROWS))
+      .select(
+        sql`SELECT m.value ->> 'id', ${campaignId}, m.value ->> 'contactId',
+              m.value ->> 'email', 'queued',
+              ${campaignId} || ':' || (m.value ->> 'contactId'),
+              NULL, NULL, 0, NULL, ${now}, NULL
+            FROM json_each(${members}) m
+            WHERE ${stillSending}`,
+      )
       .onConflictDoNothing({
         target: [campaignRecipients.campaignId, campaignRecipients.contactId],
-      });
-  }
-
-  // Re-read: on a replay the ids above are fresh but the stored rows are the
-  // originals, and the queue must reference the rows that actually exist.
-  // Chunked for the same reason — one bound variable per id in the IN list.
-  const stored: Array<{ id: string }> = [];
-  for (let i = 0; i < page.length; i += SELECT_CHUNK_IDS) {
-    const ids = page.slice(i, i + SELECT_CHUNK_IDS).map((m) => m.contactId);
-    stored.push(
-      ...(await db
-        .select({ id: campaignRecipients.id })
-        .from(campaignRecipients)
-        .where(
-          and(
-            eq(campaignRecipients.campaignId, campaignId),
-            inArray(campaignRecipients.contactId, ids),
-          ),
-        )),
-    );
-  }
+      }),
+    db
+      .select({ id: campaignRecipients.id })
+      .from(campaignRecipients)
+      .where(
+        and(
+          eq(campaignRecipients.campaignId, campaignId),
+          sql`${campaignRecipients.contactId} IN ${jsonList(page.map((m) => m.contactId))}`,
+          stillSending,
+        ),
+      ),
+  ]);
+  // Cancelled since this page began: nobody was added, and nobody follows.
+  if (stored.length === 0) return;
 
   await env.EMAIL_QUEUE.sendBatch(
     stored.map((r) => ({
@@ -297,13 +306,10 @@ export async function runCampaignFanOutPage(
       processedRows: job.processedRows + page.length,
       updatedAt: now,
     })
-    .where(eq(asyncJobs.id, jobId));
+    .where(and(eq(asyncJobs.id, jobId), eq(asyncJobs.status, "running")));
 
   if (page.length < FAN_OUT_PAGE_SIZE) {
-    await db
-      .update(asyncJobs)
-      .set({ status: "completed", updatedAt: now })
-      .where(eq(asyncJobs.id, jobId));
+    await completeFanOutJob(db, jobId, now);
     await checkCampaignCompletion(db, campaignId);
     return;
   }
@@ -319,6 +325,14 @@ export async function runCampaignFanOutPage(
 // --- Per-recipient send ---
 
 /**
+ * Whether the outbox holds this recipient's message. It alone sends that one:
+ * the row stays until the recipient is `sent`, so at every moment one of the
+ * two says that nobody else may send.
+ */
+export const recipientIsInOutbox = sql`EXISTS (SELECT 1 FROM outbox_emails o
+  WHERE o.campaign_recipient_id = ${campaignRecipients.id})`;
+
+/**
  * Claim a recipient for sending.
  *
  * One conditional UPDATE, never a read followed by a write: two duplicate queue
@@ -327,7 +341,9 @@ export async function runCampaignFanOutPage(
  * gets a row back may talk to the provider.
  *
  * `retryable_failed` is claimable because a manual retry re-enqueues those; the
- * same claim then covers both the original send and the retry.
+ * same claim then covers both the original send and the retry. Nobody is
+ * claimable once the campaign is cancelled or gone, or while the outbox holds
+ * their message.
  */
 export async function claimRecipient(
   db: Db,
@@ -343,6 +359,9 @@ export async function claimRecipient(
       and(
         eq(campaignRecipients.id, campaignRecipientId),
         sql`${campaignRecipients.status} IN ('queued', 'retrying', 'retryable_failed')`,
+        sql`NOT ${recipientIsInOutbox}`,
+        sql`EXISTS (SELECT 1 FROM campaigns c
+          WHERE c.id = ${campaignRecipients.campaignId} AND c.status <> 'cancelled')`,
       ),
     )
     .returning();
@@ -761,10 +780,13 @@ export async function checkCampaignCompletion(
   const terminal =
     Number(permanent[0]?.n ?? 0) > 0 ? "completed_with_failures" : "sent";
 
-  await db
-    .update(campaigns)
-    .set({ status: terminal, sentAt: now, updatedAt: now })
-    .where(and(eq(campaigns.id, campaignId), eq(campaigns.status, "sending")));
+  // Also from `stalled`: the last mail can go out after a long sending pause.
+  await sweepCampaigns(
+    db,
+    ["sending", "stalled"],
+    sql`${campaigns.id} = ${campaignId}`,
+    { status: terminal, sentAt: now, updatedAt: now },
+  );
 }
 
 /** Refresh the advisory stats cache. Never read for a correctness decision. */
@@ -796,9 +818,10 @@ export async function refreshCampaignStats(
     Number(eventRows.find((r) => r.eventType === t)?.n ?? 0);
 
   const by = (s: string) => Number(rows.find((r) => r.status === s)?.n ?? 0);
-  await db
-    .update(campaigns)
-    .set({
+  await cacheCampaignStats(
+    db,
+    campaignId,
+    {
       statsDelivered: by("sent"),
       statsSuppressed: by("suppressed"),
       statsRetryableFailed: by("retryable_failed"),
@@ -806,13 +829,9 @@ export async function refreshCampaignStats(
       statsUnsubscribes: Number(unsubRows[0]?.n ?? 0),
       statsUniqueOpeners: events("open"),
       statsUniqueClicks: events("click"),
-      // Not while it is being sent: `updatedAt` is then how long the campaign
-      // has gone without moving, which the stall sweep reads. An hourly
-      // refresh that reset it kept a stuck campaign from ever being noticed.
-      updatedAt: sql`CASE WHEN ${campaigns.status} IN ('preparing', 'sending')
-        THEN ${campaigns.updatedAt} ELSE ${Math.floor(Date.now() / 1000)} END`,
-    })
-    .where(eq(campaigns.id, campaignId));
+    },
+    Math.floor(Date.now() / 1000),
+  );
 }
 
 /** Look up the list a campaign targets, for callers that need its settings. */

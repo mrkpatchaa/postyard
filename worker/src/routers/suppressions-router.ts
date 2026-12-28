@@ -1,7 +1,12 @@
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
-import { desc, eq, lt } from "drizzle-orm";
+import { desc, eq } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { suppressions } from "../db/suppressions.schema";
+import {
+  afterCreatedCursor,
+  createdCursorOf,
+  parseCreatedCursor,
+} from "../lib/created-cursor";
 import { json200Response, json201Response } from "../lib/helpers";
 import type { Variables } from "../variables";
 
@@ -58,7 +63,7 @@ const listRoute = createRoute({
   path: "/",
   tags: ["Suppressions"],
   description:
-    "List suppressions, newest first. Cursor-based pagination via `cursor` (the `createdAt` of the last item returned).",
+    "List suppressions, newest first. Cursor-based pagination via `cursor` (the `nextCursor` of the previous page, `<createdAt>_<id>`).",
   request: {
     query: z.object({
       cursor: z.string().optional(),
@@ -67,6 +72,10 @@ const listRoute = createRoute({
   },
   responses: {
     ...json200Response(ListResponseSchema, "List of suppressions"),
+    400: {
+      description: "Malformed cursor",
+      content: { "application/json": { schema: ErrorSchema } },
+    },
   },
 });
 
@@ -82,22 +91,24 @@ suppressionsRouter.openapi(listRoute, async (c) => {
     }
   }
 
-  const whereClause = cursor
-    ? lt(suppressions.createdAt, Number.parseInt(cursor, 10))
+  const after = cursor ? parseCreatedCursor(cursor) : null;
+  if (cursor && !after) return c.json({ error: "Invalid cursor" }, 400);
+  const whereClause = after
+    ? afterCreatedCursor(suppressions.createdAt, suppressions.id, after)
     : undefined;
 
   const rows = await db
     .select()
     .from(suppressions)
     .where(whereClause)
-    .orderBy(desc(suppressions.createdAt))
+    .orderBy(desc(suppressions.createdAt), desc(suppressions.id))
     .limit(limit + 1);
 
   const hasMore = rows.length > limit;
   const items = hasMore ? rows.slice(0, limit) : rows;
   const nextCursor =
     hasMore && items.length > 0
-      ? String(items[items.length - 1].createdAt)
+      ? createdCursorOf(items[items.length - 1])
       : null;
 
   return c.json(

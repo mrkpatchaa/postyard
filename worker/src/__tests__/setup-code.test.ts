@@ -67,9 +67,10 @@ describe("setup code", () => {
   it("rejects setup without the code", async () => {
     const res = await call(await setupCodeHash(CODE), "/api/setup", admin);
     expect(res.status).toBe(403);
-    expect(((await res.json()) as { error: string }).error).toBe(
-      "The setup code is missing or wrong.",
-    );
+    expect(await res.json()).toEqual({
+      error: "The setup code is missing or wrong.",
+      code: "SETUP_CODE_INVALID",
+    });
     expect(await userCount()).toBe(0);
   });
 
@@ -124,8 +125,9 @@ describe("setup code", () => {
     // User count is checked before the code.
     const again = await call(hash, "/api/setup", admin);
     expect(again.status).toBe(403);
-    expect(((await again.json()) as { error: string }).error).toBe(
-      "Setup has already been completed",
-    );
+    expect(await again.json()).toEqual({
+      error: "Setup has already been completed",
+      code: "SETUP_CLOSED",
+    });
   });
 });

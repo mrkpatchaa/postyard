@@ -121,6 +121,53 @@ test.describe.serial("block templates", () => {
     await expect(editor.locator("h1")).toHaveText("Highlights");
   });
 
+  test("Enter in a block's own field does not save the template", async ({
+    page,
+    api,
+    uniqueName,
+  }) => {
+    const slug = uniqueName("btn").slice(0, 40);
+    const createRes = await api.post("/api/email-templates", {
+      data: {
+        slug,
+        name: `Button ${slug}`,
+        subject: "Hello",
+        format: "block",
+        bodyJson: {
+          version: 1,
+          blocks: [
+            {
+              id: "b1",
+              type: "button",
+              data: { label: "Go", href: "https://example.com" },
+            },
+          ],
+        },
+      },
+    });
+    expect(createRes.ok()).toBeTruthy();
+
+    let saves = 0;
+    page.on("request", (request) => {
+      if (request.method() === "PUT") saves++;
+    });
+    await page.goto(`/templates/${slug}/edit`);
+    await page.locator(".ProseMirror").getByText("Go").click();
+    const link = page.getByPlaceholder("https://example.com  or  {{cta_url}}");
+    await link.fill("{{cta_url}}");
+    await link.press("Enter");
+    expect(saves).toBe(0);
+
+    // The page is still open, and its own Save sends the new link once.
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await expect(page).toHaveURL(/\/templates$/);
+    expect(saves).toBe(1);
+    const saved = await api.get(`/api/email-templates/${slug}`);
+    expect((await saved.json()).bodyJson.blocks[0].data.href).toBe(
+      "{{cta_url}}",
+    );
+  });
+
   test("image uploads are refused in demo mode", async ({ page }) => {
     // Asserted through the API rather than the UI: the e2e run sets
     // DEMO_MODE=1, so this is the behaviour a demo deployment actually has.

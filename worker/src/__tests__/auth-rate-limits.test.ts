@@ -1,5 +1,6 @@
 // docs/users-and-api-keys.md: sign-in rate limits that hold across
 // Worker isolates.
+import { passkeys, users } from "../db/auth.schema";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";
 import { sql } from "drizzle-orm";
@@ -128,15 +129,35 @@ describe("rate-limited sign-in", () => {
       waitUntil: () => {},
       passThroughOnException: () => {},
     } as unknown as ExecutionContext);
-  const signIn = (ip: string, password = "wrong-password") =>
+  const signIn = (
+    ip: string,
+    password = "wrong-password",
+    headers: Record<string, string> = {},
+    email = "jane@acme.com",
+  ) =>
     fetchLimited("http://localhost/api/auth/sign-in/email", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "cf-connecting-ip": ip,
+        ...headers,
       },
-      body: JSON.stringify({ email: "jane@acme.com", password }),
+      body: JSON.stringify({ email, password }),
     });
+
+  const addPasskey = async () => {
+    const [user] = await getDb().select({ id: users.id }).from(users);
+    await getDb().insert(passkeys).values({
+      id: "pk",
+      publicKey: "pk",
+      userId: user.id,
+      credentialID: "cred",
+      counter: 0,
+      deviceType: "singleDevice",
+      backedUp: false,
+      createdAt: new Date(),
+    });
+  };
 
   beforeAll(async () => {
     await applyMigrations();
@@ -165,6 +186,48 @@ describe("rate-limited sign-in", () => {
 
     // Another address is not held back by the first one's attempts.
     expect((await signIn("198.51.100.4", "right-password-1")).status).toBe(200);
+  });
+
+  it.each([
+    ["without a passkey", false],
+    ["with a passkey", true],
+  ])("counts an account %s by the client's own address", async (_, passkey) => {
+    if (passkey) await addPasskey();
+    const refused = passkey ? 403 : 401;
+    const attempt = (ip: string, ipv6: string) =>
+      signIn(ip, undefined, { "cf-connecting-ipv6": ipv6 });
+
+    // An address Cloudflare made up for an IPv6 client: its network counts.
+    for (let i = 0; i < 3; i++) {
+      const res = await attempt(`240.0.0.${i}`, `2001:db8:0:7::${i}`);
+      expect(res.status).toBe(refused);
+    }
+    expect((await attempt("240.0.0.9", "2001:db8:0:7::9")).status).toBe(429);
+    expect((await attempt("240.0.0.9", "2001:db8:0:8::1")).status).toBe(
+      refused,
+    );
+
+    // An ordinary IPv4 client: the other header does not count.
+    for (let i = 0; i < 3; i++) {
+      const res = await attempt("203.0.113.7", `2001:db8:1:${i}::1`);
+      expect(res.status).toBe(refused);
+    }
+    expect((await attempt("203.0.113.7", "2001:db8:1:9::1")).status).toBe(429);
+  });
+
+  it("counts accounts with and without a passkey together", async () => {
+    await addPasskey();
+    await createUserWithPassword(
+      { name: "Ann", email: "ann@acme.com", password: "right-password-2" },
+      "member",
+    );
+    const attempt = (host: number, email: string) =>
+      signIn(`2001:db8:0:7::${host}`, undefined, {}, email);
+    expect((await attempt(1, "jane@acme.com")).status).toBe(403);
+    expect((await attempt(2, "ann@acme.com")).status).toBe(401);
+    expect((await attempt(3, "jane@acme.com")).status).toBe(403);
+    expect((await attempt(4, "ann@acme.com")).status).toBe(429);
+    expect((await attempt(5, "jane@acme.com")).status).toBe(429);
   });
 
   it("keeps requests to paths better-auth does not serve in one row", async () => {

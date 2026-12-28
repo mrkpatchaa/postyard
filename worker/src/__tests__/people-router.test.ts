@@ -1,3 +1,5 @@
+import { env } from "cloudflare:workers";
+import { eq } from "drizzle-orm";
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import {
   applyMigrations,
@@ -5,11 +7,15 @@ import {
   createTestUser,
   createTestPerson,
   createTestEmail,
+  createTestSentEmail,
   authFetch,
   getDb,
 } from "./helpers";
 import { blocklist } from "../db/blocklist.schema";
+import { inboxPermissions } from "../db/inbox-permissions.schema";
 import { drafts } from "../db/drafts.schema";
+import { inboxPermissions } from "../db/inbox-permissions.schema";
+import { people } from "../db/people.schema";
 import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
 
 describe("people router", () => {
@@ -144,6 +150,123 @@ describe("people router", () => {
       const body = await res.json();
       expect(body.data).toHaveLength(1);
       expect(body.data[0].id).toBe("s1");
+    });
+  });
+
+  describe("POST /api/people/mark-read with emailIds", () => {
+    it("marks only the named messages, in the caller's inboxes", async () => {
+      const { apiKey: memberKey } = await createTestUser({
+        id: "reader",
+        email: "reader@postyard.test",
+        role: "member",
+      });
+      await getDb().insert(inboxPermissions).values({
+        userId: "reader",
+        email: "mine@postyard.test",
+        createdAt: 1,
+        createdBy: null,
+      });
+      await createTestPerson({ id: "s1", email: "a@test.com" });
+      for (const id of ["e1", "e2", "e3"])
+        await createTestEmail({
+          id,
+          personId: "s1",
+          recipient: "mine@postyard.test",
+          messageId: `${id}@test.com`,
+        });
+      await createTestEmail({
+        id: "private",
+        personId: "s1",
+        recipient: "other@postyard.test",
+        messageId: "private@test.com",
+      });
+      const markRead = async (emailIds: string[]) => {
+        const res = await authFetch("/api/people/mark-read", {
+          apiKey: memberKey,
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ personIds: ["s1"], emailIds }),
+        });
+        expect(res.status).toBe(200);
+        return ((await res.json()) as any).affected;
+      };
+      const unread = async (key: string) => {
+        const res = await authFetch("/api/people/grouped", { apiKey: key });
+        return ((await res.json()) as any).data[0].unreadCount;
+      };
+
+      expect(await markRead(["e1"])).toBe(1);
+      expect(await unread(memberKey)).toBe(2);
+
+      expect(await markRead(["private"])).toBe(0);
+      expect(await unread(memberKey)).toBe(2);
+      // The admin still has e2, e3 and the private one.
+      expect(await unread(apiKey)).toBe(3);
+    });
+  });
+
+  describe("GET /api/people/grouped?personId=", () => {
+    it("returns only that person's row, in the caller's inboxes", async () => {
+      const { apiKey: memberKey } = await createTestUser({
+        id: "reader",
+        email: "reader@postyard.test",
+        role: "member",
+      });
+      await getDb().insert(inboxPermissions).values({
+        userId: "reader",
+        email: "mine@postyard.test",
+        createdAt: 1,
+        createdBy: null,
+      });
+      const mail = (
+        id: string,
+        personId: string,
+        recipient: string,
+        conversationId?: string,
+      ) =>
+        createTestEmail({
+          id,
+          personId,
+          recipient,
+          conversationId,
+          messageId: `${id}@test.com`,
+        });
+      for (const id of ["s1", "s2", "s3"])
+        await createTestPerson({ id, email: `${id}@test.com` });
+      await mail("e1", "s1", "mine@postyard.test");
+      await mail("e2", "s1", "mine@postyard.test", "group-1");
+      await mail("e3", "s2", "mine@postyard.test");
+      await mail("e4", "s3", "other@postyard.test");
+      const rows = async (personId: string) => {
+        const res = await authFetch(
+          `/api/people/grouped?personId=${personId}`,
+          { apiKey: memberKey },
+        );
+        return ((await res.json()) as any).data.map(
+          (r: any) => `${r.type}:${r.id}`,
+        );
+      };
+      expect(await rows("s1")).toEqual(["person:s1"]);
+      expect(await rows("s3")).toEqual([]);
+    });
+  });
+
+  describe("GET /api/people/grouped — hasReceived", () => {
+    it("is false for a row with only sent mail, true with a received one", async () => {
+      await createTestPerson({ id: "p-sent", email: "sent@example.com" });
+      await createTestPerson({ id: "p-both", email: "both@example.com" });
+      await createTestSentEmail({ id: "s-only", personId: "p-sent" });
+      await createTestSentEmail({ id: "s-both", personId: "p-both" });
+      await createTestEmail({ id: "e-both", personId: "p-both" });
+
+      const res = await authFetch("/api/people/grouped", { apiKey });
+      expect(res.status).toBe(200);
+      const { data } = (await res.json()) as {
+        data: { id: string; hasReceived: boolean }[];
+      };
+      expect(
+        Object.fromEntries(data.map((r) => [r.id, r.hasReceived])),
+      ).toEqual({ "p-sent": false, "p-both": true });
     });
   });
 
@@ -483,8 +606,11 @@ describe("people router", () => {
 
       const res = await authFetch("/api/people/grouped?drafts=1", { apiKey });
       expect(res.status).toBe(200);
-      const body = await res.json();
-      expect(body.data.map((r: { id: string }) => r.id)).toEqual(["p-fwd"]);
+      const body = (await res.json()) as {
+        data: { id: string }[];
+        total: number;
+      };
+      expect(body.data.map((r) => r.id)).toEqual(["p-fwd"]);
       // The Drafts folder count reads `total`.
       expect(body.total).toBe(1);
     });
@@ -599,6 +725,44 @@ describe("people router", () => {
       expect((await res.json()).data).toHaveLength(0);
     });
 
+    it("counts only enrollments from the reader's own inboxes", async () => {
+      const member = await createTestUser({
+        id: "seq-member",
+        role: "member",
+        email: "seq-member@x.test",
+      });
+      await getDb().insert(inboxPermissions).values({
+        userId: member.userId,
+        email: "inbox@test.com",
+        createdAt: 1,
+        createdBy: null,
+      });
+      for (const [id, fromAddress] of [
+        ["p-mine", "inbox@test.com"],
+        ["p-theirs", "other@test.com"],
+      ]) {
+        await createTestPerson({ id, email: `${id}@test.com` });
+        await createTestEmail({
+          id: `e-${id}`,
+          personId: id,
+          recipient: "inbox@test.com",
+          messageId: `m-${id}@test.com`,
+        });
+        await getDb()
+          .insert(sequenceEnrollments)
+          .values({ ...enrollment(`en-${id}`, id), fromAddress });
+      }
+
+      const listed = async (path: string, key: string) => {
+        const res = await authFetch(path, { apiKey: key });
+        const { data } = (await res.json()) as { data: { id: string }[] };
+        return data.map(({ id }) => id).sort();
+      };
+      const path = "/api/people/grouped?sequenced=1";
+      expect(await listed(path, member.apiKey)).toEqual(["p-mine"]);
+      expect(await listed(path, apiKey)).toEqual(["p-mine", "p-theirs"]);
+    });
+
     it("excludes group conversations (only contacts are sequenced)", async () => {
       await createTestPerson({ id: "pg", email: "g@test.com" });
       await createTestEmail({
@@ -614,5 +778,204 @@ describe("people router", () => {
       const data = (await res.json()).data as Array<{ type: string }>;
       expect(data.some((r) => r.type === "group")).toBe(false);
     });
+  });
+
+  describe("search by name without regard to accents and capitals", () => {
+    const INBOX = "inbox@postyard.test";
+    const OTHER = "other@postyard.test";
+
+    async function found(path: string, key = apiKey): Promise<string[]> {
+      const res = await authFetch(path, { apiKey: key });
+      expect(res.status).toBe(200);
+      const { data } = (await res.json()) as { data: { id: string }[] };
+      return data.map((row) => row.id).sort();
+    }
+
+    async function memberOf(id: string, inbox: string) {
+      const member = await createTestUser({
+        id,
+        role: "member",
+        email: `${id}@x.test`,
+      });
+      await getDb()
+        .insert(inboxPermissions)
+        .values({ userId: id, email: inbox, createdAt: 1, createdBy: null });
+      return member.apiKey;
+    }
+
+    // Zoé has a thread of her own (row p1) and is in a group (row g1), Élan
+    // only a thread (row p2), and someone else has mail in the other inbox.
+    beforeEach(async () => {
+      await createTestPerson({
+        id: "p1",
+        email: "p1@x.test",
+        name: "Zoé Martin",
+      });
+      await createTestPerson({
+        id: "p2",
+        email: "p2@x.test",
+        name: "Élan Dupont",
+      });
+      await createTestPerson({ id: "p3", email: "p3@x.test", name: "Other" });
+      const mail = [
+        { id: "e1", personId: "p1", recipient: INBOX },
+        { id: "e2", personId: "p2", recipient: INBOX },
+        { id: "e3", personId: "p3", recipient: OTHER },
+        { id: "e4", personId: "p1", recipient: INBOX, conversationId: "g1" },
+        { id: "e5", personId: "p3", recipient: OTHER, conversationId: "g2" },
+      ];
+      for (const message of mail) {
+        await createTestEmail({
+          ...message,
+          messageId: `${message.id}@x.test`,
+        });
+      }
+    });
+
+    it.each([
+      ["Zoe", ["g1", "p1"]],
+      ["ZOÉ", ["g1", "p1"]],
+      ["martin zoe", ["g1", "p1"]],
+      ["elan", ["p2"]],
+      ["ela", ["p2"]],
+      ["zoe dupont", []],
+      ["-", []],
+    ])("finds the right person for %s in the grouped list", async (q, ids) => {
+      expect(
+        await found(`/api/people/grouped?q=${encodeURIComponent(q)}`),
+      ).toEqual(ids);
+    });
+
+    it.each([
+      [
+        "from on both kinds of rows",
+        "/api/people/grouped?from=Zoe",
+        ["g1", "p1"],
+      ],
+      ["the list by inbox", "/api/people?q=Zoe", ["p1"]],
+    ])("finds the name without its accent: %s", async (_name, path, ids) => {
+      expect(await found(path)).toEqual(ids);
+    });
+
+    it("takes a long text literally, in q and in from", async () => {
+      const name = `100%_${"Long Company Name ".repeat(3)}Ltd`;
+      const lookalike = name.replace("%_", "xy");
+      expect(name.length).toBeGreaterThanOrEqual(60);
+      await getDb().update(people).set({ name }).where(eq(people.id, "p1"));
+      await getDb()
+        .update(people)
+        .set({ name: lookalike })
+        .where(eq(people.id, "p2"));
+      const text = encodeURIComponent(name.toUpperCase());
+      expect(await found(`/api/people/grouped?q=${text}`)).toEqual([
+        "g1",
+        "p1",
+      ]);
+      expect(await found(`/api/people/grouped?from=${text}`)).toEqual([
+        "g1",
+        "p1",
+      ]);
+      expect(await found(`/api/people?q=${text}`)).toEqual(["p1"]);
+    });
+
+    it("follows a new name", async () => {
+      await getDb()
+        .update(people)
+        .set({ name: "Chloé" })
+        .where(eq(people.id, "p1"));
+      expect(await found("/api/people/grouped?q=zoe")).toEqual([]);
+      expect(await found("/api/people/grouped?q=chloe")).toEqual(["g1", "p1"]);
+    });
+
+    it("finds only people with mail in the member's own inboxes", async () => {
+      const outsider = await memberOf("m1", OTHER);
+      const insider = await memberOf("m2", INBOX);
+      for (const [path, ids] of [
+        ["/api/people/grouped?q=Zoe", ["g1", "p1"]],
+        ["/api/people/grouped?from=Zoe", ["g1", "p1"]],
+        ["/api/people?q=Zoe", ["p1"]],
+      ] as const) {
+        expect(await found(path, outsider)).toEqual([]);
+        expect(await found(path, insider)).toEqual(ids);
+      }
+    });
+
+    // Zoé also writes to the other inbox, and conversation g1 also runs there,
+    // but only Other takes part in that copy of it.
+    it("does not show a member that a group matches by mail in another inbox", async () => {
+      await createTestEmail({
+        id: "e6",
+        personId: "p1",
+        recipient: OTHER,
+        messageId: "e6@x.test",
+      });
+      await createTestEmail({
+        id: "e7",
+        personId: "p3",
+        recipient: OTHER,
+        messageId: "e7@x.test",
+        conversationId: "g1",
+      });
+      const key = await memberOf("m1", OTHER);
+      for (const param of ["q", "from"]) {
+        expect(await found(`/api/people/grouped?${param}=Zoe`, key)).toEqual([
+          "p1",
+        ]);
+      }
+      const res = await authFetch("/api/people?q=Zoe", { apiKey: key });
+      const { data, total } = (await res.json()) as {
+        data: { id: string; recipient: string }[];
+        total: number;
+      };
+      expect(data).toMatchObject([{ id: "p1", recipient: OTHER }]);
+      expect(total).toBe(1);
+    });
+
+    it("keeps the index equal to the names through every kind of write", async () => {
+      const db = getDb();
+      const upsert = (name: string | null, rename: boolean) =>
+        db
+          .insert(people)
+          .values({
+            id: "unused",
+            email: "p1@x.test",
+            name,
+            lastEmailAt: 1,
+            unreadCount: 0,
+            totalCount: 0,
+            createdAt: 1,
+            updatedAt: 1,
+          })
+          .onConflictDoUpdate({
+            target: people.email,
+            set: { updatedAt: 2, ...(rename ? { name } : {}) },
+          });
+      const p1 = eq(people.id, "p1");
+      const writes = [
+        () => upsert("Chloé", true),
+        () => upsert("Ignored", false),
+        () => db.update(people).set({ unreadCount: 5 }).where(p1),
+        () => db.update(people).set({ name: null }).where(p1),
+        () => db.update(people).set({ name: "Zoé" }).where(p1),
+        () => db.delete(people).where(eq(people.id, "p2")),
+      ];
+      for (const write of writes) {
+        await write();
+        // Rank 1 also compares the index with `people`; it throws when they
+        // differ.
+        await env.DB.prepare(
+          "INSERT INTO people_fts(people_fts, rank) VALUES ('integrity-check', 1)",
+        ).run();
+      }
+      expect(await found("/api/people/grouped?from=zoe")).toEqual(["g1", "p1"]);
+    });
+
+    it.each(["/api/people/grouped?from=", "/api/people?q="])(
+      "answers a search that holds a NUL character: %s",
+      async (path) => {
+        const res = await authFetch(`${path}zoe%00`, { apiKey });
+        expect(res.status).toBe(200);
+      },
+    );
   });
 });

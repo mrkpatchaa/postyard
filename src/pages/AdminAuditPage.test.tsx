@@ -84,7 +84,9 @@ describe("AdminAuditPage", () => {
     const details = within(table).getByTestId("audit-event-details");
     expect(details.textContent).toContain('"count": 3');
     expect(details.textContent).toContain("203.0.113.7");
-    expect(rows[0].getAttribute("aria-expanded")).toBe("true");
+    expect(
+      within(rows[0]).getByRole("button", { expanded: true }),
+    ).toBeTruthy();
 
     // A row without details says so rather than showing an empty box.
     fireEvent.click(rows[1]);
@@ -140,6 +142,23 @@ describe("AdminAuditPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reset" }));
     await waitFor(() =>
       expect(api.fetchAuditEvents).toHaveBeenLastCalledWith({}),
+    );
+  });
+
+  it("offers the filter choices again when one could not be loaded", async () => {
+    api.fetchAdminUsers.mockRejectedValueOnce(new Error("offline"));
+    render(<AdminAuditPage />);
+    await screen.findByText("Some choices of the filters could not be loaded.");
+    expect(screen.queryByRole("option", { name: "jane@acme.com" })).toBeNull();
+    fireEvent.change(screen.getByLabelText("Text"), {
+      target: { value: "invoice" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByRole("option", { name: "jane@acme.com" });
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect((screen.getByLabelText("Text") as HTMLInputElement).value).toBe(
+      "invoice",
     );
   });
 
@@ -209,7 +228,8 @@ describe("AdminAuditPage", () => {
     api.fetchAuditEvents.mockRejectedValueOnce(new Error("boom"));
     render(<AdminAuditPage />);
     expect((await screen.findByRole("alert")).textContent).toContain(
-      "Failed to load the audit log.",
+      "The audit log could not be loaded.",
     );
+    expect(screen.queryByText("No events match these filters.")).toBeNull();
   });
 });

@@ -1,4 +1,6 @@
-import { describe, it, expect, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
+import { env } from "cloudflare:workers";
+import { eq, ne } from "drizzle-orm";
 import {
   applyMigrations,
   cleanDb,
@@ -7,6 +9,7 @@ import {
   getDb,
   withoutTable,
 } from "./helpers";
+import { users } from "../db/auth.schema";
 import { invitations } from "../db/invitations.schema";
 
 describe("invites router", () => {
@@ -44,6 +47,31 @@ describe("invites router", () => {
     };
     await db.insert(invitations).values(invite);
     return invite;
+  }
+
+  function accept(token: string, email: string) {
+    return authFetch("/api/invites/accept", {
+      method: "POST",
+      body: JSON.stringify({
+        token,
+        name: "New User",
+        email,
+        password: "securepassword123",
+      }),
+    });
+  }
+
+  /** Everyone except the admin who made the invitations. */
+  function joinedUsers() {
+    return getDb().select().from(users).where(ne(users.id, userId));
+  }
+
+  function storedInvite(id: string) {
+    return getDb()
+      .select()
+      .from(invitations)
+      .where(eq(invitations.id, id))
+      .get();
   }
 
   describe("GET /api/invites/:token", () => {
@@ -109,6 +137,63 @@ describe("invites router", () => {
       expect(data.userId).toBeDefined();
     });
 
+    it("makes one account per invitation, even after that account is deleted", async () => {
+      const invite = await createInvite();
+      const answers = await Promise.all(
+        ["one", "two", "three"].map((name) =>
+          accept(invite.token, `${name}@example.com`),
+        ),
+      );
+      expect(answers.map((res) => res.status).sort()).toEqual([200, 400, 400]);
+
+      const joined = await joinedUsers();
+      expect(joined).toHaveLength(1);
+      expect((await storedInvite(invite.id))?.usedBy).toBe(joined[0].id);
+
+      const deleted = await authFetch(`/api/admin/users/${joined[0].id}`, {
+        method: "DELETE",
+        apiKey,
+      });
+      expect(deleted.status).toBe(200);
+
+      const check = await authFetch(`/api/invites/${invite.token}`);
+      expect(await check.json()).toEqual({ valid: false });
+      const again = await accept(invite.token, "four@example.com");
+      expect(again.status).toBe(400);
+      expect(await joinedUsers()).toHaveLength(0);
+    });
+
+    it("refuses an invitation someone else took after it was checked", async () => {
+      // Requests sent together rarely interleave here, so play the other
+      // request: it claims the invitation right after this one read it.
+      const invite = await createInvite();
+      const statement = Object.getPrototypeOf(env.DB.prepare("SELECT 1"));
+      const read = statement.raw;
+      let taken = false;
+      const raw = vi.spyOn(statement, "raw").mockImplementation(async function (
+        this: unknown,
+        ...args
+      ) {
+        const rows = await read.apply(this, args);
+        if (!taken && JSON.stringify(rows).includes(invite.token)) {
+          taken = true;
+          await getDb()
+            .update(invitations)
+            .set({ usedAt: new Date() })
+            .where(eq(invitations.id, invite.id));
+        }
+        return rows;
+      });
+      try {
+        const res = await accept(invite.token, "late@example.com");
+        expect(taken).toBe(true);
+        expect(res.status).toBe(400);
+      } finally {
+        raw.mockRestore();
+      }
+      expect(await joinedUsers()).toHaveLength(0);
+    });
+
     it("rejects invalid token", async () => {
       const res = await authFetch("/api/invites/accept", {
         method: "POST",
@@ -162,7 +247,7 @@ describe("invites router", () => {
           body: JSON.stringify({
             token: invite.token,
             name: "User",
-            email: "leaky@example.com",
+            email: "Leaky@Example.com",
             password: "securepassword123",
           }),
         });
@@ -175,6 +260,18 @@ describe("invites router", () => {
         // Still says what happened, in the visitor's terms.
         expect(body.error).toMatch(/try again/i);
       });
+
+      // better-auth had already stored the user when the password failed, so
+      // the invitation is spent: it must not make a second account.
+      expect((await storedInvite(invite.id))?.usedAt).not.toBeNull();
+      const retry = await accept(invite.token, "other@example.com");
+      expect(retry.status).toBe(400);
+      expect(((await retry.json()) as { error: string }).error).toMatch(
+        /already been used/i,
+      );
+      expect((await joinedUsers()).map((user) => user.email)).toEqual([
+        "leaky@example.com",
+      ]);
     });
 
     it("forwards better-auth's own message for an address already registered", async () => {
@@ -206,6 +303,10 @@ describe("invites router", () => {
       const body = (await res.json()) as { error: string };
       expect(body.error).toMatch(/already exist/i);
       expect(body.error).not.toMatch(/try again/i);
+
+      // Nothing was created, so the invitation is still good.
+      const free = await accept(second.token, "free@example.com");
+      expect(free.status).toBe(200);
     });
 
     it("accepts when email matches invite email", async () => {

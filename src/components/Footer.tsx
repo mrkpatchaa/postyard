@@ -28,7 +28,7 @@ export default function Footer() {
           </Link>
         </nav>
 
-        <div className="tabular">© {new Date().getFullYear()} Postyard</div>
+        <div className="tabular">Powered by Postyard</div>
       </div>
     </footer>
   );

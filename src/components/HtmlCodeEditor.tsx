@@ -24,12 +24,18 @@ interface HtmlCodeEditorProps {
   value: string;
   onChange: (html: string) => void;
   className?: string;
+  /** Fixed when the editor mounts. */
+  readOnly?: boolean;
+  /** What a screen reader calls the text area. */
+  ariaLabel?: string;
 }
 
 export default function HtmlCodeEditor({
   value,
   onChange,
   className,
+  readOnly = false,
+  ariaLabel = "Message",
 }: HtmlCodeEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -42,6 +48,8 @@ export default function HtmlCodeEditor({
     const state = EditorState.create({
       doc: value,
       extensions: [
+        EditorState.readOnly.of(readOnly),
+        EditorView.contentAttributes.of({ "aria-label": ariaLabel }),
         lineNumbers(),
         history(),
         bracketMatching(),
@@ -50,6 +58,7 @@ export default function HtmlCodeEditor({
         keymap.of([...defaultKeymap, ...historyKeymap]),
         EditorView.domEventHandlers({
           paste(event, view) {
+            if (view.state.readOnly) return false;
             const htmlData = event.clipboardData?.getData("text/html");
             if (htmlData) {
               event.preventDefault();

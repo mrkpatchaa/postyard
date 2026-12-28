@@ -1,9 +1,9 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { people } from "../../db/people.schema";
 import { emails } from "../../db/emails.schema";
 import { sentEmails } from "../../db/sent-emails.schema";
-import { escapeLike } from "../helpers";
+import { containsText, namePrefixQuery } from "../helpers";
 import {
   inboxScopeSql,
   jsonList,
@@ -60,6 +60,20 @@ export function peopleScopeClause(allowed: AllowedInboxes) {
 }
 
 /**
+ * Condition that a person's name holds the words of `q`, without regard to
+ * accents and capitals. It names people from every inbox: use it only inside
+ * a `WHERE` that also limits the rows to the caller's inboxes.
+ */
+export function personNameMatch(idColumn: SQL, q: string): SQL {
+  const query = namePrefixQuery(q);
+  if (query === null) return sql`0`;
+  return sql`${idColumn} IN (
+    SELECT p.id FROM people_fts JOIN people p ON p.rowid = people_fts.rowid
+    WHERE people_fts MATCH ${query}
+  )`;
+}
+
+/**
  * List people as (person, recipient) pairs sorted by most recent email,
  * scoped to the inboxes the caller may see.
  */
@@ -75,9 +89,9 @@ export async function listPeople(
   const conditions: any[] = [];
 
   if (q) {
-    const pattern = `%${escapeLike(q)}%`;
     conditions.push(
-      sql`(s.email LIKE ${pattern} ESCAPE '\\' OR s.name LIKE ${pattern} ESCAPE '\\')`,
+      sql`(${containsText(sql`s.email`, q)} OR ${containsText(sql`s.name`, q)}
+        OR ${personNameMatch(sql`s.id`, q)})`,
     );
   }
 

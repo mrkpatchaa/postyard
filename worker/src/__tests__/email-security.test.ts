@@ -1,8 +1,9 @@
 import { describe, it, expect } from "vitest";
+import { sanitizeFilename } from "../lib/sanitize-filename";
 
 // We need to test parseAuthResults indirectly since it's not exported.
 // Instead, test the exported parseEmail's auth field via the email-parser module,
-// and test sanitizeFilename logic directly.
+// and test sanitizeFilename directly.
 
 describe("parseAuthResults (via email-parser)", () => {
   // parseAuthResults is a private function inside email-parser.
@@ -64,16 +65,6 @@ describe("parseAuthResults (via email-parser)", () => {
 });
 
 describe("sanitizeFilename", () => {
-  function sanitizeFilename(filename: string): string {
-    return (
-      filename
-        .replace(/\.\.[/\\]/g, "")
-        .replace(/[/\\]/g, "_")
-        .replace(/[\x00-\x1f]/g, "")
-        .slice(0, 255) || "unnamed"
-    );
-  }
-
   it("passes through normal filenames", () => {
     expect(sanitizeFilename("document.pdf")).toBe("document.pdf");
     expect(sanitizeFilename("photo 2024.jpg")).toBe("photo 2024.jpg");
@@ -98,6 +89,20 @@ describe("sanitizeFilename", () => {
   it("truncates to 255 characters", () => {
     const longName = "a".repeat(300) + ".pdf";
     expect(sanitizeFilename(longName).length).toBe(255);
+  });
+
+  it("keeps the ending of a long name, and whole characters", () => {
+    expect(sanitizeFilename("a".repeat(300) + ".pdf")).toBe(
+      "a".repeat(251) + ".pdf",
+    );
+    // The cut falls between the two halves of an emoji.
+    expect(sanitizeFilename("\u{1F600}".repeat(200) + ".pdf")).toBe(
+      "\u{1F600}".repeat(125) + ".pdf",
+    );
+    // More than 20 characters after the dot is not an ending.
+    expect(sanitizeFilename("a.b" + "c".repeat(300))).toBe(
+      "a.b" + "c".repeat(252),
+    );
   });
 
   it("returns 'unnamed' for empty result", () => {

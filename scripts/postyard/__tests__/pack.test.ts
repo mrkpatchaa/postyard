@@ -31,6 +31,7 @@ describe("npmManifest", () => {
         "wrangler.jsonc.example",
         "README.md",
         "LICENSE",
+        "NOTICE",
       ],
     });
   });

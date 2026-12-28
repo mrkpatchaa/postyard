@@ -16,7 +16,7 @@ import {
   UserPen,
   Check,
 } from "lucide-react";
-import { sanitizeEmailHtml } from "@/lib/sanitize-html";
+import MailHtml from "@/components/MailHtml";
 import {
   TrayMaximizeButton,
   TrayMetaRow,
@@ -527,11 +527,10 @@ export default function EmailHtmlModal({
               </div>
             )}
             {view === "rendered" && email.bodyHtml ? (
-              <div
-                className="email-surface m-3 max-w-none overflow-x-auto rounded-lg px-5 py-4 sm:m-4 text-sm leading-relaxed [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--sm-email-line)] [&_blockquote]:pl-3 [&_img]:max-w-full [&_p]:my-2 sm:px-7 sm:py-5"
-                dangerouslySetInnerHTML={{
-                  __html: sanitizeEmailHtml(email.bodyHtml),
-                }}
+              <MailHtml
+                look="modal"
+                className="email-surface m-3 max-w-none rounded-lg px-5 py-4 text-sm leading-relaxed sm:m-4 sm:px-7 sm:py-5"
+                html={email.bodyHtml}
               />
             ) : (
               <pre className="whitespace-pre-wrap break-words px-5 py-4 font-sans text-sm leading-relaxed text-text-primary sm:px-7 sm:py-5">

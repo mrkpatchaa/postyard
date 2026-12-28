@@ -4,6 +4,7 @@ import { inboxPermissions } from "../db/inbox-permissions.schema";
 import { listMembers } from "../db/list-members.schema";
 import { lists } from "../db/lists.schema";
 import { customerPeople, customers } from "../db/customers.schema";
+import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
 import { sequences } from "../db/sequences.schema";
 import { suppressions } from "../db/suppressions.schema";
 import { createAgentTools } from "../lib/agent/tools";
@@ -13,6 +14,7 @@ import {
   cleanDb,
   createTestEmail,
   createTestPerson,
+  createTestTemplate,
   createTestUser,
   getDb,
 } from "./helpers";
@@ -63,6 +65,9 @@ describe("agent approval summaries", () => {
       messageId: "approval-summary-email@example.com",
     });
 
+    for (const slug of ["one", "two", "three"]) {
+      await createTestTemplate({ slug });
+    }
     await db.insert(sequences).values({
       id: "approval-summary-sequence",
       name: "Onboarding",
@@ -243,6 +248,102 @@ describe("agent approval summaries", () => {
       }),
     });
     expect(revoked.status).toBe(404);
+  });
+
+  it("answers a sequence on another inbox's template as a missing one", async () => {
+    const member = await createTestUser({
+      id: "approval-hidden-member",
+      role: "member",
+      email: "approval-hidden-member@example.com",
+    });
+    const db = getDb();
+    await db.insert(inboxPermissions).values({
+      userId: member.userId,
+      email: "allowed@example.com",
+      createdAt: 1,
+      createdBy: null,
+    });
+    const person = await createTestPerson({ email: "jane@acme.com" });
+    await createTestEmail({
+      personId: person.id,
+      recipient: "allowed@example.com",
+    });
+    await createTestTemplate({ slug: "shared" });
+    await createTestTemplate({
+      slug: "theirs",
+      fromAddress: "denied@example.com",
+    });
+    const sequence = (id: string, steps: unknown) => ({
+      id,
+      name: id,
+      steps: JSON.stringify(steps),
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const step = (order: number, templateSlug: string) => ({
+      order,
+      templateSlug,
+      delayHours: 24,
+    });
+    await db
+      .insert(sequences)
+      .values([
+        sequence("on-shared", [step(1, "shared")]),
+        sequence("on-theirs", [step(1, "shared"), step(2, "theirs")]),
+        sequence("not-a-list", {}),
+      ]);
+
+    const summary = async (sequenceId: string) => {
+      const res = await authFetch("/api/agent/approval-summary", {
+        method: "POST",
+        apiKey: member.apiKey,
+        body: JSON.stringify({
+          toolName: "enroll_in_sequence",
+          input: { personId: person.id, sequenceId },
+        }),
+      });
+      return { status: res.status, body: await res.text() };
+    };
+
+    const missing = await summary("missing");
+    expect(missing.status).toBe(404);
+    expect(await summary("on-theirs")).toEqual(missing);
+    expect(await summary("not-a-list")).toEqual(missing);
+
+    // Enrolled by somebody else: the member may cancel, and learns no name.
+    const cancelSummary = async (sequenceId: string) => {
+      await db.delete(sequenceEnrollments);
+      await db.insert(sequenceEnrollments).values({
+        id: "enrollment",
+        sequenceId,
+        personId: person.id,
+        fromAddress: "allowed@example.com",
+        enrolledAt: 1,
+      });
+      const res = await authFetch("/api/agent/approval-summary", {
+        method: "POST",
+        apiKey: member.apiKey,
+        body: JSON.stringify({
+          toolName: "cancel_sequence_enrollment",
+          input: { personId: person.id },
+        }),
+      });
+      return ((await res.json()) as { summary: string }).summary;
+    };
+    expect(await cancelSummary("on-theirs")).toBe(
+      "Cancel active sequence enrollment for jane@acme.com",
+    );
+    expect(await cancelSummary("on-shared")).toBe(
+      "Cancel jane@acme.com from 'on-shared'",
+    );
+
+    expect(await summary("on-shared")).toEqual({
+      status: 200,
+      body: JSON.stringify({
+        summary:
+          "Enroll jane@acme.com in 'on-shared' from allowed@example.com (1 email)",
+      }),
+    });
   });
 
   it("labels an existing-customer merge as admin-only in the approval summary", async () => {

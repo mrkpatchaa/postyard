@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, type MouseEventHandler, type ReactNode } from "react";
 import {
   Paperclip,
   CheckCheck,
@@ -10,7 +10,11 @@ import {
   ArrowUp,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { itemKey } from "@/hooks/useMailList";
 import { avatarColor, initials } from "@/lib/avatar";
+import { groupLabel } from "@/components/GroupRow";
+import ListError from "@/components/ListError";
+import RowCheckbox from "@/components/RowCheckbox";
 import {
   MailActionButtons,
   StarToggle,
@@ -58,6 +62,15 @@ interface PeopleTableProps {
   aggregates?: InboxAggregates;
   /** Star / pin / archive / snooze handlers per row. */
   mailActions?: (item: GroupedItem) => MailActionHandlers;
+  /** The last load failed: said in place of the empty text, or above the rows. */
+  error?: boolean;
+  onRetry?: () => void;
+  /** Stands above the rows (unsent messages, in Drafts). */
+  above?: ReactNode;
+  /** `above` has something: an empty list doesn't say that it is empty. */
+  hideEmpty?: boolean;
+  /** Around the rows: drops the second click of a double click. */
+  onRowsClickCapture?: MouseEventHandler;
 }
 
 /**
@@ -132,48 +145,22 @@ function relTime(ts: number): string {
   if (diffH < 24) return `${Math.floor(diffH)}h ago`;
   const diffD = diffH / 24;
   if (diffD < 7) return `${Math.floor(diffD)}d ago`;
-  return d.toLocaleDateString([], { month: "short", day: "numeric" });
+  return d.toLocaleDateString([], {
+    month: "short",
+    day: "numeric",
+    year: d.getFullYear() === now.getFullYear() ? undefined : "numeric",
+  });
 }
 
-interface RowCheckboxProps {
-  checked: boolean;
-  onChange: () => void;
-  ariaLabel: string;
-}
-function RowCheckbox({ checked, onChange, ariaLabel }: RowCheckboxProps) {
+/** The name in a row: its press ends at the row, which opens it. */
+function OpenButton({ children }: { children: ReactNode }) {
   return (
     <button
       type="button"
-      role="checkbox"
-      aria-checked={checked}
-      aria-label={ariaLabel}
-      onClick={(e) => {
-        e.stopPropagation();
-        onChange();
-      }}
-      className={cn(
-        "flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors",
-        checked
-          ? "border-accent bg-accent text-accent-foreground"
-          : "border-border-strong bg-card hover:border-text-tertiary",
-      )}
+      data-open-row
+      className="truncate rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/50"
     >
-      {checked && (
-        <svg
-          className="h-3 w-3"
-          viewBox="0 0 12 12"
-          fill="none"
-          xmlns="http://www.w3.org/2000/svg"
-        >
-          <path
-            d="M2.5 6.5L4.75 8.75L9.5 4"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      )}
+      {children}
     </button>
   );
 }
@@ -198,6 +185,11 @@ export default function PeopleTable({
   onPageChange,
   aggregates,
   mailActions,
+  error = false,
+  onRetry,
+  above,
+  hideEmpty = false,
+  onRowsClickCapture,
 }: PeopleTableProps) {
   // Person rows used for the bulk-select header checkbox.
   // Group rows are still rendered, just not eligible for bulk selection
@@ -277,14 +269,20 @@ export default function PeopleTable({
       </div>
 
       {/* Table */}
-      <div className="smooth-scroll min-h-0 flex-1 overflow-auto">
+      <div className="smooth-scroll fab-room min-h-0 flex-1 overflow-auto">
+        {error && !loading && items.length > 0 && (
+          <ListError hasRows onRetry={onRetry} />
+        )}
+        {above}
         {loading ? (
           <div className="flex flex-col gap-3 p-5" aria-busy="true">
             {Array.from({ length: 8 }).map((_, i) => (
               <span key={i} className="pt-skel h-8 w-full" />
             ))}
           </div>
-        ) : items.length === 0 ? (
+        ) : error && items.length === 0 ? (
+          <ListError hasRows={false} onRetry={onRetry} />
+        ) : items.length === 0 && hideEmpty ? null : items.length === 0 ? (
           <div className="pt-empty h-full">
             <p className="font-medium text-text-primary">
               No people match your filters
@@ -301,11 +299,13 @@ export default function PeopleTable({
             <thead>
               <tr>
                 {selectedIds !== undefined && (
-                  <th className="w-10 !pr-0">
+                  <th className="w-10 !pr-0 pointer-coarse:!p-0">
                     <RowCheckbox
+                      className="h-4 w-4 pointer-coarse:size-11"
+                      boxClassName="h-4 w-4 rounded-[4px]"
                       checked={allOnPageSelected}
                       onChange={() => onToggleSelectAll?.()}
-                      ariaLabel={
+                      label={
                         allOnPageSelected
                           ? "Deselect all on page"
                           : "Select all on page"
@@ -317,7 +317,7 @@ export default function PeopleTable({
                   </th>
                 )}
                 {mailActions && (
-                  <th className="w-8 !px-0">
+                  <th className="w-8 !px-0 pointer-coarse:!py-0">
                     <span className="sr-only">Starred</span>
                   </th>
                 )}
@@ -364,7 +364,7 @@ export default function PeopleTable({
                 )}
               </tr>
             </thead>
-            <tbody>
+            <tbody onClickCapture={onRowsClickCapture}>
               {items.map((item) => {
                 if (item.type === "group") {
                   return (
@@ -389,6 +389,7 @@ export default function PeopleTable({
                 return (
                   <tr
                     key={person.id}
+                    data-key={itemKey(person)}
                     onClick={() => onSelectPerson(person)}
                     className={cn(
                       "group cursor-pointer",
@@ -396,16 +397,18 @@ export default function PeopleTable({
                     )}
                   >
                     {selectedIds !== undefined && (
-                      <td className="w-10 !pr-0">
+                      <td className="w-10 !pr-0 pointer-coarse:!p-0">
                         <RowCheckbox
+                          className="h-4 w-4 pointer-coarse:size-11"
+                          boxClassName="h-4 w-4 rounded-[4px]"
                           checked={isSelected}
                           onChange={() => onToggleSelected?.(person.id)}
-                          ariaLabel={`Select ${person.name || person.email}`}
+                          label={`Select ${person.name || person.email}`}
                         />
                       </td>
                     )}
                     {actions && (
-                      <td className="w-8 !px-0">
+                      <td className="w-8 !px-0 pointer-coarse:!py-0">
                         <StarToggle
                           starred={person.starred}
                           onToggle={actions.onToggleStar}
@@ -440,9 +443,9 @@ export default function PeopleTable({
                                 aria-label="Pinned"
                               />
                             )}
-                            <span className="truncate">
+                            <OpenButton>
                               {person.name || person.email}
-                            </span>
+                            </OpenButton>
                             {person.linkedCount > 0 && (
                               <span
                                 data-testid="linked-count-badge"
@@ -522,7 +525,7 @@ export default function PeopleTable({
                           state={person}
                           handlers={actions}
                           showStar={false}
-                          className="justify-end opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+                          className="justify-end opacity-0 transition-opacity [@media(hover:none)]:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
                         />
                       </td>
                     )}
@@ -572,7 +575,7 @@ function PageFooter({
   const start = total === 0 ? 0 : (page - 1) * pageSize + 1;
   const end = total === 0 ? 0 : Math.min(start + visibleCount - 1, total);
   return (
-    <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-t border-border px-4">
+    <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-t border-border px-4 max-sm:pr-[88px]">
       <span className="tabular text-xs text-text-tertiary">
         {total === 0
           ? "No results"
@@ -583,7 +586,7 @@ function PageFooter({
           <button
             onClick={() => onPageChange(Math.max(1, page - 1))}
             disabled={page <= 1}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary disabled:opacity-30 disabled:hover:bg-transparent"
+            className="flex h-8 w-8 items-center justify-center rounded-lg pointer-coarse:size-11 text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary disabled:opacity-30 disabled:hover:bg-transparent"
             aria-label="Previous page"
           >
             <ChevronLeft size={14} />
@@ -594,7 +597,7 @@ function PageFooter({
           <button
             onClick={() => onPageChange(Math.min(totalPages, page + 1))}
             disabled={page >= totalPages}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary disabled:opacity-30 disabled:hover:bg-transparent"
+            className="flex h-8 w-8 items-center justify-center rounded-lg pointer-coarse:size-11 text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary disabled:opacity-30 disabled:hover:bg-transparent"
             aria-label="Next page"
           >
             <ChevronRight size={14} />
@@ -655,19 +658,22 @@ function GroupTableRow({
         isSelected && "!bg-accent-subtle/60",
       )}
       data-testid="group-row"
+      data-key={itemKey(group)}
       data-conversation-id={group.id}
     >
       {hasCheckboxColumn && (
-        <td className="w-10 !pr-0">
+        <td className="w-10 !pr-0 pointer-coarse:!p-0">
           <RowCheckbox
+            className="h-4 w-4 pointer-coarse:size-11"
+            boxClassName="h-4 w-4 rounded-[4px]"
             checked={isSelected}
             onChange={() => onToggleSelected?.(group.id)}
-            ariaLabel={`Select group ${group.id}`}
+            label={`Select ${groupLabel(group.participants)}`}
           />
         </td>
       )}
       {actions && (
-        <td className="w-8 !px-0">
+        <td className="w-8 !px-0 pointer-coarse:!py-0">
           <StarToggle
             starred={group.starred}
             onToggle={actions.onToggleStar}
@@ -717,10 +723,10 @@ function GroupTableRow({
           <div className="min-w-0">
             <p className="flex items-center gap-1.5 truncate text-[13.5px] font-medium text-text-primary">
               <Users size={11} className="shrink-0 text-text-tertiary" />
-              <span className="truncate">
+              <OpenButton>
                 {namesLine}
                 {namesOverflow > 0 ? `, +${namesOverflow}` : ""}
-              </span>
+              </OpenButton>
             </p>
             <p className="truncate text-xs text-text-tertiary">
               {group.participants.length} participants
@@ -769,7 +775,7 @@ function GroupTableRow({
             state={group}
             handlers={actions}
             showStar={false}
-            className="justify-end opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+            className="justify-end opacity-0 transition-opacity [@media(hover:none)]:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
           />
         </td>
       )}

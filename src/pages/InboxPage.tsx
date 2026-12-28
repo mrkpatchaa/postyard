@@ -5,7 +5,7 @@ import { Loader2, Mail, Trash2 } from "lucide-react";
 import type { ComposePrefill } from "@/pages/ComposeModal";
 
 interface InboxOutletContext {
-  onCompose: (prefill?: ComposePrefill) => void;
+  onCompose: (prefill?: ComposePrefill, contextKey?: string) => void;
 }
 import PersonList from "./PersonList";
 import PersonDetail from "./PersonDetail";
@@ -16,6 +16,7 @@ import InboxToolbar, {
 import PeopleTable from "@/components/PeopleTable";
 import SelectionBar from "@/components/SelectionBar";
 import AgentPlan from "@/components/AgentPlan";
+import UnsentDrafts from "@/components/UnsentDrafts";
 import {
   addBlock,
   EMPTY_MAIL_ROW_STATE,
@@ -48,6 +49,8 @@ import {
 import {
   parseInboxSort,
   useDefaultLayoutSettings,
+  useKeyHint,
+  useSingleLetterShortcuts,
 } from "@/lib/default-layout-settings";
 import ConversationDetail from "./ConversationDetail";
 import { useSession } from "@/lib/auth-client";
@@ -55,8 +58,17 @@ import { useRealtimeUpdates } from "@/hooks/useRealtimeUpdates";
 import { onInboxRefresh } from "@/lib/inbox-events";
 import { useResizableSidebar } from "@/hooks/useResizableSidebar";
 import { cn } from "@/lib/utils";
+import {
+  archivableRows,
+  canArchiveRow,
+  fetchHasReceived,
+  SENT_ONLY_HINT,
+} from "@/lib/archive-rows";
+import { createRowClickGuard } from "@/lib/row-click-guard";
 import { PushOptInBanner } from "@/components/PushOptInBanner";
 import { isPushSupported, hasDismissedPrompt } from "@/lib/push";
+import { FOLDER_EMPTY, UNREAD_EMPTY } from "@/lib/folder-empty";
+import { isUnfinishedBlock, showUnfinishedBlock } from "@/lib/unfinished-block";
 import { showToast } from "@/lib/toast";
 import { itemRef } from "@/hooks/useMailList";
 import {
@@ -69,9 +81,21 @@ import {
   activeMailView,
   folderFromParams,
 } from "@/components/shell/nav";
+import { useUnreadCount } from "@/hooks/useUnreadCount";
+import { useUnsentDrafts } from "@/hooks/useUnsentDrafts";
 import { refreshMailCounts } from "@/components/shell/useMailCounts";
 import SnoozeDialog from "@/components/SnoozeDialog";
-import { goChord, shouldIgnoreKey } from "@/lib/shortcuts";
+import { useAnnounceResults, useAnnounceSelected } from "@/lib/announce";
+import {
+  focusRow,
+  focusedRowKey,
+  goChord,
+  isSingleKey,
+  keepRowFocus,
+  keyTargets,
+  mailKeysOff,
+  pressesControl,
+} from "@/lib/shortcuts";
 import { shellStore } from "@/components/shell/shellStore";
 
 const keyOf = (it: { type: string; id: string }) => `${it.type}:${it.id}`;
@@ -110,19 +134,6 @@ function focusReplyWhenReady(tries = 25) {
   if (tries > 0) window.setTimeout(() => focusReplyWhenReady(tries - 1), 120);
 }
 
-/** The row button for a list key, for focus and scrolling. */
-function rowElement(key: string): HTMLElement | null {
-  const [type, id] = [
-    key.slice(0, key.indexOf(":")),
-    key.slice(key.indexOf(":") + 1),
-  ];
-  const sel =
-    type === "person"
-      ? `[data-testid="person-row"][data-person-id="${CSS.escape(id)}"]`
-      : `[data-testid="group-row"][data-conversation-id="${CSS.escape(id)}"]`;
-  return document.querySelector<HTMLElement>(sel);
-}
-
 type StatePatch = {
   starred?: boolean;
   pinned?: boolean;
@@ -131,18 +142,14 @@ type StatePatch = {
   trashed?: boolean;
 };
 
-const FOLDER_EMPTY: Record<string, string> = {
-  inbox: "You're all caught up",
-  starred: "No starred conversations",
-  snoozed: "Nothing is snoozed",
-  archive: "The archive is empty",
-  sent: "Nothing sent yet",
-  drafts: "No drafts in progress",
-  sequenced: "Nobody is in a sequence",
-  trash: "Trash is empty",
-};
-
 const PEOPLE_PAGE_SIZE = 40;
+
+const NO_AGGREGATES: InboxAggregates = {
+  unreadRowCount: 0,
+  attachmentRowCount: 0,
+  multiInboxRowCount: 0,
+  totalUnreadEmails: 0,
+};
 
 export default function InboxPage() {
   const { data: session } = useSession();
@@ -178,12 +185,7 @@ export default function InboxPage() {
   const [peopleLoading, setPeopleLoading] = useState(true);
   // Server-side aggregates over the *filtered* set so the table's
   // stat tiles reflect the whole result, not just the visible page.
-  const [aggregates, setAggregates] = useState<InboxAggregates>({
-    unreadRowCount: 0,
-    attachmentRowCount: 0,
-    multiInboxRowCount: 0,
-    totalUnreadEmails: 0,
-  });
+  const [aggregates, setAggregates] = useState(NO_AGGREGATES);
   const [stats, setStats] = useState<Stats | null>(null);
   // Deep-link support: seed search from `?q=` and the Drafts /
   // Sequenced filters from `?drafts=1` / `?sequenced=1` so an external link —
@@ -267,8 +269,8 @@ export default function InboxPage() {
     (spec: InboxSortSpec) => setLayoutSettings({ inboxSort: spec }),
     [setLayoutSettings],
   );
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [selectedConversationIds, setSelectedConversationIds] = useState<
+  const [checkedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [checkedConversationIds, setSelectedConversationIds] = useState<
     Set<string>
   >(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -363,57 +365,137 @@ export default function InboxPage() {
   const [refreshNonce, setRefreshNonce] = useState(0);
   useEffect(() => onInboxRefresh(() => setRefreshNonce((n) => n + 1)), []);
 
+  // The last load of the list failed. Only the newest request counts: a late
+  // answer or failure of an older one is dropped.
+  const [listError, setListError] = useState(false);
+  const listReq = useRef(0);
+  const peopleQueryRef = useRef(peopleQuery);
+  peopleQueryRef.current = peopleQuery;
+  // The query the rows on screen answer.
+  const shownQuery = useRef<typeof peopleQuery | null>(null);
+  const loadPeople = useCallback(async () => {
+    const id = ++listReq.current;
+    const query = peopleQueryRef.current;
+    try {
+      const res = await fetchGroupedPeople(query);
+      if (id !== listReq.current) return;
+      shownQuery.current = query;
+      setItems(res.data);
+      setPeopleTotal(res.total);
+      setAggregates(res.aggregates);
+      setListError(false);
+    } catch {
+      if (id !== listReq.current) return;
+      // Rows of another search or page don't stay under this one's error.
+      if (shownQuery.current !== query) {
+        setItems([]);
+        setPeopleTotal(0);
+        setAggregates(NO_AGGREGATES);
+      }
+      setListError(true);
+    } finally {
+      if (id === listReq.current) setPeopleLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
+    listReq.current++;
     setPeopleLoading(true);
-    const t = setTimeout(() => {
-      fetchGroupedPeople(peopleQuery)
-        .then((res) => {
-          setItems(res.data);
-          setPeopleTotal(res.total);
-          setAggregates(res.aggregates);
-        })
-        .finally(() => setPeopleLoading(false));
-    }, 200);
+    const t = setTimeout(() => void loadPeople(), 200);
     return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [peopleQuery, refreshNonce]);
+  }, [peopleQuery, refreshNonce, loadPeople]);
 
   // Manual refresh: re-fetch the current page immediately (no debounce) while
   // keeping the existing rows on screen. Returns the promise so the mobile
   // pull-to-refresh spinner can wait on it.
   const refreshPeople = useCallback(() => {
     setRefreshing(true);
-    return fetchGroupedPeople(peopleQuery)
-      .then((res) => {
-        setItems(res.data);
-        setPeopleTotal(res.total);
-        setAggregates(res.aggregates);
-      })
-      .finally(() => setRefreshing(false));
-  }, [peopleQuery]);
+    return loadPeople().finally(() => setRefreshing(false));
+  }, [loadPeople]);
+  const retryList = () => {
+    if (items.length === 0) setPeopleLoading(true);
+    void refreshPeople();
+  };
 
-  const toggleSelected = useCallback((id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
+  // Drafts lists the new messages that were not sent above its rows.
+  const showUnsent = draftsParam && !search.trim();
+  const unsent = useUnsentDrafts(showUnsent, recipientParam);
+  // What an empty list says: about the search or filter first, if any.
+  const emptyText = search.trim()
+    ? {
+        title: "No people found",
+        body: "Try a different search, or wait for new mail.",
+      }
+    : unreadOnly
+      ? UNREAD_EMPTY
+      : category || recipientParam
+        ? undefined
+        : FOLDER_EMPTY[mailView];
+  const listStatus = {
+    error: listError,
+    onRetry: retryList,
+    above: (
+      <UnsentDrafts
+        unsent={unsent}
+        onOpen={(draft) => onCompose(undefined, draft.contextKey)}
+      />
+    ),
+    hideEmpty: showUnsent && !unsent.empty,
+  };
 
-  const toggleSelectedConversation = useCallback((id: string) => {
-    setSelectedConversationIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
+  // While "Select all N" is on, every row on the screen is checked, also after
+  // a change of page or order and when a refresh brings a new one.
+  const idsOf = (type: GroupedItem["type"]) =>
+    new Set(items.filter((it) => it.type === type).map((it) => it.id));
+  const selectedIds = useMemo(
+    () => (allMatching ? idsOf("person") : checkedIds),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allMatching, items, checkedIds],
+  );
+  const selectedConversationIds = useMemo(
+    () => (allMatching ? idsOf("group") : checkedConversationIds),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allMatching, items, checkedConversationIds],
+  );
+  // Checking or unchecking by hand ends "Select all N": from then on the
+  // selection is the rows checked on the screen.
+  const endSelectAll = useCallback(() => {
+    if (!allMatching) return;
+    setAllMatching(false);
+    setSelectedIds(selectedIds);
+    setSelectedConversationIds(selectedConversationIds);
+  }, [allMatching, selectedIds, selectedConversationIds]);
+  const toggleSelected = useCallback(
+    (id: string) => {
+      endSelectAll();
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+    },
+    [endSelectAll],
+  );
+
+  const toggleSelectedConversation = useCallback(
+    (id: string) => {
+      endSelectAll();
+      setSelectedConversationIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+    },
+    [endSelectAll],
+  );
 
   // Bulk-select all (or none) on the current page — covers BOTH person
   // and group rows in one shot. The header checkbox is "on" only when
   // every visible row is selected.
   const toggleSelectAll = useCallback(() => {
+    endSelectAll();
     const persons = items.filter(
       (it): it is GroupedPerson => it.type === "person",
     );
@@ -444,7 +526,7 @@ export default function InboxPage() {
       }
       return next;
     });
-  }, [items, selectedIds, selectedConversationIds]);
+  }, [items, selectedIds, selectedConversationIds, endSelectAll]);
 
   const clearSelection = useCallback(() => {
     setSelectedIds(new Set());
@@ -452,12 +534,18 @@ export default function InboxPage() {
     setAllMatching(false);
   }, []);
 
+  const { startCount, readStateChanged } = useUnreadCount(
+    queryFolder,
+    filters.recipient,
+  );
+
   // Optimistic mark-read: clear unread locally on the matching rows,
   // fire APIs in parallel, roll back on failure.
   async function applyMarkRead(personIds: string[], conversationIds: string[]) {
     if (personIds.length === 0 && conversationIds.length === 0) return;
     setBulkBusy(true);
     const before = items;
+    readStateChanged(personIds.map((id) => ({ type: "person", id })));
     setItems(
       items.map((it) => {
         if (it.type === "person" && personIds.includes(it.id)) {
@@ -493,6 +581,7 @@ export default function InboxPage() {
   // inbox, with an Undo toast.
   const itemsRef = useRef(items);
   itemsRef.current = items;
+  const [clickGuard] = useState(createRowClickGuard);
 
   /** Does a row still belong in the current folder after this change? */
   function stillBelongs(it: GroupedItem, patch: StatePatch): boolean {
@@ -547,6 +636,7 @@ export default function InboxPage() {
           .filter((it) => !removedKeys.has(`${it.type}:${it.id}`))
           .map((it) => (keys.has(`${it.type}:${it.id}`) ? apply(it) : it)),
       );
+      if (before.some((it) => removedKeys.has(keyOf(it)))) clickGuard.arm();
       if (removed.length > 0) {
         setPeopleTotal((t) => Math.max(0, t - removed.length));
         // The row that takes the removed row's place: the next one down,
@@ -637,8 +727,40 @@ export default function InboxPage() {
           });
         }
       } catch {
+        // Only what this change touched goes back: another one can have been
+        // saved meanwhile.
+        const undo = <T extends GroupedItem>(cur: T, was: GroupedItem): T => ({
+          ...cur,
+          ...(patch.starred !== undefined ? { starred: was.starred } : {}),
+          ...(patch.pinned !== undefined ? { pinned: was.pinned } : {}),
+          ...(patch.archived !== undefined
+            ? { archivedAt: was.archivedAt }
+            : {}),
+          ...(patch.snoozedUntil !== undefined
+            ? { snoozedUntil: was.snoozedUntil }
+            : {}),
+          ...(patch.trashed !== undefined ? { trashedAt: was.trashedAt } : {}),
+        });
         // A failure part-way leaves some messages changed: refetch.
-        setItems(before);
+        setItems((now) => {
+          // Rows that left the list come back in their place.
+          if (removed.length > 0) return before;
+          const were = new Map(before.map((it) => [keyOf(it), it]));
+          return now.map((it) => {
+            const was = keys.has(keyOf(it)) && were.get(keyOf(it));
+            return was ? undo(it, was) : it;
+          });
+        });
+        // The open thread too, if it is still the open one.
+        const restore = <T extends GroupedItem>(
+          cur: T | null,
+          was: T | null,
+        ) =>
+          cur && was && cur.id === was.id && keys.has(keyOf(was))
+            ? undo(cur, was)
+            : cur;
+        setSelectedPerson((cur) => restore(cur, selectedPerson));
+        setSelectedConversation((cur) => restore(cur, selectedConversation));
         refreshPeople();
         refreshMailCounts();
         showToast({
@@ -730,6 +852,7 @@ export default function InboxPage() {
     } finally {
       setBulkBusy(false);
     }
+    if (gone.size > 0) clickGuard.arm();
     setItems((prev) =>
       prev.filter((it) => !(it.type === "person" && gone.has(it.id))),
     );
@@ -815,35 +938,40 @@ export default function InboxPage() {
               { pinned: !it.pinned },
               { undo: { pinned: it.pinned } },
             ),
-          onArchive: () =>
-            it.archivedAt
-              ? changeMailState(
-                  [it],
-                  { archived: false },
-                  {
-                    message: "Moved to inbox",
-                    undo: { archived: true },
-                  },
-                )
-              : changeMailState(
-                  [it],
-                  { archived: true },
-                  {
-                    message: "Conversation archived",
-                    undo: { archived: false },
-                  },
-                ),
-          onSnooze: (until) =>
-            changeMailState(
-              [it],
-              { snoozedUntil: until },
-              until
-                ? {
-                    message: `Snoozed until ${new Date(until * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}`,
-                    undo: { snoozedUntil: it.snoozedUntil ?? null },
-                  }
-                : { message: "Back in your inbox" },
-            ),
+          // Neither does anything on a row with only sent mail.
+          ...(canArchiveRow(it)
+            ? {
+                onArchive: () =>
+                  it.archivedAt
+                    ? changeMailState(
+                        [it],
+                        { archived: false },
+                        {
+                          message: "Moved to inbox",
+                          undo: { archived: true },
+                        },
+                      )
+                    : changeMailState(
+                        [it],
+                        { archived: true },
+                        {
+                          message: "Conversation archived",
+                          undo: { archived: false },
+                        },
+                      ),
+                onSnooze: (until: number | null) =>
+                  changeMailState(
+                    [it],
+                    { snoozedUntil: until },
+                    until
+                      ? {
+                          message: `Snoozed until ${new Date(until * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}`,
+                          undo: { snoozedUntil: it.snoozedUntil ?? null },
+                        }
+                      : { message: "Back in your inbox" },
+                  ),
+              }
+            : {}),
           onTrash: () => trashMany([it]),
           ...(it.type === "person"
             ? { onMoveToCategory: (c: MailCategory) => moveToCategory(it, c) }
@@ -876,23 +1004,27 @@ export default function InboxPage() {
         clearSelection();
         refreshPeople();
         refreshMailCounts();
-        const runUndo = opts.undo
-          ? () => {
-              lastUndoRef.current = null;
-              undoFolderChange(res)
-                .then(() => {
-                  refreshPeople();
-                  refreshMailCounts();
-                })
-                .catch(() =>
-                  showToast({ kind: "error", message: "Couldn't undo" }),
-                );
-            }
-          : null;
+        const runUndo =
+          opts.undo && res.rows > 0
+            ? () => {
+                lastUndoRef.current = null;
+                undoFolderChange(res)
+                  .then(() => {
+                    refreshPeople();
+                    refreshMailCounts();
+                  })
+                  .catch(() =>
+                    showToast({ kind: "error", message: "Couldn't undo" }),
+                  );
+              }
+            : null;
         lastUndoRef.current = runUndo;
         showToast({
           kind: "success",
-          message: opts.message(res.rows),
+          message:
+            res.rows === 0 && (patch.archived || patch.snoozedUntil)
+              ? SENT_ONLY_HINT
+              : opts.message(res.rows),
           action: runUndo
             ? {
                 label: "Undo",
@@ -986,6 +1118,7 @@ export default function InboxPage() {
     setMarkingAll(true);
     try {
       const done = await markFolderRead(folderQuery);
+      readStateChanged(itemsRef.current);
       setItems((prev) => prev.map((it) => ({ ...it, unreadCount: 0 })));
       refreshPeople();
       refreshMailCounts();
@@ -1048,7 +1181,9 @@ export default function InboxPage() {
     }
   }
 
-  function archiveMany(list: GroupedItem[]) {
+  function archiveMany(rows: GroupedItem[]) {
+    const list = archivableRows(rows);
+    if (list.length === 0) return;
     const n = list.length;
     if (folder === "archive") {
       changeMailState(
@@ -1089,7 +1224,9 @@ export default function InboxPage() {
     snoozeMany(selectedItems, until);
   }
 
-  function snoozeMany(list: GroupedItem[], until: number | null) {
+  function snoozeMany(rows: GroupedItem[], until: number | null) {
+    const list = archivableRows(rows);
+    if (list.length === 0) return;
     const n = list.length;
     changeMailState(
       list,
@@ -1133,7 +1270,10 @@ export default function InboxPage() {
       void handleMarkFolderRead().then(clearSelection);
       return;
     }
-    applyMarkRead(Array.from(selectedIds), Array.from(selectedConversationIds));
+    applyMarkRead(
+      selectedItems.filter((it) => it.type === "person").map((it) => it.id),
+      selectedItems.filter((it) => it.type === "group").map((it) => it.id),
+    );
     clearSelection();
   }
 
@@ -1142,9 +1282,24 @@ export default function InboxPage() {
       .filter((it) => it.type === "person" && selectedIds.has(it.id))
       .map((it) => (it as GroupedPerson).email.toLowerCase());
     if (emails.length === 0) return;
+    const refused: string[] = [];
+    const unfinished: string[] = [];
     await Promise.all(
-      emails.map((value) => addBlock({ type: "email", value }).catch(() => {})),
+      emails.map((value) =>
+        addBlock({ type: "email", value }).catch((err) => {
+          (isUnfinishedBlock(err) ? unfinished : refused).push(value);
+        }),
+      ),
     );
+    if (refused.length > 0) {
+      showToast({
+        kind: "error",
+        message: `Couldn't block ${refused.length} of ${emails.length}`,
+        description: refused.join(", "),
+        durationMs: 0,
+      });
+    }
+    if (unfinished.length > 0) showUnfinishedBlock(unfinished);
     clearSelection();
     await refreshPeople();
   }, [items, selectedIds, clearSelection, refreshPeople]);
@@ -1202,12 +1357,33 @@ export default function InboxPage() {
           hasAttachment: 0,
           linkedCount: 0,
         });
+        void fetchHasReceived(p.id).then((hasReceived) =>
+          setSelectedPerson((open) =>
+            open?.id === p.id && open.hasReceived === undefined
+              ? { ...open, hasReceived }
+              : open,
+          ),
+        );
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
   }, [routePersonId, items, selectedPerson?.id]);
+
+  function handleMessagesRead(personIds: string[]) {
+    for (const row of itemsRef.current) {
+      if (row.type !== "person" || !personIds.includes(row.id)) continue;
+      void startCount(row)().then((unreadCount) => {
+        if (unreadCount === null) return;
+        setItems((prev) =>
+          prev.map((it) =>
+            keyOf(it) === keyOf(row) ? { ...it, unreadCount } : it,
+          ),
+        );
+      });
+    }
+  }
 
   function handleEmailRead(personId: string) {
     setItems((prev) =>
@@ -1268,8 +1444,18 @@ export default function InboxPage() {
       return at === -1 ? "" : st.email.slice(at + 1).toLowerCase();
     }) ?? [];
   const viewLabel = MAIL_VIEWS.find((v) => v.id === mailView)?.label ?? "Inbox";
-  const selectionCount = selectedIds.size + selectedConversationIds.size;
-  const openItem: GroupedItem | null = selectedPerson ?? selectedConversation;
+  // What a bulk action takes. Rows checked on another page are not in it.
+  const selectionCount = allMatching ? peopleTotal : selectedItems.length;
+  useAnnounceSelected(selectionCount);
+  useAnnounceResults(search.trim(), peopleLoading || listError, peopleTotal);
+  const opened: GroupedItem | null = selectedPerson ?? selectedConversation;
+  // The first received mail comes with a list load, not with the copy of the
+  // row that was opened.
+  const openItem: GroupedItem | null = opened && {
+    ...opened,
+    hasReceived: (items.find((it) => keyOf(it) === keyOf(opened)) ?? opened)
+      .hasReceived,
+  };
   const openState: MailStateLike | undefined = openItem ?? undefined;
   const openActions = openItem ? mailActionsFor(openItem) : undefined;
 
@@ -1281,27 +1467,26 @@ export default function InboxPage() {
     if (openKey) setCursorKey(openKey);
   }, [openKey]);
 
+  const keyHint = useKeyHint();
+  const singleLetters = useSingleLetterShortcuts();
   const keyHandler = useRef<(e: KeyboardEvent) => void>(() => {});
   keyHandler.current = (e: KeyboardEvent) => {
-    if (shouldIgnoreKey(e) || agentPlanOpen) return;
+    if (mailKeysOff(e) || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (agentPlanOpen) return;
+    if (isSingleKey(e) && !singleLetters.current) return;
     // A pending "g" chord owns this key (PortalShell navigates with it).
     if (goChord.pending()) return;
-    const shell = shellStore.get();
-    if (shell.cmdk || shell.keys || snoozeTargets) return;
 
-    const curIdx = items.findIndex(
-      (it) => keyOf(it) === (openKey ?? cursorKey),
+    const { one: target, all: targets } = keyTargets(
+      items,
+      keyOf,
+      openItem,
+      selectedItems,
     );
-    const cursorItem = curIdx >= 0 ? items[curIdx] : null;
-    // What an action applies to: the open conversation, else the
-    // checked rows, else the row under the cursor.
-    const targets: GroupedItem[] = openItem
-      ? [openItem]
-      : selectedItems.length > 0
-        ? selectedItems
-        : cursorItem
-          ? [cursorItem]
-          : [];
+    const rowInFocus = focusedRowKey();
+    // Where the arrows go on from. Never what a key acts on.
+    const from = rowInFocus ?? openKey ?? cursorKey;
+    const curIdx = items.findIndex((it) => keyOf(it) === from);
 
     const move = (delta: number) => {
       if (items.length === 0) return;
@@ -1314,36 +1499,31 @@ export default function InboxPage() {
       const it = items[next];
       setCursorKey(keyOf(it));
       if (openItem && view === "list") openRow(it);
-      requestAnimationFrame(() => {
-        const el = rowElement(keyOf(it));
-        el?.focus({ preventScroll: true });
-        el?.scrollIntoView({ block: "nearest" });
-      });
+      requestAnimationFrame(() => focusRow(keyOf(it)));
     };
 
     const k = e.key;
     let handled = true;
-    // Table view has its own row layout: list shortcuts apply only to
-    // the list (or to a conversation opened from either).
-    if (view === "table" && !openItem && ["j", "k", "x", "o"].includes(k))
-      return;
+    // These take the row away.
+    if (["e", "#"].includes(k))
+      keepRowFocus(items.map(keyOf), targets.map(keyOf));
     if (k === "j" || k === "ArrowDown") move(1);
     else if (k === "k" || k === "ArrowUp") move(-1);
-    else if ((k === "Enter" || k === "o") && cursorItem && !openItem) {
+    else if ((k === "Enter" || k === "o") && target && rowInFocus) {
       // Enter on a focused row button already clicks it.
-      if (k === "Enter" && document.activeElement?.closest("button")) return;
-      openRow(cursorItem);
+      if (pressesControl(e)) return;
+      openRow(target);
     } else if (k === "Escape" || k === "u") {
       if (openItem) {
         const key = keyOf(openItem);
         setSelectedPerson(null);
         setSelectedConversation(null);
-        requestAnimationFrame(() => rowElement(key)?.focus());
+        requestAnimationFrame(() => focusRow(key));
       } else if (selectionCount > 0) clearSelection();
       else handled = false;
-    } else if (k === "x" && cursorItem && !openItem) {
-      if (cursorItem.type === "person") toggleSelected(cursorItem.id);
-      else toggleSelectedConversation(cursorItem.id);
+    } else if (k === "x" && target) {
+      if (target.type === "person") toggleSelected(target.id);
+      else toggleSelectedConversation(target.id);
     } else if (k === "z") {
       if (lastUndoRef.current) {
         lastUndoRef.current();
@@ -1360,7 +1540,8 @@ export default function InboxPage() {
       // Archive / snooze / pin don't apply in Trash: restore first.
       handled = false;
     } else if (k === "e") {
-      if (targets.length === 1) mailActionsFor(targets[0]).onArchive?.();
+      if (targets.length === 1 && canArchiveRow(targets[0]))
+        mailActionsFor(targets[0]).onArchive?.();
       else archiveMany(targets);
     } else if (k === "s") {
       if (targets.length === 1) mailActionsFor(targets[0]).onToggleStar?.();
@@ -1373,14 +1554,15 @@ export default function InboxPage() {
     } else if (k === "p" && targets.length === 1) {
       mailActionsFor(targets[0]).onTogglePin?.();
     } else if (k === "b") {
-      setSnoozeTargets(targets);
+      const rows = archivableRows(targets);
+      if (rows.length > 0) setSnoozeTargets(rows);
     } else if (k === "I") {
       applyMarkRead(
         targets.filter((t) => t.type === "person").map((t) => t.id),
         targets.filter((t) => t.type === "group").map((t) => t.id),
       );
-    } else if (k === "r" && targets.length === 1) {
-      if (!openItem) openRow(targets[0]);
+    } else if (k === "r" && target) {
+      if (keyOf(target) !== openKey) openRow(target);
       focusReplyWhenReady();
     } else handled = false;
     if (handled) e.preventDefault();
@@ -1415,6 +1597,7 @@ export default function InboxPage() {
         onBack={onBack}
         person={selectedPerson}
         onEmailRead={handleEmailRead}
+        onMessagesRead={handleMessagesRead}
         onEmailDelete={handleEmailDelete}
         refreshKey={refreshKey}
         onOpenCompose={onCompose}
@@ -1451,11 +1634,20 @@ export default function InboxPage() {
       count={selectionCount}
       busy={bulkBusy}
       onMarkRead={handleBulkMarkRead}
-      onBlock={allMatching || inTrash ? undefined : handleBlockSelected}
+      onBlock={
+        !isAdmin || allMatching || inTrash ? undefined : handleBlockSelected
+      }
       onClear={clearSelection}
       onArchive={inTrash ? undefined : handleBulkArchive}
       archiveLabel={folder === "archive" ? "Move to inbox" : "Archive"}
       onSnooze={inTrash ? undefined : handleBulkSnooze}
+      archiveOffReason={
+        !allMatching &&
+        selectedItems.length > 0 &&
+        !selectedItems.some(canArchiveRow)
+          ? SENT_ONLY_HINT
+          : undefined
+      }
       onStar={inTrash ? undefined : handleBulkStar}
       onTrash={inTrash ? undefined : handleBulkTrash}
       onRestore={inTrash ? handleBulkRestore : undefined}
@@ -1506,7 +1698,7 @@ export default function InboxPage() {
         >
           <InboxToolbar
             title={viewLabel}
-            count={peopleTotal}
+            count={peopleTotal + unsent.drafts.length}
             filters={filters}
             onFiltersChange={setFilters}
             inboxes={stats?.senderIdentities ?? []}
@@ -1619,6 +1811,8 @@ export default function InboxPage() {
                 onPageChange={setPeoplePage}
                 aggregates={aggregates}
                 mailActions={mailActionsFor}
+                {...listStatus}
+                onRowsClickCapture={clickGuard.onClickCapture}
               />
             </div>
           )
@@ -1663,14 +1857,16 @@ export default function InboxPage() {
                 isAdmin={isAdmin}
                 selectedIds={selectedIds}
                 onToggleSelected={toggleSelected}
+                selectedConversationIds={selectedConversationIds}
+                onToggleSelectedConversation={toggleSelectedConversation}
                 onMarkPersonRead={handleMarkPersonRead}
                 onMarkConversationRead={handleMarkConversationRead}
                 onRefresh={refreshPeople}
                 compact={isCompact}
                 mailActions={mailActionsFor}
-                emptyMessage={
-                  search.trim() ? "No people found" : FOLDER_EMPTY[mailView]
-                }
+                {...listStatus}
+                onRowsClickCapture={clickGuard.onClickCapture}
+                empty={emptyText}
               />
               {/* Drag handle */}
               <div
@@ -1679,7 +1875,7 @@ export default function InboxPage() {
                 role="separator"
                 aria-label="Resize sidebar"
                 aria-orientation="vertical"
-                className="group/handle absolute -right-1 top-0 z-20 hidden h-full w-2 cursor-col-resize items-center justify-center md:flex"
+                className="group/handle absolute -right-1 pointer-coarse:-right-2 top-0 z-20 hidden h-full w-2 cursor-col-resize items-center justify-center md:flex"
               >
                 <span className="h-full w-px bg-transparent transition-colors group-hover/handle:bg-accent/40" />
               </div>
@@ -1729,30 +1925,33 @@ export default function InboxPage() {
                     Select a person to view emails, or switch to Table view for
                     an overview.
                   </p>
-                  <ul className="pt-empty-keys" aria-label="Shortcuts">
-                    <li>
-                      <kbd>j</kbd>
-                      <kbd>k</kbd> move
-                    </li>
-                    <li>
-                      <kbd>e</kbd> archive
-                    </li>
-                    <li>
-                      <kbd>b</kbd> snooze
-                    </li>
-                    <li>
-                      <kbd>r</kbd> reply
-                    </li>
-                    <li>
-                      <kbd>c</kbd> new message
-                    </li>
-                  </ul>
+                  {keyHint("j") && (
+                    <ul className="pt-empty-keys" aria-label="Shortcuts">
+                      <li>
+                        <kbd>j</kbd>
+                        <kbd>k</kbd> move
+                      </li>
+                      <li>
+                        <kbd>e</kbd> archive
+                      </li>
+                      <li>
+                        <kbd>b</kbd> snooze
+                      </li>
+                      <li>
+                        <kbd>r</kbd> reply
+                      </li>
+                      <li>
+                        <kbd>c</kbd> new message
+                      </li>
+                    </ul>
+                  )}
                   <button
                     type="button"
                     className="text-[13px] font-medium text-accent-subtle-fg hover:underline"
                     onClick={() => shellStore.set({ keys: true })}
                   >
-                    All keyboard shortcuts <kbd className="ml-1">?</kbd>
+                    All keyboard shortcuts{" "}
+                    {keyHint("?") && <kbd className="ml-1">?</kbd>}
                   </button>
                 </div>
               )}
