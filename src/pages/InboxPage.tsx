@@ -24,8 +24,6 @@ import {
   fetchPerson,
   fetchStats,
   fetchGroupedPeople,
-  markPeopleRead,
-  markConversationsRead,
   setCategoryOverride,
   undoMailState,
   updateMailState,
@@ -43,6 +41,7 @@ import {
   applyToFolder,
   deleteFolderForever,
   markFolderRead,
+  markRowsRead,
   pinUndo,
   undoFolderChange,
 } from "@/lib/folder-actions";
@@ -557,22 +556,18 @@ export default function InboxPage() {
         return it;
       }),
     );
-    try {
-      await Promise.all([
-        personIds.length > 0
-          ? markPeopleRead(personIds)
-          : Promise.resolve(undefined),
-        conversationIds.length > 0
-          ? markConversationsRead(conversationIds)
-          : Promise.resolve(undefined),
-      ]);
-      incrementRefreshKey();
-      refreshMailCounts();
-    } catch {
+    const { error: failed } = await markRowsRead([
+      ...personIds.map((id) => ({ type: "person" as const, id })),
+      ...conversationIds.map((id) => ({ type: "group" as const, id })),
+    ]);
+    if (failed) {
+      // A part of them can be read now.
       setItems(before);
-    } finally {
-      setBulkBusy(false);
+      refreshPeople();
     }
+    incrementRefreshKey();
+    refreshMailCounts();
+    setBulkBusy(false);
   }
 
   // ── Star / pin / archive / snooze ──────────────────────────────────
@@ -1132,6 +1127,8 @@ export default function InboxPage() {
       });
     } catch {
       showToast({ kind: "error", message: "Couldn't mark as read" });
+      refreshPeople();
+      refreshMailCounts();
     } finally {
       setMarkingAll(false);
     }

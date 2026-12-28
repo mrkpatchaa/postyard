@@ -619,10 +619,18 @@ export default function GmailInbox() {
       }
     });
 
-  /** The rows that "mark unread" is for, as the list shows them. */
+  /** Where "mark unread" looks: as the list shows the rows. */
   const unreadScope = {
     recipient: state.label ?? undefined,
-    trashed: state.folder === "trash",
+    folder: list.folderParams().folder,
+  };
+  const couldNotMarkUnread = (error: unknown) => ({
+    kind: "error" as const,
+    message: error instanceof Error ? error.message : "Could not mark unread",
+  });
+  const nothingToMark = {
+    kind: "info" as const,
+    message: "Nothing to mark as unread",
   };
 
   const act: RowActions = {
@@ -732,17 +740,30 @@ export default function GmailInbox() {
       if (opts?.opened) setReadUndo([item], changed, false);
     },
     markUnread: async (its) => {
-      try {
-        const changed = await markRowsUnread(its, unreadScope);
-        list.readStateChanged(its);
-        patchLocal(its, { unreadCount: 1 });
-        setReadUndo(its, Promise.resolve(changed), true);
+      // A conversation opened by its address can be in another folder.
+      const listed = its.every((it) =>
+        displayed.some((row) => itemKey(row) === itemKey(it)),
+      );
+      const { marked, changed, error } = await markRowsUnread(its, {
+        ...unreadScope,
+        ...(listed ? {} : { folder: "all" }),
+      });
+      if (marked.length > 0) {
+        const keys = new Set(marked.map(itemKey));
+        const rows = its.filter((it) => keys.has(itemKey(it)));
+        list.readStateChanged(rows);
+        patchLocal(rows, { unreadCount: 1 });
+        setReadUndo(rows, Promise.resolve(changed), true);
         showToast({
-          kind: "info",
-          message:
-            its.length === 1
-              ? "Conversation marked as unread"
-              : `${its.length} conversations marked as unread`,
+          ...(error
+            ? couldNotMarkUnread(error)
+            : {
+                kind: "info",
+                message:
+                  rows.length === 1
+                    ? "Conversation marked as unread"
+                    : `${rows.length} conversations marked as unread`,
+              }),
           action: {
             label: "Undo",
             onClick: (dismiss) => {
@@ -751,13 +772,8 @@ export default function GmailInbox() {
             },
           },
         });
-        list.refresh();
-      } catch (e) {
-        showToast({
-          kind: "error",
-          message: e instanceof Error ? e.message : "Could not mark unread",
-        });
-      }
+      } else showToast(error ? couldNotMarkUnread(error) : nothingToMark);
+      list.refresh();
     },
     snooze: (rows, until) => {
       const its = archivableRows(rows);
@@ -862,22 +878,23 @@ export default function GmailInbox() {
       clearSelection();
     },
     markUnread: async () => {
-      const refs = allRefs ?? [];
-      try {
-        await markRowsUnread(refs, unreadScope);
-        showToast({
-          kind: "info",
-          message: `${refs.length} conversations marked as unread`,
-        });
-        list.readStateChanged(refs);
-        clearSelection();
-        list.refresh();
-      } catch (e) {
-        showToast({
-          kind: "error",
-          message: e instanceof Error ? e.message : "Could not mark unread",
-        });
-      }
+      const { marked, error } = await markRowsUnread(
+        allRefs ?? [],
+        unreadScope,
+      );
+      showToast(
+        error
+          ? couldNotMarkUnread(error)
+          : marked.length === 0
+            ? nothingToMark
+            : {
+                kind: "info",
+                message: `${marked.length} conversations marked as unread`,
+              },
+      );
+      list.readStateChanged(marked);
+      if (!error) clearSelection();
+      list.refresh();
     },
     snooze: (_its, until) =>
       doAll({ snoozedUntil: until }, "{n} conversations snoozed", {

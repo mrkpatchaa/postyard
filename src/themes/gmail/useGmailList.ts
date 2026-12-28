@@ -4,8 +4,6 @@ import {
   fetchGroupedIds,
   fetchGroupedPeople,
   fetchStats,
-  markConversationsRead,
-  markPeopleRead,
   undoMailState,
   updateMailState,
   type GroupedItem,
@@ -21,6 +19,7 @@ import {
   applyToFolder,
   markFolderRead,
   markMessagesRead,
+  markRowsRead,
   pinUndo,
   undoFolderChange,
 } from "@/lib/folder-actions";
@@ -423,6 +422,7 @@ export function useGmailList(query: GmailListQuery) {
           kind: "error",
           message: e instanceof Error ? e.message : "Could not mark read",
         });
+        refreshAll();
       }
     },
     /** Apply a state patch to every row matching the filters. */
@@ -488,10 +488,6 @@ export function useGmailList(query: GmailListQuery) {
       ),
     /** Resolves with the messages that were unread (for Undo). */
     markRead: async (targets: GroupedItem[]): Promise<string[]> => {
-      const people = targets
-        .filter((t) => t.type === "person")
-        .map((t) => t.id);
-      const groups = targets.filter((t) => t.type === "group").map((t) => t.id);
       const keys = new Set(targets.map(itemKey));
       readStateChanged(targets);
       setItems((prev) =>
@@ -499,26 +495,21 @@ export function useGmailList(query: GmailListQuery) {
           keys.has(itemKey(it)) ? { ...it, unreadCount: 0 } : it,
         ),
       );
-      try {
-        const answers = await Promise.all([
-          people.length ? markPeopleRead(people) : null,
-          groups.length ? markConversationsRead(groups) : null,
-        ]);
-        if (targets.length > 1)
-          showToast({
-            kind: "info",
-            message: `${targets.length} conversations marked as read`,
-          });
-        loadStats();
-        return answers.flatMap((answer) => answer?.emailIds ?? []);
-      } catch (e) {
+      const { changed, error: failed } = await markRowsRead(targets);
+      if (failed) {
         showToast({
           kind: "error",
-          message: e instanceof Error ? e.message : "Could not mark read",
+          message:
+            failed instanceof Error ? failed.message : "Could not mark read",
         });
         void load({ silent: true });
-        return [];
-      }
+      } else if (targets.length > 1)
+        showToast({
+          kind: "info",
+          message: `${targets.length} conversations marked as read`,
+        });
+      loadStats();
+      return changed;
     },
     /**
      * Mark only these messages of a person read: the ones the open

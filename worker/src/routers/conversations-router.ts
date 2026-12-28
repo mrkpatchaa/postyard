@@ -1,11 +1,11 @@
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
-import { eq, sql, and } from "drizzle-orm";
+import { sql, and } from "drizzle-orm";
 import { emails } from "../db/emails.schema";
 import { people } from "../db/people.schema";
 import { json200Response } from "../lib/helpers";
 import { inboxFilter, jsonList } from "../lib/inbox-permissions";
 import { queryMessages } from "../lib/messages/query";
-import { markSeenForViewer, unseenForViewer } from "../lib/messages/row-state";
+import { markRowsRead } from "../lib/messages/row-state";
 import {
   addFollowUpRecipients,
   applyReplyGuard,
@@ -214,29 +214,18 @@ conversationsRouter.openapi(bulkMarkConversationsReadRoute, async (c) => {
   }
 
   // The inbox list reads the caller's own seen state (docs/mailbox-state.md).
-  const user = c.get("user");
-  const seenFilter = { conversationIds: inScopeIds };
-  const unseen = user
-    ? await unseenForViewer(db, user.id, allowed, seenFilter)
-    : [];
-
-  // Count + flip the caller's unread emails in those conversations. A
-  // conversation id can span inboxes: rows in inboxes outside the grant are
+  // A conversation id can span inboxes: rows in inboxes outside the grant are
   // never touched, whatever else the conversation holds.
-  const where = and(
-    sql`${emails.conversationId} IN ${jsonList(inScopeIds)}`,
-    eq(emails.isRead, 0),
-    inboxFilter(allowed, emails.recipient),
-  )!;
-  const countRows = await db
-    .select({ count: sql<number>`COUNT(*)` })
-    .from(emails)
-    .where(where);
-  const affected = countRows[0]?.count ?? 0;
-  if (affected > 0) {
-    await db.update(emails).set({ isRead: 1 }).where(where);
-  }
-  if (user) await markSeenForViewer(db, user.id, allowed, seenFilter);
+  const { affected, changed } = await markRowsRead(
+    db,
+    c.get("user")?.id,
+    allowed,
+    { conversationIds: inScopeIds },
+    and(
+      sql`${emails.conversationId} IN ${jsonList(inScopeIds)}`,
+      inboxFilter(allowed, emails.recipient),
+    )!,
+  );
 
-  return c.json({ success: true, affected, emailIds: unseen }, 200);
+  return c.json({ success: true, affected, emailIds: changed }, 200);
 });

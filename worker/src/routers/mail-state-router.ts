@@ -6,10 +6,12 @@ import {
 } from "../lib/messages/conversation-state";
 import { MESSAGE_REFS_PER_QUERY } from "../lib/messages/query";
 import {
+  markRowsUnread,
   MAX_ROW_STATE_MESSAGES,
   rowKey,
   rowMailState,
   rowMessages,
+  UNREAD_FOLDERS,
   type RowMailState,
   type RowMessage,
   type RowRef,
@@ -391,4 +393,61 @@ mailStateRouter.openapi(updateRoute, async (c) => {
     },
     200,
   );
+});
+
+const unreadRoute = createRoute({
+  method: "post",
+  path: "/unread",
+  tags: ["Mail state"],
+  description:
+    "Mark inbox rows unread: the newest received message of each, among the row's own messages in `folder` and in the inboxes you can see. A row without one is left alone.",
+  request: {
+    body: {
+      content: {
+        "application/json": {
+          schema: z.object({
+            items: z.array(ItemRefSchema).min(1).max(100),
+            folder: z.enum(UNREAD_FOLDERS).optional().default("all").openapi({
+              description:
+                "The folder the rows are shown in. `all` is every folder but Trash.",
+            }),
+            recipient: z.string().optional().openapi({
+              description: "Only messages in this inbox.",
+            }),
+          }),
+        },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: "What was marked",
+      content: {
+        "application/json": {
+          schema: z.object({
+            items: z.array(ItemRefSchema).openapi({
+              description: "The rows that have an unread message now.",
+            }),
+            emailIds: z.array(z.string()).openapi({
+              description:
+                "The messages that were read for you before. Mark these read to undo.",
+            }),
+          }),
+        },
+      },
+    },
+    400: { description: "Invalid request; nothing was written" },
+  },
+});
+
+mailStateRouter.openapi(unreadRoute, async (c) => {
+  const { items, folder, recipient } = c.req.valid("json");
+  const { rows, changed } = await markRowsUnread(
+    c.get("db"),
+    c.get("user").id,
+    c.get("allowedInboxes")!,
+    dedupeItems(items),
+    { folder, inbox: recipient },
+  );
+  return c.json({ items: rows, emailIds: changed }, 200);
 });

@@ -1,17 +1,22 @@
 import { act, renderHook } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { fetchPersonEmails, markEmailRead } from "@/lib/api";
+import { fetchGroupedPeople, markItemsUnread } from "@/lib/api";
 import { OutlookProvider } from "@/themes/outlook/context";
 import { useOutlookMail } from "@/themes/outlook/useOutlookMail";
 
 vi.mock("@/lib/api", async (original) => ({
   ...(await original<object>()),
   fetchDraftList: vi.fn(async () => ({ drafts: [] })),
-  fetchGroupedPeople: vi.fn(async () => ({ data: [], total: 0 })),
-  fetchPersonEmails: vi.fn(),
+  fetchGroupedPeople: vi.fn(async () => ({
+    data: [
+      { type: "person", id: "p1", unreadCount: 0, recipients: [] },
+      { type: "group", id: "g1", unreadCount: 0, participants: [] },
+    ],
+    total: 2,
+  })),
   fetchStats: vi.fn(async () => ({ recipients: [], senderIdentities: [] })),
-  markEmailRead: vi.fn(async () => {}),
+  markItemsUnread: vi.fn(),
 }));
 vi.mock("@/lib/preferences", () => ({
   usePreferences: () => ({ setPreferences: async () => {} }),
@@ -27,16 +32,11 @@ beforeEach(() =>
 );
 afterEach(() => vi.unstubAllGlobals());
 
-it("unread in an inbox is for the newest message of that inbox", async () => {
-  const here = { id: "here", type: "received", timestamp: 10, isRead: 1 };
-  const elsewhere = { ...here, id: "elsewhere", timestamp: 20 };
-  vi.mocked(fetchPersonEmails).mockImplementation(
-    async (_id, query) =>
-      ({
-        emails:
-          query?.recipient === "support@acme.dev" ? [here] : [elsewhere, here],
-      }) as never,
-  );
+it("unread is for the inbox and the folder of the list, and loads it again when a row was left", async () => {
+  vi.mocked(markItemsUnread).mockResolvedValue({
+    items: [{ type: "person", id: "p1" }],
+    emailIds: ["em_1"],
+  });
   const { result } = renderHook(useOutlookMail, {
     wrapper: ({ children }) => (
       <MemoryRouter initialEntries={["/?label=support@acme.dev"]}>
@@ -45,10 +45,18 @@ it("unread in an inbox is for the newest message of that inbox", async () => {
     ),
   });
   await act(async () => {});
-  await act(() =>
-    result.current.ops.markUnread([
-      { type: "person", id: "p1", unreadCount: 0 } as never,
-    ]),
-  );
-  expect(vi.mocked(markEmailRead).mock.calls).toEqual([["here", false]]);
+  vi.mocked(fetchGroupedPeople).mockClear();
+  const rows = result.current.list.items;
+  expect(rows).toHaveLength(2);
+  await act(() => result.current.ops.markUnread(rows));
+  expect(vi.mocked(markItemsUnread).mock.calls).toEqual([
+    [
+      [
+        { type: "person", id: "p1" },
+        { type: "group", id: "g1" },
+      ],
+      { folder: "inbox", recipient: "support@acme.dev" },
+    ],
+  ]);
+  expect(fetchGroupedPeople).toHaveBeenCalled();
 });

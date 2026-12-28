@@ -22,6 +22,7 @@ export async function markFolderRead(t: FolderTarget): Promise<number> {
     return n;
   } catch {
     showToast({ kind: "error", message: "Couldn't mark all as read" });
+    dispatchInboxRefresh();
     return 0;
   }
 }

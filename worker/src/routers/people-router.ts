@@ -25,12 +25,7 @@ import {
 } from "../lib/inbox-permissions";
 import { deleteMessageState, deletePersonRowPins } from "../lib/messages/state";
 import { buildMessageQuerySql } from "../lib/messages/query";
-import {
-  markSeenForViewer,
-  unseenForViewer,
-  rowKey,
-  rowMailState,
-} from "../lib/messages/row-state";
+import { markRowsRead, rowKey, rowMailState } from "../lib/messages/row-state";
 import { cancelScheduledSendsFor } from "../lib/scheduled-sends";
 import {
   collectPersonGroupConversations,
@@ -1491,63 +1486,28 @@ peopleRouter.openapi(bulkMarkReadRoute, async (c) => {
     return c.json({ success: true, affected: 0, emailIds: [] }, 200);
   }
 
-  // Update emails. We compute the affected count via a SELECT first so we
-  // can return a useful number to the UI.
-  const conditions = [
-    sql`${emails.personId} IN ${jsonList(personIds)}`,
-    eq(emails.isRead, 0),
-  ];
+  const conditions = [sql`${emails.personId} IN ${jsonList(personIds)}`];
   if (recipientScope) {
     conditions.push(sql`${emails.recipient} IN ${jsonList(recipientScope)}`);
   }
   if (emailIds) {
     conditions.push(sql`${emails.id} IN ${jsonList(emailIds)}`);
   }
-  const where = and(...conditions)!;
 
   // The inbox list reads the caller's own seen state (docs/mailbox-state.md).
-  const user = c.get("user");
-  const seenFilter = {
-    personIds,
-    ...(recipientScope ? { inboxes: recipientScope } : {}),
-    ...(emailIds
-      ? {
-          messageRefs: emailIds.map((id) => ({
-            kind: "received" as const,
-            id,
-          })),
-        }
-      : {}),
-  };
-  const unseen = user
-    ? await unseenForViewer(db, user.id, allowed, seenFilter)
-    : [];
+  const { affected, changed } = await markRowsRead(
+    db,
+    c.get("user")?.id,
+    allowed,
+    {
+      personIds,
+      ...(recipientScope ? { inboxes: recipientScope } : {}),
+      ...(emailIds
+        ? { messageRefs: emailIds.map((id) => ({ kind: "received", id })) }
+        : {}),
+    },
+    and(...conditions)!,
+  );
 
-  const affectedRows = await db
-    .select({ id: emails.id, personId: emails.personId })
-    .from(emails)
-    .where(where);
-  const affected = affectedRows.length;
-
-  if (affected > 0) {
-    await db.update(emails).set({ isRead: 1 }).where(where);
-
-    // Recompute unread_count for each touched person from source-of-truth.
-    const touchedPersonIds = Array.from(
-      new Set(affectedRows.map((r) => r.personId).filter(Boolean) as string[]),
-    );
-    for (const pid of touchedPersonIds) {
-      const [row] = await db.all<{ count: number }>(sql`
-        SELECT COUNT(*) AS count FROM ${emails}
-        WHERE person_id = ${pid} AND is_read = 0
-      `);
-      await db
-        .update(people)
-        .set({ unreadCount: row?.count ?? 0 })
-        .where(eq(people.id, pid));
-    }
-  }
-  if (user) await markSeenForViewer(db, user.id, allowed, seenFilter);
-
-  return c.json({ success: true, affected, emailIds: unseen }, 200);
+  return c.json({ success: true, affected, emailIds: changed }, 200);
 });

@@ -1077,6 +1077,30 @@ export async function markEmailRead(
   });
 }
 
+/** The folders whose rows "mark unread" looks in; `all` is all but Trash. */
+export type UnreadFolder = Extract<
+  MailFolder,
+  "all" | "inbox" | "archive" | "snoozed" | "trash"
+>;
+
+/** Mark the newest received message of each row unread (at most 100 rows). */
+export async function markItemsUnread(
+  items: MailItemRef[],
+  /** Where the list shows them. */
+  scope: { folder: UnreadFolder; recipient?: string },
+): Promise<{
+  /** The rows that have an unread message now. */
+  items: MailItemRef[];
+  /** The messages that were read for this user before (for Undo). */
+  emailIds: string[];
+}> {
+  return apiFetch(`/api/mail-state/unread`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items, ...scope }),
+  });
+}
+
 export async function markEmailsRead(
   ids: string[],
   isRead: boolean,

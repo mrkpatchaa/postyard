@@ -10,6 +10,7 @@ import {
   createTestSentEmail,
   authFetch,
   getDb,
+  withWriteBefore,
 } from "./helpers";
 import { blocklist } from "../db/blocklist.schema";
 import { inboxPermissions } from "../db/inbox-permissions.schema";
@@ -233,6 +234,25 @@ describe("people router", () => {
     });
     const { emailIds } = (await res.json()) as { emailIds: string[] };
     expect(emailIds.sort()).toEqual(["again", "never"]);
+  });
+
+  it("POST /api/people/mark-read leaves out what was read before it wrote", async () => {
+    await createTestPerson({ id: "s1", email: "a@test.com" });
+    for (const id of ["mine", "elsewhere"])
+      await createTestEmail({
+        id,
+        personId: "s1",
+        messageId: `${id}@test.com`,
+      });
+    const post = (path: string, method: string, body: object) =>
+      authFetch(path, { apiKey, method, body: JSON.stringify(body) });
+    // Another window reads one right before this request writes.
+    const res = await withWriteBefore(
+      /^\s*(update "?emails|insert into "?message_user_state)/i,
+      () => post("/api/emails/elsewhere", "PATCH", { isRead: true }),
+      () => post("/api/people/mark-read", "POST", { personIds: ["s1"] }),
+    );
+    expect(await res.json()).toMatchObject({ emailIds: ["mine"] });
   });
 
   describe("GET /api/people/grouped?personId=", () => {

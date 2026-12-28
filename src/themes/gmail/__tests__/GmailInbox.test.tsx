@@ -11,11 +11,12 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   fetchGroupedIds,
   fetchGroupedPeople,
-  fetchPersonEmails,
-  markEmailRead,
+  markConversationsRead,
   markEmailsRead,
+  markItemsUnread,
   markPeopleRead,
 } from "@/lib/api";
+import { showToast } from "@/lib/toast";
 import GmailInbox from "@/themes/gmail/GmailInbox";
 
 /** What the read actions and "Select all" of the Gmail list are made to. */
@@ -23,14 +24,14 @@ vi.mock("@/lib/api", async (original) => ({
   ...(await original<object>()),
   fetchGroupedIds: vi.fn(),
   fetchGroupedPeople: vi.fn(),
-  fetchPersonEmails: vi.fn(),
   fetchDraftList: vi.fn(async () => ({ drafts: [] })),
   fetchStats: vi.fn(async () => ({
     recipients: ["support@acme.dev", "sales@acme.dev"],
     senderIdentities: [],
   })),
-  markEmailRead: vi.fn(async () => {}),
+  markConversationsRead: vi.fn(),
   markEmailsRead: vi.fn(async () => {}),
+  markItemsUnread: vi.fn(),
   markPeopleRead: vi.fn(),
 }));
 vi.mock("@/lib/preferences", () => ({
@@ -65,13 +66,12 @@ const person = (id: string, unreadCount: number) => ({
   snoozedUntil: null,
   trashedAt: null,
 });
-const received = (id: string, timestamp: number, isRead: number) => ({
-  id,
-  type: "received",
-  fromAddress: "p1@example.com",
-  recipient: "support@acme.dev",
-  timestamp,
-  isRead,
+const group = (id: string, unreadCount: number) => ({
+  ...person(id, unreadCount),
+  type: "group",
+  inbox: "support@acme.dev",
+  participants: [{ id: "x", email: "x@example.com", name: `Group ${id}` }],
+  ccParticipants: [],
 });
 
 function open(path = "/") {
@@ -120,33 +120,75 @@ it("Undo of read marks unread what the change marked read, and nothing else", as
   await waitFor(() =>
     expect(markEmailsRead).toHaveBeenCalledWith(["em_1", "em_2"], false),
   );
-  expect(markEmailRead).not.toHaveBeenCalled();
 });
 
-it("unread in an inbox is for its newest message, and Undo for that one only", async () => {
-  list([person("p1", 0)]);
-  vi.mocked(fetchPersonEmails).mockImplementation(
-    async (_id, query) =>
-      ({
-        emails:
-          query?.recipient === "support@acme.dev"
-            ? [received("here", 10, 1)]
-            : [received("elsewhere", 20, 1), received("here", 10, 1)],
-      }) as never,
+it("Undo of read is for the rows that were marked, also when others failed", async () => {
+  list([person("p1", 2), group("g1", 1)]);
+  vi.mocked(markPeopleRead).mockResolvedValue({
+    success: true,
+    affected: 2,
+    emailIds: ["em_1"],
+  });
+  vi.mocked(markConversationsRead).mockRejectedValue(new Error("offline"));
+  open();
+  fireEvent.click(await screen.findByRole("checkbox", { name: /Person p1/ }));
+  fireEvent.click(screen.getByRole("checkbox", { name: /Group/ }));
+  vi.mocked(fetchGroupedPeople).mockClear();
+  press("I", true);
+  await act(async () => {});
+  expect(showToast).toHaveBeenCalledWith(
+    expect.objectContaining({ kind: "error", message: "offline" }),
   );
+  expect(fetchGroupedPeople).toHaveBeenCalled();
+  press("z");
+  await waitFor(() =>
+    expect(markEmailsRead).toHaveBeenCalledWith(["em_1"], false),
+  );
+});
+
+it("unread is for the inbox and the folder of the list, and Undo for what it changed", async () => {
+  list([person("p1", 0), group("g1", 0)]);
+  vi.mocked(markItemsUnread).mockResolvedValue({
+    items: [
+      { type: "person", id: "p1" },
+      { type: "group", id: "g1" },
+    ],
+    // Somebody else read the message of the group: it was unread here.
+    emailIds: ["em_1"],
+  });
   open("/?label=support@acme.dev");
   fireEvent.click(await screen.findByRole("checkbox", { name: /Person p1/ }));
+  fireEvent.click(screen.getByRole("checkbox", { name: /Group/ }));
   press("U", true);
   await waitFor(() =>
-    expect(vi.mocked(markEmailRead).mock.calls).toEqual([["here", false]]),
+    expect(markItemsUnread).toHaveBeenCalledWith(
+      [
+        { type: "person", id: "p1" },
+        { type: "group", id: "g1" },
+      ],
+      { folder: "all", recipient: "support@acme.dev" },
+    ),
   );
   // The list shows the change, and with it the Undo.
   await act(async () => {});
   press("z");
   await waitFor(() =>
-    expect(markEmailsRead).toHaveBeenCalledWith(["here"], true),
+    expect(markEmailsRead).toHaveBeenCalledWith(["em_1"], true),
   );
-  expect(markPeopleRead).not.toHaveBeenCalled();
+});
+
+it("says so when no conversation has a message to mark unread", async () => {
+  list([person("p1", 0)]);
+  vi.mocked(markItemsUnread).mockResolvedValue({ items: [], emailIds: [] });
+  open();
+  fireEvent.click(await screen.findByRole("checkbox", { name: /Person p1/ }));
+  press("U", true);
+  await waitFor(() =>
+    expect(showToast).toHaveBeenCalledWith({
+      kind: "info",
+      message: "Nothing to mark as unread",
+    }),
+  );
 });
 
 it("Select all that is answered after the selection changed selects nothing", async () => {

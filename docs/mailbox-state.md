@@ -289,10 +289,15 @@ calls it without, and covers the whole conversation. A group conversation loads
 in full and is marked in full.
 
 That call and `POST /api/conversations/mark-read` answer with `emailIds`: the
-messages that were unread for you before. The Gmail layout's Undo of read and
-unread changes back only those messages. **Mark as unread** on a row is for the
-newest message received in it; in a list of one inbox, for the newest of that
-inbox.
+messages that were unread for you and that it marked read. **Mark as unread**
+on a row calls `POST /api/mail-state/unread` with `items` (1–100
+`{ type, id }` rows), `folder` (`all`, `inbox`, `archive`, `snoozed` or
+`trash`) and `recipient` (one inbox). It marks the newest received message of
+each row, among the row's own messages in that folder and in the inboxes you can
+see, and answers with `items`, the rows that have such a message, and
+`emailIds`, the messages that were read for you before. The Gmail layout's Undo
+of read and unread changes back only the messages in `emailIds`. When one of
+several requests fails, what the others changed stays and can be undone.
 
 ### Folders
 

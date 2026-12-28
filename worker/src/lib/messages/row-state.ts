@@ -1,14 +1,11 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { userRowPins } from "../../db/user-row-pins.schema";
+import { batchSql } from "../cases/batch";
 import { jsonList, type AllowedInboxes } from "../inbox-permissions";
-import {
-  buildMessageQuerySql,
-  MESSAGE_REFS_PER_QUERY,
-  type MessageQuery,
-} from "./query";
-import { setUserState } from "./state";
-import type { MessageKind, MessageRef } from "./types";
+import { buildMessageQuerySql, type MessageQuery } from "./query";
+import { setSeenStatement } from "./state";
+import type { MessageKind } from "./types";
 
 /**
  * The inbox list's rows (`computeGroupedRows` in people-router.ts) read and
@@ -284,53 +281,120 @@ type SeenFilter = Pick<
   "personIds" | "conversationIds" | "inboxes" | "messageRefs"
 >;
 
-/**
- * The received messages that one user has not seen among some people's or
- * conversations' mail. A message they never touched follows `emails.is_read`,
- * so "mark read" asks before it changes that.
- */
-export async function unseenForViewer(
-  db: DrizzleD1Database<any>,
-  userId: string,
-  allowed: AllowedInboxes,
-  filter: SeenFilter,
-): Promise<string[]> {
-  const built = buildMessageQuerySql(allowed, {
-    ...filter,
-    viewer: { userId },
-    unseen: true,
-    limit: null,
-  });
-  if (!built) return [];
-  const rows = await db.all<{ id: string }>(
-    sql`SELECT id FROM (${built.statement}) WHERE kind = 'received'`,
-  );
-  return rows.map((r) => r.id);
-}
+/** `people.unread_count` of the people of these messages, from the messages. */
+const recountPeople = (messages: SQL) => sql`
+  UPDATE people SET unread_count = (
+    SELECT COUNT(*) FROM emails e WHERE e.person_id = people.id AND e.is_read = 0)
+  WHERE id IN (SELECT person_id FROM emails WHERE ${messages})`;
 
 /**
- * Mark those as seen (the inbox list's "mark read"). The caller still updates
- * `emails.is_read`; this is what the list's unread count reads
- * (docs/mailbox-state.md § Rows in the inbox list).
+ * Mark received mail read: some people's or conversations' messages for one
+ * user, and `shared` (a condition on `emails`) in `emails.is_read`. A message
+ * the user never touched follows `is_read`, so their own state is written
+ * first. It is one transaction, so `changed`, the messages that were unread
+ * for the user, is exactly what it changed for them.
  */
-export async function markSeenForViewer(
+export async function markRowsRead(
+  db: DrizzleD1Database<any>,
+  userId: string | undefined,
+  allowed: AllowedInboxes,
+  filter: SeenFilter,
+  shared: SQL,
+): Promise<{ affected: number; changed: string[] }> {
+  const built =
+    userId === undefined
+      ? null
+      : buildMessageQuerySql(allowed, {
+          ...filter,
+          viewer: { userId },
+          unseen: true,
+          limit: null,
+        });
+  const results = await batchSql(db, [
+    ...(userId !== undefined && built
+      ? [setSeenStatement(userId, built.statement, true)]
+      : []),
+    sql`UPDATE emails SET is_read = 1 WHERE ${shared} AND is_read = 0
+      RETURNING id`,
+    recountPeople(shared),
+  ]);
+  return {
+    affected: results.at(-2)!.results.length,
+    changed: built ? messageIds(results[0]) : [],
+  };
+}
+
+const messageIds = (result: D1Result) =>
+  (result.results as { id: string }[]).map((row) => row.id);
+
+/** The folders whose rows "mark unread" looks in; `all` is all but Trash. */
+export const UNREAD_FOLDERS = [
+  "all",
+  "inbox",
+  "archive",
+  "snoozed",
+  "trash",
+] as const;
+
+/**
+ * Mark the newest received message of each row unread for one user, and in
+ * `emails.is_read`: of the row's own messages in this folder and, when one is
+ * given, this inbox. `rows` are the rows that have such a message, `changed`
+ * the messages that were read for the user before, read in the transaction
+ * that changes them.
+ */
+export async function markRowsUnread(
   db: DrizzleD1Database<any>,
   userId: string,
   allowed: AllowedInboxes,
-  filter: SeenFilter,
-): Promise<void> {
-  const ids = await unseenForViewer(db, userId, allowed, filter);
-  const refs: MessageRef[] = ids.map((id) => ({ kind: "received", id }));
-  for (let start = 0; start < refs.length; start += MESSAGE_REFS_PER_QUERY) {
-    await setUserState(
-      db,
-      userId,
-      refs.slice(start, start + MESSAGE_REFS_PER_QUERY),
-      {
-        seen: true,
-      },
+  items: RowRef[],
+  scope: { folder: (typeof UNREAD_FOLDERS)[number]; inbox?: string },
+): Promise<{ rows: RowRef[]; changed: string[] }> {
+  const newest: Array<RowRef & { message: string }> = [];
+  for (const filter of rowQueries(items)) {
+    const built = buildMessageQuerySql(allowed, {
+      ...filter,
+      ...(scope.inbox === undefined ? {} : { inboxes: [scope.inbox] }),
+      ...(scope.folder === "all"
+        ? { includeTrashed: false }
+        : { folder: scope.folder }),
+      direction: "inbound",
+      withState: true,
+      limit: null,
+    });
+    if (!built) continue;
+    newest.push(
+      ...(await db.all<RowRef & { message: string }>(sql`
+        SELECT type, id, message FROM (
+          SELECT ${ROW_TYPE} AS type, ${ROW_ID} AS id, id AS message,
+            ROW_NUMBER() OVER (
+              PARTITION BY ${ROW_TYPE}, ${ROW_ID}
+              ORDER BY occurred_at DESC, id DESC) AS nth
+          FROM (${built.statement})
+          WHERE kind = 'received' AND spam_at IS NULL
+        ) WHERE nth = 1`)),
     );
   }
+  if (newest.length === 0) return { rows: [], changed: [] };
+  const ids = jsonList(newest.map((row) => row.message));
+  const [before] = await batchSql(db, [
+    sql`SELECT e.id AS id FROM emails e
+      LEFT JOIN message_user_state mus ON mus.user_id = ${userId}
+        AND mus.message_kind = 'received' AND mus.message_id = e.id
+      WHERE e.id IN ${ids} AND CASE WHEN mus.message_id IS NULL
+        THEN e.is_read = 1 ELSE mus.seen_at IS NOT NULL END`,
+    setSeenStatement(
+      userId,
+      sql`SELECT id FROM emails WHERE id IN ${ids}`,
+      false,
+    ),
+    sql`UPDATE emails SET is_read = 0 WHERE id IN ${ids}`,
+    recountPeople(sql`id IN ${ids}`),
+  ]);
+  return {
+    rows: newest.map(({ type, id }) => ({ type, id })),
+    changed: messageIds(before),
+  };
 }
 
 /** The row a message belongs to. */

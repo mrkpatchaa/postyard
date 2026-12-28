@@ -686,19 +686,20 @@ export function useOutlookMail() {
       if (!items.length) return;
       list.readStateChanged(items);
       list.patchLocal(items, { unreadCount: 1 });
-      try {
-        await markRowsUnread(items, {
-          recipient: query.recipient,
-          trashed: serverFolder === "trash",
-        });
-        list.loadStats();
-      } catch (e) {
+      // A conversation opened by its address can be in another folder.
+      const listed = items.every((it) => byKey.has(itemKey(it)));
+      const { marked, error } = await markRowsUnread(items, {
+        recipient: query.recipient,
+        folder: listed ? serverFolder : "all",
+      });
+      if (error)
         showToast({
           kind: "error",
-          message: e instanceof Error ? e.message : "Could not mark unread",
+          message:
+            error instanceof Error ? error.message : "Could not mark unread",
         });
-        list.refresh();
-      }
+      if (marked.length < items.length) list.refresh();
+      else list.loadStats();
     },
     toggleRead: (items: GroupedItem[]) => {
       if (items.some((i) => i.unreadCount > 0)) ops.markRead(items);
@@ -876,6 +877,7 @@ export function useOutlookMail() {
         });
       } catch {
         showToast({ kind: "error", message: "Couldn't mark all as read" });
+        list.refresh();
       }
     },
     /** Outlook Sweep: archive or delete everything in the Inbox from a sender. */
