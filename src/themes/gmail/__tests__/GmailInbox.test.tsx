@@ -15,6 +15,8 @@ import {
   markEmailsRead,
   markItemsUnread,
   markPeopleRead,
+  undoMailState,
+  updateMailState,
 } from "@/lib/api";
 import { showToast } from "@/lib/toast";
 import { dropOn } from "@/themes/gmail/dnd";
@@ -34,6 +36,7 @@ vi.mock("@/lib/api", async (original) => ({
   markEmailsRead: vi.fn(async () => {}),
   markItemsUnread: vi.fn(),
   markPeopleRead: vi.fn(),
+  undoMailState: vi.fn(async () => {}),
   updateMailState: vi.fn(async () => ({ data: [], undo: [] })),
 }));
 vi.mock("@/lib/preferences", () => ({
@@ -177,6 +180,24 @@ it("unread is for the inbox and the folder of the list, and Undo for what it cha
   await waitFor(() =>
     expect(markEmailsRead).toHaveBeenCalledWith(["em_1"], true),
   );
+});
+
+it("the Undo button of unread is for that, also after another action", async () => {
+  list([person("p1", 0)]);
+  vi.mocked(markItemsUnread).mockResolvedValue({
+    items: [{ type: "person", id: "p1" }],
+    emailIds: ["em_1"],
+  });
+  open();
+  fireEvent.click(await screen.findByRole("checkbox", { name: /Person p1/ }));
+  press("U", true);
+  await act(async () => {});
+  const { action } = vi.mocked(showToast).mock.lastCall![0];
+  press("s");
+  await waitFor(() => expect(updateMailState).toHaveBeenCalledTimes(1));
+  await act(async () => action!.onClick(() => {}));
+  expect(markEmailsRead).toHaveBeenCalledWith(["em_1"], true);
+  expect(undoMailState).not.toHaveBeenCalled();
 });
 
 it("says so when no conversation has a message to mark unread", async () => {

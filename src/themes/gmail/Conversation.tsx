@@ -37,7 +37,6 @@ import {
   addBlock,
   deleteEmail,
   fetchConversationEmails,
-  markEmailRead,
   fetchPersonEmails,
   type Email,
   type GroupedItem,
@@ -50,6 +49,7 @@ import { useSession } from "@/lib/auth-client";
 import { showToast } from "@/lib/toast";
 import { copyMessageLink, messageDomId } from "@/lib/message-link";
 import { receivedIds, type Timeline } from "@/lib/timeline";
+import { setMessagesRead } from "@/lib/folder-actions";
 import { useTimeline } from "@/hooks/useTimeline";
 import OlderMessages from "@/components/OlderMessages";
 import { onEmailSent } from "@/lib/email-events";
@@ -460,6 +460,8 @@ interface Props {
   onChanged: () => void;
   /** Called after messages here were marked unread, before `onChanged`. */
   onMarkedUnread: () => void;
+  /** An action of the conversation starts that has no Undo. */
+  onAction?: () => void;
   /** Message id from a #m= deep link to expand and scroll to. */
   focusMessageId?: string | null;
   /** Start a reply / forward once loaded (from the row menu). */
@@ -485,6 +487,7 @@ export default function Conversation({
   handleRef,
   onChanged,
   onMarkedUnread,
+  onAction,
   focusMessageId,
   initialAction,
   onActionDone,
@@ -789,6 +792,7 @@ export default function Conversation({
   }, [initialAction, emails]);
 
   const deleteMessage = async (e: Email) => {
+    onAction?.();
     try {
       await deleteEmail(e.id);
       showToast({ kind: "success", message: "Message deleted forever" });
@@ -812,8 +816,12 @@ export default function Conversation({
     const targets = (emails ?? []).filter(
       (x) => x.type === "received" && x.timestamp >= e.timestamp,
     );
+    onAction?.();
     try {
-      await Promise.all(targets.map((x) => markEmailRead(x.id, false)));
+      await setMessagesRead(
+        targets.map((x) => x.id),
+        false,
+      );
       showToast({ kind: "info", message: "Marked unread from here" });
       onMarkedUnread();
       onChanged();
@@ -823,6 +831,9 @@ export default function Conversation({
         kind: "error",
         message: err instanceof Error ? err.message : "Could not mark unread",
       });
+      // A part of them can be unread now.
+      onMarkedUnread();
+      onChanged();
     }
   };
 
@@ -842,6 +853,7 @@ export default function Conversation({
     const addr =
       item.type === "person" ? item.email : latestReceived?.fromAddress;
     if (!addr) return;
+    onAction?.();
     try {
       await addBlock({ type: "email", value: addr });
       showToast({ kind: "success", message: `Blocked ${addr}` });

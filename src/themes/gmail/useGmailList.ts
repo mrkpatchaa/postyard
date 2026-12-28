@@ -24,6 +24,7 @@ import {
   undoFolderChange,
 } from "@/lib/folder-actions";
 import { SENT_ONLY_HINT } from "@/lib/archive-rows";
+import { undoButton, useLastUndo } from "@/hooks/useLastUndo";
 import { useUnreadCount } from "@/hooks/useUnreadCount";
 import { useRealtimeUpdates } from "@/hooks/useRealtimeUpdates";
 import { onInboxRefresh } from "@/lib/inbox-events";
@@ -77,7 +78,7 @@ export function useGmailList(query: GmailListQuery) {
   const [lastLoaded, setLastLoaded] = useState<number | null>(null);
   const reqId = useRef(0);
   const inFlight = useRef<Promise<void>>(Promise.resolve());
-  const undoRef = useRef<(() => void) | null>(null);
+  const lastUndo = useLastUndo();
 
   const {
     folder,
@@ -254,10 +255,10 @@ export function useGmailList(query: GmailListQuery) {
       // nothing to undo and the catch below refetches.
       const pending = updateMailState(targets.map(itemRef), patch);
       const pins = pinUndo(targets, patch.pinned);
+      if (!opts?.undo) lastUndo.clear();
       const undo = opts?.undo
-        ? () => {
-            undoRef.current = null;
-            pending.then(
+        ? lastUndo.arm(() => {
+            void pending.then(
               (res) =>
                 undoMailState(res.undo)
                   .then(() =>
@@ -271,29 +272,20 @@ export function useGmailList(query: GmailListQuery) {
                   ),
               () => undefined,
             );
-          }
+          })
         : null;
-      undoRef.current = undo;
       try {
         await pending;
         if (opts?.message) {
           showToast({
             kind: "info",
             message: opts.message,
-            action: undo
-              ? {
-                  label: "Undo",
-                  onClick: (dismiss) => {
-                    dismiss();
-                    undo();
-                  },
-                }
-              : undefined,
+            action: undo ? undoButton(undo) : undefined,
           });
         }
       } catch (e) {
         setItems(before);
-        if (undoRef.current === undo) undoRef.current = null;
+        lastUndo.drop(undo);
         showToast({
           kind: "error",
           message: e instanceof Error ? e.message : "Could not update mail",
@@ -301,7 +293,7 @@ export function useGmailList(query: GmailListQuery) {
         void load({ silent: true });
       }
     },
-    [load],
+    [load, lastUndo],
   );
 
   const { startCount, readStateChanged } = useUnreadCount(folder, recipient);
@@ -405,6 +397,7 @@ export function useGmailList(query: GmailListQuery) {
       ),
     /** Mark every unread row matching the filters read (whole folder). */
     markAllRead: async () => {
+      lastUndo.clear();
       try {
         const n = await markFolderRead(params());
         readStateChanged(items);
@@ -431,41 +424,36 @@ export function useGmailList(query: GmailListQuery) {
       message: string,
       undo?: StatePatch,
     ) => {
-      try {
-        const res = await applyToFolder(params(), patch);
-        const undoFn =
-          undo && res.rows > 0
-            ? () => {
-                undoRef.current = null;
+      const pending = applyToFolder(params(), patch);
+      if (!undo) lastUndo.clear();
+      const undoFn = undo
+        ? lastUndo.arm(() => {
+            void pending.then(
+              (res) =>
                 undoFolderChange(res)
                   .then(() => load({ silent: true }))
                   .catch(() =>
                     showToast({ kind: "error", message: "Couldn't undo" }),
-                  );
-              }
-            : null;
-        undoRef.current = undoFn;
+                  ),
+              () => undefined,
+            );
+          })
+        : null;
+      try {
+        const res = await pending;
+        if (res.rows === 0) lastUndo.drop(undoFn);
         showToast({
           kind: "info",
           message:
             res.rows === 0 && (patch.archived || patch.snoozedUntil)
               ? SENT_ONLY_HINT
               : message.replace("{n}", String(res.rows)),
-          action: undoFn
-            ? {
-                label: "Undo",
-                onClick: (dismiss) => {
-                  dismiss();
-                  undoFn();
-                },
-              }
-            : undefined,
+          action: undoFn && res.rows > 0 ? undoButton(undoFn) : undefined,
         });
         refreshAll();
       } catch (e) {
-        // A failure part-way leaves some rows changed, and an older Undo
-        // no longer matches them: refetch and drop it.
-        undoRef.current = null;
+        // A failure part-way leaves some rows changed: refetch them.
+        lastUndo.drop(undoFn);
         void load({ silent: true });
         refreshAll();
         showToast({
@@ -558,7 +546,7 @@ export function useGmailList(query: GmailListQuery) {
       const keys = new Set(people.map(itemKey));
       setItems((prev) => prev.filter((it) => !keys.has(itemKey(it))));
       setTotal((t) => Math.max(0, t - keys.size));
-      undoRef.current = null;
+      lastUndo.clear();
       try {
         await Promise.all(people.map((p) => deletePerson(p.id)));
         showToast({
@@ -580,14 +568,12 @@ export function useGmailList(query: GmailListQuery) {
   };
 
   const undoLast = useCallback(() => {
-    const fn = undoRef.current;
-    if (!fn) {
+    if (!lastUndo.run()) {
       showToast({ kind: "info", message: "Nothing to undo" });
       return;
     }
-    fn();
     showToast({ kind: "info", message: "Action undone" });
-  }, []);
+  }, [lastUndo]);
 
   return {
     items,
@@ -606,10 +592,7 @@ export function useGmailList(query: GmailListQuery) {
     fetchAll,
     folderParams,
     undoLast,
-    /** Record a custom undo for `z` (e.g. mark unread). */
-    setUndo: (fn: (() => void) | null) => {
-      undoRef.current = fn;
-    },
+    lastUndo,
   };
 }
 

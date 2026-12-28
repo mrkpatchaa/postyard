@@ -4,12 +4,14 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderHook, act, waitFor } from "@testing-library/react";
 import { useGmailList } from "@/themes/gmail/useGmailList";
 import {
+  fetchGroupedIds,
   fetchGroupedPeople,
   fetchStats,
   undoMailState,
   updateMailState,
   type GroupedItem,
 } from "@/lib/api";
+import { showToast } from "@/lib/toast";
 
 vi.mock("@/lib/api", () => ({
   deletePerson: vi.fn(),
@@ -78,5 +80,46 @@ describe("useGmailList in All Mail", () => {
       expect(result.current.items.map((it) => it.id)).toEqual(["a", "b"]),
     );
     expect(mUndo).toHaveBeenCalledWith(undo);
+  });
+});
+
+describe("Undo in the Gmail layout", () => {
+  const steps = (id: string) => [{ kind: "mailbox", refs: [id], change: {} }];
+  async function open() {
+    mFetch.mockResolvedValue(page([row("a"), row("b")]));
+    mUpdate.mockImplementation(
+      async ([item]) => ({ data: [], undo: steps(item.id) }) as never,
+    );
+    mUndo.mockResolvedValue(undefined);
+    const { result } = renderHook(() => useGmailList({ folder: "inbox" }));
+    await waitFor(() => expect(result.current.items).toHaveLength(2));
+    return result;
+  }
+  const buttons = () =>
+    vi.mocked(showToast).mock.calls.flatMap(([toast]) => toast.action ?? []);
+  beforeEach(() => vi.mocked(showToast).mockClear());
+
+  it("of a toast is for its own action, once, and leaves the last one's to z", async () => {
+    const result = await open();
+    await act(() => result.current.actions.archive([row("a")]));
+    await act(() => result.current.actions.archive([row("b")]));
+    const [first] = buttons();
+    await act(async () => first.onClick(() => {}));
+    await act(async () => first.onClick(() => {}));
+    expect(mUndo.mock.calls).toEqual([[steps("a")]]);
+
+    await act(async () => result.current.undoLast());
+    expect(mUndo.mock.calls).toEqual([[steps("a")], [steps("b")]]);
+    await act(async () => buttons()[1].onClick(() => {}));
+    expect(mUndo).toHaveBeenCalledTimes(2);
+  });
+
+  it("is over once an action without one starts", async () => {
+    const result = await open();
+    await act(() => result.current.actions.archive([row("a")]));
+    vi.mocked(fetchGroupedIds).mockReturnValue(new Promise(() => {}));
+    act(() => void result.current.actions.markAllRead());
+    await act(async () => result.current.undoLast());
+    expect(mUndo).not.toHaveBeenCalled();
   });
 });

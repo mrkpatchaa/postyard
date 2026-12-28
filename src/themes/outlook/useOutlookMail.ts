@@ -530,9 +530,13 @@ export function useOutlookMail() {
       pending: Promise<MailStateUndoStep[] | null>,
     ): UndoEntry => {
       const pins = pinUndo(items, patch.pinned);
+      let used = false;
       return {
         label: labelText,
+        // Once, by the toast's button or by Ctrl+Z.
         run: async () => {
+          if (used) return false;
+          used = true;
           const steps = await pending;
           if (!steps) return false;
           await undoMailState(steps);
