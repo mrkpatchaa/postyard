@@ -1,16 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
 import type { GroupedItem } from "@/lib/api";
 import { useSession } from "@/lib/auth-client";
 import { usePreferences } from "@/lib/preferences";
+import { useSingleLetterShortcuts } from "@/lib/default-layout-settings";
+import {
+  isSingleKey,
+  keepRowFocus,
+  keyTargets,
+  mailKeysOff,
+  windowOpen,
+} from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
-import { useMedia, useOutlook } from "./context";
+import { useGo, useMedia, useOutlook } from "./context";
 import FolderList, { type DropTarget } from "./FolderList";
 import MessageList from "./MessageList";
 import ReadingPane from "./ReadingPane";
 import Ribbon from "./Ribbon";
 import SearchRefiners from "./SearchRefiners";
-import { commandForKey, isTypingTarget } from "./lib";
+import { commandForKey } from "./lib";
 import {
   queueConversationCommand,
   sendConversationCommand,
@@ -27,31 +34,44 @@ const PANE_SELECTORS = [
   ".ol-reading-scroll, .ol-reading",
 ];
 
+/** What still works beside a new message or the settings: no mail is changed. */
+const BESIDE_A_PANEL = [
+  "newMail",
+  "close",
+  "search",
+  "help",
+  "ribbon",
+  "panes",
+];
+
 /** Outlook on the web keyboard shortcuts for the mail module. */
 function useShortcuts(mail: OutlookMail) {
   const o = useOutlook();
   const ui = useMailUi();
   const ref = useRef({ mail, o, ui });
   ref.current = { mail, o, ui };
+  const singleLetters = useSingleLetterShortcuts();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const { mail, o, ui } = ref.current;
       if (e.defaultPrevented || e.isComposing) return;
+      if (isSingleKey(e) && !singleLetters.current) return;
       const cmd = commandForKey(e);
       if (!cmd) return;
-      const typing = isTypingTarget(e.target);
       // Ctrl+N works from fields; everything else waits until you leave it.
-      if (typing && !(cmd === "newMail" && (e.ctrlKey || e.metaKey))) return;
-      if (
-        document.querySelector(
-          "[role=dialog][data-state=open], [role=menu][data-state=open], [role=alertdialog]",
-        )
-      )
+      const fromFields = cmd === "newMail" && (e.ctrlKey || e.metaKey);
+      if (fromFields ? windowOpen() : mailKeysOff(e)) return;
+      if ((o.compose || o.settingsOpen) && !BESIDE_A_PANEL.includes(cmd))
         return;
-      // Single-letter keys only act in the mail list / reading pane, not on
-      // buttons in the header where a user might be typing a shortcut.
-      const t = mail.targets;
+      const t = keyTargets(
+        mail.allItems,
+        itemKey,
+        mail.openedItem,
+        mail.selectedItems,
+      ).all;
+      if (["delete", "archive"].includes(cmd))
+        keepRowFocus(mail.order, t.map(itemKey));
       const run = (fn: () => void) => {
         e.preventDefault();
         fn();
@@ -108,16 +128,9 @@ function useShortcuts(mail: OutlookMail) {
           return run(() => mail.stepTo("first"));
         case "last":
           return run(() => mail.stepTo("last"));
-        case "open": {
-          const el = document.activeElement as HTMLElement | null;
-          const key = el?.dataset?.key;
-          const it = key ? mail.allItems.find((i) => itemKey(i) === key) : null;
-          if (it) run(() => mail.openItem(it));
-          return;
-        }
         case "close":
           if (o.settingsOpen) return run(() => o.setSettingsOpen(false));
-          if (o.compose) return run(() => o.closeCompose());
+          if (o.compose) return run(() => o.leaveCompose());
           if (mail.openKey || mail.selected.size)
             return run(() => mail.clearSelection());
           return;
@@ -163,7 +176,7 @@ function useShortcuts(mail: OutlookMail) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [singleLetters]);
 }
 
 function Splitter({
@@ -210,7 +223,7 @@ function Splitter({
 export default function DesktopMail({ mail }: { mail: OutlookMail }) {
   const o = useOutlook();
   const ui = useMailUi();
-  const navigate = useNavigate();
+  const go = useGo();
   const { data: session } = useSession();
   const { density } = usePreferences();
   const narrow = useMedia("(max-width: 1023px)");
@@ -240,13 +253,13 @@ export default function DesktopMail({ mail }: { mail: OutlookMail }) {
   };
 
   // A popped-out conversation ("Open in new window") is just the reader.
-  useEffect(() => {
-    if (mail.popout)
-      document.title = mail.openedItem?.latestSubject || document.title;
-  }, [mail.popout, mail.openedItem]);
   if (mail.popout) {
     return (
-      <div className="ol-mail ol-popout">
+      <div
+        id="pt-main"
+        tabIndex={-1}
+        className="ol-mail ol-popout outline-none"
+      >
         <ReadingPane mail={mail} />
       </div>
     );
@@ -273,6 +286,7 @@ export default function DesktopMail({ mail }: { mail: OutlookMail }) {
         o.spacious && density !== "compact" && "ol-spacious",
       )}
     >
+      <h1 className="sr-only">{mail.folderTitle}</h1>
       <Ribbon mail={mail} onNewMail={() => o.openCompose(null)} />
       <div className="ol-mail-body">
         {o.folderPaneOpen && (
@@ -299,7 +313,7 @@ export default function DesktopMail({ mail }: { mail: OutlookMail }) {
                   mail.goFolder(t);
                   if (narrow) o.setPaneOpen(false);
                 }}
-                onOutbox={() => navigate("/outbox")}
+                onOutbox={() => go("/outbox")}
                 favorites={o.favorites}
                 favoritesOpen={o.favoritesOpen}
                 onFavoritesOpen={(v) => o.setLayout({ favoritesOpen: v })}
@@ -315,7 +329,11 @@ export default function DesktopMail({ mail }: { mail: OutlookMail }) {
             </aside>
           </>
         )}
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
+        <div
+          id="pt-main"
+          tabIndex={-1}
+          className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 outline-none"
+        >
           {mail.q && <SearchRefiners mail={mail} />}
           <div
             className={cn(
@@ -359,10 +377,7 @@ export default function DesktopMail({ mail }: { mail: OutlookMail }) {
                 mail={mail}
                 onBack={
                   pane === "off"
-                    ? () => {
-                        if (o.compose) o.closeCompose();
-                        mail.clearSelection();
-                      }
+                    ? () => o.leaveCompose(mail.clearSelection)
                     : undefined
                 }
               />

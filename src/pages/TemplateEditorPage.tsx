@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from "react";
+import { useMyInboxes } from "@/hooks/useMyInboxes";
 import { useUnsavedGuard } from "@/hooks/useUnsavedGuard";
 import {
   useParams,
@@ -26,7 +27,12 @@ import {
   PaneLabel,
   SectionHeader,
 } from "@/components/PageForm";
-import { fetchTemplate, createTemplate, updateTemplate } from "@/lib/api";
+import {
+  ApiError,
+  fetchTemplate,
+  createTemplate,
+  updateTemplate,
+} from "@/lib/api";
 import { compile } from "@worker/lib/blocks/compile";
 import {
   BlockDocumentSchema,
@@ -41,6 +47,8 @@ import {
   sectionChipLabel,
   type TemplateAnalysis,
 } from "@/lib/template-syntax";
+import { useSession } from "@/lib/auth-client";
+import { serverErrorMessage } from "@/lib/error-message";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 
@@ -78,8 +86,19 @@ function formatHtml(input: string): string {
 
 type ViewMode = "split" | "code" | "preview";
 
+const FORM_ID = "template-form";
+/** The Inbox field's value for a template without an inbox. */
+const EVERYONE = "";
+
+/** Each template gets its own editor: nothing typed or loaded carries over. */
 export default function TemplateEditorPage() {
   const { slug } = useParams<{ slug: string }>();
+  return <TemplateEditor key={slug ?? ""} slug={slug} />;
+}
+
+function TemplateEditor({ slug }: { slug?: string }) {
+  const { data: session } = useSession();
+  const isAdmin = session?.user?.role === "admin";
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const isEdit = Boolean(slug);
@@ -96,7 +115,36 @@ export default function TemplateEditorPage() {
   const [bodyJson, setBodyJson] = useState<BlockDocument | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const [loading, setLoading] = useState(isEdit);
+  // Set by a successful load only: without it there is no form and no Save.
+  const [loadedSlug, setLoadedSlug] = useState<string | null>(null);
+  const ready = !isEdit || loadedSlug === slug;
+  const [loadError, setLoadError] = useState<"missing" | "failed" | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+
+  const {
+    inboxes,
+    failed: inboxesFailed,
+    retry: retryInboxes,
+  } = useMyInboxes();
+  // The loaded template's inbox. A new one starts shared for an admin, and
+  // on the first of their inboxes for a member.
+  const [loadedInbox, setLoadedInbox] = useState(EVERYONE);
+  const initialInbox =
+    isEdit || isAdmin ? loadedInbox : (inboxes?.[0] ?? EVERYONE);
+  const [pickedInbox, setPickedInbox] = useState<string | null>(null);
+  const inbox = pickedInbox ?? initialInbox;
+  // A deleted inbox keeps its templates, so its address may not be listed.
+  const inboxChoices =
+    initialInbox !== EVERYONE && !inboxes?.includes(initialInbox)
+      ? [initialInbox, ...(inboxes ?? [])]
+      : (inboxes ?? []);
+  const needsInbox = !isEdit && !isAdmin && inboxes?.length === 0;
+  // Until a member's inboxes are known, nobody can say whether they may save.
+  const inboxUnknown = !isEdit && !isAdmin && inboxes === null;
+
+  // It has no inbox: a member may read it, only an admin changes it.
+  const readOnly = isEdit && ready && loadedInbox === EVERYONE && !isAdmin;
+  const canSave = ready && !readOnly && (isEdit || inboxes !== null);
   const [viewMode, setViewMode] = useState<ViewMode>("split");
   // What was last loaded or saved, to tell when there are unsaved edits.
   const [saved, setSaved] = useState(() =>
@@ -109,8 +157,11 @@ export default function TemplateEditorPage() {
     }),
   );
   const dirty =
-    !loading &&
-    JSON.stringify({ name, slugValue, subject, bodyHtml, bodyJson }) !== saved;
+    ready &&
+    !needsInbox &&
+    (inbox !== initialInbox ||
+      JSON.stringify({ name, slugValue, subject, bodyHtml, bodyJson }) !==
+        saved);
   const { confirmLeave, release } = useUnsavedGuard(dirty);
 
   /**
@@ -152,14 +203,18 @@ export default function TemplateEditorPage() {
 
   useEffect(() => {
     if (!slug) return;
+    let cancelled = false;
+    setLoadError(null);
     fetchTemplate(slug)
       .then((t) => {
+        if (cancelled) return;
         setName(t.name);
         setSlugValue(t.slug);
         setSubject(t.subject);
         setBodyHtml(t.bodyHtml);
         setFormat(t.format ?? "html");
         setBodyJson(t.bodyJson ?? null);
+        setLoadedInbox(t.fromAddress ?? EVERYONE);
         setSaved(
           JSON.stringify({
             name: t.name,
@@ -169,13 +224,32 @@ export default function TemplateEditorPage() {
             bodyJson: t.bodyJson ?? null,
           }),
         );
+        setLoadedSlug(slug);
       })
-      .catch(() => setError("Template not found"))
-      .finally(() => setLoading(false));
-  }, [slug]);
+      .catch((err) => {
+        if (cancelled) return;
+        setLoadError(
+          err instanceof ApiError && err.status === 404 ? "missing" : "failed",
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [slug, loadAttempt]);
 
-  async function handleSave(e?: React.FormEvent) {
-    e?.preventDefault();
+  async function handleSave(e: React.FormEvent) {
+    e.preventDefault();
+    if (!canSave || saving) return;
+    // `required` accepts a value of spaces only.
+    const details = { name: name.trim(), subject: subject.trim() };
+    if (!details.name || !details.subject) {
+      setError(
+        details.name
+          ? "Enter a subject line."
+          : "Enter a name for the template.",
+      );
+      return;
+    }
     setSaving(true);
     setError("");
     try {
@@ -185,22 +259,67 @@ export default function TemplateEditorPage() {
         format === "block"
           ? { format: "block" as const, bodyJson: bodyJson ?? undefined }
           : { bodyHtml };
+      const fromAddress = inbox === EVERYONE ? null : inbox;
 
       if (isEdit) {
-        await updateTemplate(slug!, { name, subject, ...body });
+        await updateTemplate(slug!, {
+          ...details,
+          ...body,
+          ...(inbox !== initialInbox ? { fromAddress } : {}),
+        });
       } else {
-        await createTemplate({ slug: slugValue, name, subject, ...body });
+        await createTemplate({
+          slug: slugValue,
+          ...details,
+          ...body,
+          fromAddress,
+        });
       }
       release();
       navigate("/templates");
-    } catch {
-      setError("Failed to save template");
+    } catch (err) {
+      setError(serverErrorMessage(err) ?? "Failed to save template");
     } finally {
       setSaving(false);
     }
   }
 
-  if (loading) {
+  // Nothing to edit: say why, with no form and no Save.
+  if (loadError || needsInbox || (inboxUnknown && inboxesFailed)) {
+    return (
+      <PageContainer>
+        <BackLink />
+        <PageHeader title={isEdit ? "Edit template" : "New template"} />
+        <div className="pt-card pt-empty" role="alert">
+          <p>
+            {needsInbox
+              ? "You need an inbox to create a template."
+              : loadError === "missing"
+                ? "This template does not exist, or you cannot use it."
+                : inboxUnknown
+                  ? "Couldn't load your inboxes."
+                  : "Couldn't load this template."}
+          </p>
+          {loadError === "failed" || inboxUnknown ? (
+            <Button
+              variant="outline"
+              onClick={() =>
+                inboxUnknown ? retryInboxes() : setLoadAttempt((n) => n + 1)
+              }
+            >
+              Try again
+            </Button>
+          ) : (
+            <Button variant="outline" asChild>
+              <Link to="/templates">Back to templates</Link>
+            </Button>
+          )}
+        </div>
+      </PageContainer>
+    );
+  }
+
+  if (!ready || inboxUnknown) {
     return (
       <PageContainer>
         <div className="flex flex-col gap-4" aria-busy="true">
@@ -214,14 +333,7 @@ export default function TemplateEditorPage() {
 
   return (
     <PageContainer>
-      {/* Breadcrumb back-link, sits above the page header. */}
-      <Link
-        to="/templates"
-        className="-mt-1 mb-2 inline-flex items-center gap-1 text-[13px] font-medium text-text-secondary transition-colors hover:text-text-primary"
-      >
-        <ArrowLeft size={14} />
-        Templates
-      </Link>
+      <BackLink />
 
       <PageHeader
         title={isEdit ? name || "Edit template" : "New template"}
@@ -241,16 +353,21 @@ export default function TemplateEditorPage() {
             >
               Cancel
             </Button>
-            <Button
-              type="button"
-              onClick={() => handleSave()}
-              disabled={saving}
-            >
+            <Button type="submit" form={FORM_ID} disabled={saving || !canSave}>
               {saving ? "Saving…" : isEdit ? "Save changes" : "Create template"}
             </Button>
           </div>
         }
       />
+
+      {readOnly && (
+        <p
+          role="status"
+          className="mb-4 rounded-xl border border-border bg-bg-subtle px-4 py-2.5 text-[13px] text-text-secondary"
+        >
+          Only an admin can change a template shared by every inbox.
+        </p>
+      )}
 
       {error && (
         <div
@@ -261,7 +378,7 @@ export default function TemplateEditorPage() {
         </div>
       )}
 
-      <form onSubmit={handleSave} className="space-y-5">
+      <form id={FORM_ID} onSubmit={handleSave} className="space-y-5">
         {/* --- Details card --- */}
         <section className="pt-card p-5">
           <SectionHeader
@@ -277,6 +394,7 @@ export default function TemplateEditorPage() {
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Welcome email"
                 required
+                readOnly={readOnly}
                 className={FORM_INPUT_CLASS}
               />
             </Field>
@@ -294,7 +412,9 @@ export default function TemplateEditorPage() {
                   value={slugValue}
                   onChange={(e) => setSlugValue(e.target.value)}
                   placeholder="welcome-email"
-                  pattern="[a-z0-9-]+"
+                  // The hyphen is escaped: browsers read a pattern with the
+                  // `v` flag, and ignore one that is not valid under it.
+                  pattern="[a-z0-9\-]+"
                   title="Lowercase letters, numbers, and hyphens only"
                   disabled={isEdit}
                   required
@@ -324,9 +444,66 @@ export default function TemplateEditorPage() {
                   onChange={(e) => setSubject(e.target.value)}
                   placeholder="Welcome, {{name}}!"
                   required
+                  readOnly={readOnly}
                   className={FORM_INPUT_CLASS}
                 />
               </Field>
+            </div>
+
+            <div>
+              <Field
+                label="Inbox"
+                hint={
+                  inbox !== EVERYONE && "Only this inbox's members can use it."
+                }
+              >
+                {inboxes ? (
+                  <select
+                    value={inbox}
+                    onChange={(e) => setPickedInbox(e.target.value)}
+                    required={!isAdmin}
+                    disabled={readOnly}
+                    className={FORM_INPUT_CLASS}
+                  >
+                    {(isAdmin || readOnly) && (
+                      <option value={EVERYONE}>All inboxes</option>
+                    )}
+                    {inboxChoices.map((address) => (
+                      <option key={address} value={address}>
+                        {address}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    value={
+                      !inboxesFailed
+                        ? "Loading…"
+                        : isEdit
+                          ? inbox || "All inboxes"
+                          : ""
+                    }
+                    disabled
+                    className={FORM_INPUT_CLASS}
+                  />
+                )}
+              </Field>
+              {inboxesFailed && (
+                <div
+                  role="alert"
+                  className="mt-2 flex items-center gap-2 text-[13px] text-destructive"
+                >
+                  Couldn't load your inboxes.
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={retryInboxes}
+                  >
+                    Try again
+                  </Button>
+                </div>
+              )}
             </div>
           </div>
         </section>
@@ -352,7 +529,7 @@ export default function TemplateEditorPage() {
             <div className="flex items-center gap-2">
               <ViewToggle mode={viewMode} onChange={setViewMode} />
               {format === "block" && (
-                <span className="inline-flex h-7 items-center gap-1.5 rounded-[6px] bg-violet/10 px-2.5 text-[11px] font-medium text-[#7c5cfc]">
+                <span className="pt-chip accent">
                   <Blocks size={11} />
                   Blocks
                 </span>
@@ -361,7 +538,7 @@ export default function TemplateEditorPage() {
                 type="button"
                 onClick={() => setBodyHtml(formatHtml(bodyHtml))}
                 hidden={format === "block"}
-                disabled={!bodyHtml}
+                disabled={!bodyHtml || readOnly}
                 className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-card px-2.5 text-[13px] font-medium text-text-primary shadow-card ring-1 ring-inset ring-border-strong transition-colors hover:bg-bg-subtle disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Wand2 size={14} className="text-text-secondary" />
@@ -425,11 +602,32 @@ export default function TemplateEditorPage() {
                 <PaneLabel>
                   {format === "block" ? "Blocks" : "HTML source"}
                 </PaneLabel>
-                <div className="flex min-h-0 flex-1 flex-col">
+                <div
+                  className="flex min-h-0 flex-1 flex-col"
+                  // Enter in a block's own field (a button's link, say) must
+                  // not submit the form.
+                  onKeyDownCapture={(e) => {
+                    if (
+                      e.key === "Enter" &&
+                      e.target instanceof HTMLInputElement
+                    )
+                      e.preventDefault();
+                  }}
+                >
                   {format === "block" ? (
-                    <BlockEditor value={bodyJson} onChange={setBodyJson} />
+                    <BlockEditor
+                      value={bodyJson}
+                      onChange={setBodyJson}
+                      readOnly={readOnly}
+                      ariaLabel="Template text"
+                    />
                   ) : (
-                    <HtmlCodeEditor value={bodyHtml} onChange={setBodyHtml} />
+                    <HtmlCodeEditor
+                      value={bodyHtml}
+                      onChange={setBodyHtml}
+                      readOnly={readOnly}
+                      ariaLabel="Template text"
+                    />
                   )}
                 </div>
               </div>
@@ -468,6 +666,19 @@ export default function TemplateEditorPage() {
 }
 
 /* --------------------------------- helpers --------------------------------- */
+
+/** Breadcrumb back-link, sits above the page header. */
+function BackLink() {
+  return (
+    <Link
+      to="/templates"
+      className="-mt-1 mb-2 inline-flex items-center gap-1 text-[13px] font-medium text-text-secondary transition-colors hover:text-text-primary"
+    >
+      <ArrowLeft size={14} />
+      Templates
+    </Link>
+  );
+}
 
 interface ViewToggleProps {
   mode: ViewMode;

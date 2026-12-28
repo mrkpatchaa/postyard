@@ -512,6 +512,44 @@ describe("agent tools", () => {
     expect(rows).toEqual([]);
   });
 
+  it("refuses reads and approved actions once the user is banned mid-turn", async () => {
+    const { db, member, tools, allowedPerson } = await fixture();
+    const now = Math.floor(Date.now() / 1000);
+    await db.insert(lists).values({
+      id: "agent-list-banned",
+      name: "Banned list",
+      description: null,
+      fromAddress: ALLOWED,
+      archivedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    // The model sees this object: the ban columns read with it stay out.
+    expect(await execute(tools, "whoami")).toEqual({
+      user: {
+        id: member.userId,
+        name: "Test User",
+        email: "agent-tools-member@example.com",
+        role: "member",
+      },
+      inboxes: [ALLOWED],
+    });
+
+    await db
+      .update(users)
+      .set({ banned: true })
+      .where(eq(users.id, member.userId));
+
+    await expect(execute(tools, "list_messages")).rejects.toThrow(/suspended/);
+    await expect(
+      execute(tools, "add_to_list", {
+        personId: allowedPerson.id,
+        listId: "agent-list-banned",
+      }),
+    ).rejects.toThrow(/suspended/);
+    expect(await db.select().from(listMembers)).toEqual([]);
+  });
+
   it("refuses to re-subscribe an unsubscribed list member", async () => {
     const { db, tools, allowedPerson } = await fixture();
     const now = Math.floor(Date.now() / 1000);

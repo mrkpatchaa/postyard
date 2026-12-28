@@ -598,7 +598,7 @@ const aiFileRoute = createRoute({
     },
     429: {
       description:
-        "More than 20 requests in an hour (`AI_FILE_RATE_LIMITED`); retry after `Retry-After` seconds",
+        "More than 20 requests in an hour (`AI_FILE_RATE_LIMITED`), or too many calls in a minute (`RATE_LIMITED`); retry after `Retry-After` seconds",
       content: {
         "application/json": {
           schema: z.object({ error: z.string(), code: z.string() }),

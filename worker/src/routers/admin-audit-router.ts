@@ -3,7 +3,7 @@ import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
 import { sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { csvRow } from "../lib/csv";
-import { escapeLike } from "../lib/helpers";
+import { containsText, startsWithText } from "../lib/helpers";
 import type { Variables } from "../variables";
 
 // Mounted under /api/admin, so the admin guard and the passkey gate in
@@ -88,9 +88,7 @@ function filterSql(filters: Filters): SQL {
   const clauses: SQL[] = [];
   if (filters.action) clauses.push(sql`action = ${filters.action}`);
   if (filters.actionPrefix) {
-    clauses.push(
-      sql`action LIKE ${`${escapeLike(filters.actionPrefix)}%`} ESCAPE '\\'`,
-    );
+    clauses.push(startsWithText(sql`action`, filters.actionPrefix));
   }
   if (filters.actorUserId) {
     clauses.push(sql`actor_user_id = ${filters.actorUserId}`);
@@ -105,9 +103,8 @@ function filterSql(filters: Filters): SQL {
   if (filters.to !== undefined) clauses.push(sql`at <= ${filters.to}`);
   const text = filters.q?.trim();
   if (text) {
-    const pattern = `%${escapeLike(text)}%`;
     clauses.push(
-      sql`(summary LIKE ${pattern} ESCAPE '\\' OR actor_label LIKE ${pattern} ESCAPE '\\')`,
+      sql`(${containsText(sql`summary`, text)} OR ${containsText(sql`actor_label`, text)})`,
     );
   }
   return clauses.length === 0 ? sql`1 = 1` : sql.join(clauses, sql` AND `);

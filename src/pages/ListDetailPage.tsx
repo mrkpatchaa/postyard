@@ -1,26 +1,46 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { Archive, ChevronLeft } from "lucide-react";
-import { fetchList, type SubscriberList } from "@/lib/api";
+import { ApiError, fetchList, type SubscriberList } from "@/lib/api";
 import { PageContainer } from "@/components/PageHeader";
+import LoadError from "@/components/LoadError";
 import ListMembersTable from "@/components/ListMembersTable";
 
 export default function ListDetailPage() {
   const { id = "" } = useParams();
   const [list, setList] = useState<SubscriberList | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
 
-  useEffect(() => {
+  function load() {
+    setLoading(true);
+    setLoadFailed(false);
     fetchList(id)
       .then(setList)
-      .catch(() => setList(null))
+      .catch((err) => {
+        setList(null);
+        // A 404 is no such list, a 403 someone else's: the text below.
+        const refused =
+          err instanceof ApiError && (err.status === 404 || err.status === 403);
+        setLoadFailed(!refused);
+      })
       .finally(() => setLoading(false));
-  }, [id]);
+  }
+
+  useEffect(load, [id]);
 
   if (loading) {
     return (
       <PageContainer>
         <p className="text-sm font-light text-text-tertiary">Loading…</p>
+      </PageContainer>
+    );
+  }
+
+  if (loadFailed) {
+    return (
+      <PageContainer>
+        <LoadError message="This list could not be loaded." onRetry={load} />
       </PageContainer>
     );
   }
@@ -46,9 +66,9 @@ export default function ListDetailPage() {
       </Link>
 
       <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-semibold tracking-tight text-text-primary">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="min-w-0 wrap-anywhere text-xl font-semibold tracking-tight text-text-primary">
               {list.name}
             </h1>
             {list.archivedAt !== null && (
@@ -58,7 +78,7 @@ export default function ListDetailPage() {
               </span>
             )}
           </div>
-          <p className="mt-1 text-sm font-light text-text-tertiary">
+          <p className="mt-1 wrap-anywhere text-sm font-light text-text-tertiary">
             {list.description || "No description"} · sends from{" "}
             {list.fromAddress}
           </p>

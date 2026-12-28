@@ -21,7 +21,7 @@ import TiptapEditor from "@/components/TiptapEditor";
 import { replyCustomer } from "@/components/saved-replies/customer";
 import SavedRepliesButton from "@/components/saved-replies/SavedRepliesButton";
 import { useSavedReplies } from "@/components/saved-replies/useSavedReplies";
-import CcInput from "@/components/CcInput";
+import CcInput, { ccProblem, useCc } from "@/components/CcInput";
 import ThreadMessage from "@/components/ThreadMessage";
 import AttachmentPicker from "@/components/AttachmentPicker";
 import SendingPausedNotice from "@/components/SendingPausedNotice";
@@ -50,11 +50,14 @@ import {
 import { dispatchEmailSent } from "@/lib/email-events";
 import { sendWithUndo } from "@/lib/undo-send";
 import { useCommonSettings } from "@/lib/default-layout-settings";
-import { showToast } from "@/lib/toast";
 import { serverErrorMessage } from "@/lib/error-message";
 import { useDraftAutosave } from "@/lib/use-draft-autosave";
+import { useCopyOwner } from "@/lib/use-copy-owner";
+import { dropSending } from "@/lib/draft-copy";
+import { keepAsDraft, returnText, type UnsentText } from "@/lib/unsent-text";
 import { getFromLabel } from "@/lib/format";
 import { sanitizeEmailHtml } from "@/lib/sanitize-html";
+import MailHtml from "@/components/MailHtml";
 import { analyzeTemplateClient, chipLabel } from "@/lib/template-syntax";
 import { cn } from "@/lib/utils";
 
@@ -107,7 +110,7 @@ export default function ReplyComposer({
 }: ReplyComposerProps) {
   const [tab, setTab] = useState<Tab>("freeform");
   const [fromAddress, setFromAddress] = useState(recipients[0] ?? "");
-  const [cc, setCc] = useState<CcEntry[]>([]);
+  const [cc, setCc, ccInput] = useCc();
   const [bodyHtml, setBodyHtml] = useState("");
   // Plain-text mirror of the editor, kept in lockstep with bodyHtml so the
   // reply ships a `text/plain` part and renders as a normal chat bubble.
@@ -124,7 +127,7 @@ export default function ReplyComposer({
   // Undo Send: while a send is held (or in flight) the tray is hidden but
   // stays mounted, so Undo or a failure brings it back exactly as it was.
   const [held, setHeld] = useState(false);
-  const [undoneOnce, setUndoneOnce] = useState(false);
+  const [cameBack, setCameBack] = useState<{ text?: UnsentText } | null>(null);
   const [{ undoSendSeconds }] = useCommonSettings();
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -142,17 +145,27 @@ export default function ReplyComposer({
   // Autosave the freeform reply so a half-written reply survives closing the
   // composer, keyed to the email being replied to.
   const bodyIsEmpty = !bodyHtml || bodyHtml === "<p></p>";
-  const { clear: clearDraft } = useDraftAutosave({
-    contextKey: `reply:${emailId}`,
-    // Hiding the tray for Undo Send flushes the draft to the server, so it
-    // survives until the send really goes out.
-    enabled: !held,
+  const copyOwner = useCopyOwner();
+  const draftSlot = `reply:${emailId}`;
+  const draftValues = {
+    fromAddress,
+    cc,
+    bodyHtml,
+    bodyText,
+    replyToEmailId: emailId,
+  };
+  const { holdForSend } = useDraftAutosave({
+    contextKey: draftSlot,
+    // A template goes out without the typed reply, which stays a draft.
+    enabled: !held || tab === "template",
     isEmpty: bodyIsEmpty,
-    // After an Undo the tray already holds the content; don't let an older
-    // copy of the draft overwrite it.
-    restore: !undoneOnce,
-    values: { fromAddress, cc, bodyHtml, bodyText, replyToEmailId: emailId },
-    onRestore: (draft) => {
+    // After an Undo or a failed send the tray already holds the content;
+    // don't let an older copy of the draft overwrite it.
+    restore: !cameBack,
+    text: cameBack?.text,
+    values: draftValues,
+    onRestore: (draft, notice) => {
+      if (notice) setError(notice);
       draftRestoredRef.current = true;
       if (draft.bodyHtml) setBodyHtml(draft.bodyHtml);
       if (draft.bodyText) setBodyText(draft.bodyText);
@@ -251,7 +264,11 @@ export default function ReplyComposer({
           // Drop our own inbox addresses from the suggested CC list — we
           // don't want to CC ourselves on a reply we're sending.
           const ours = new Set(recipients.map((r) => r.toLowerCase()));
-          setCc(email.cc.filter((c) => !ours.has(c.email.toLowerCase())));
+          const others = email.cc.filter(
+            (c) => !ours.has(c.email.toLowerCase()),
+          );
+          // An address can be typed already.
+          setCc((typed) => [...others, ...typed]);
         }
         // If we have a personId, fetch the person's recent emails in this inbox.
         if (email.personId) {
@@ -283,6 +300,15 @@ export default function ReplyComposer({
 
   const selectedTemplate =
     templates.find((t) => t.slug === selectedSlug) ?? null;
+
+  // Templates are stored as written, so the preview needs its own
+  // sanitizing, and a sandboxed frame of its own: the sanitizer keeps styles
+  // and forms. Display only: the send posts the template's slug.
+  const safeTemplateHtml = useMemo(
+    () =>
+      selectedTemplate ? sanitizeEmailHtml(selectedTemplate.bodyHtml) : "",
+    [selectedTemplate],
+  );
 
   // Only top-level names, same contract the send API validates — names
   // scoped inside a {{#section}} resolve per item, not from this form, so
@@ -345,6 +371,8 @@ export default function ReplyComposer({
       setError("Select a template");
       return;
     }
+    const wrongCc = ccProblem(cc);
+    if (wrongCc) return setError(wrongCc);
     setError("");
     const ccPayload = cc.length > 0 ? cc : undefined;
     const filesPayload =
@@ -381,38 +409,58 @@ export default function ReplyComposer({
     // Pressing Send freezes the reply and claims its key.
     const context = sendContext;
     const idempotencyKey = beginSend(context);
+    const typed = !bodyIsEmpty;
+    // Its draft is brought up to date, so that it survives until the send
+    // really goes out. A template is not the typed reply: that one's draft is
+    // neither named in the send nor deleted after it.
+    const hold =
+      tab === "freeform"
+        ? holdForSend(idempotencyKey, { record: typed, save: typed })
+        : null;
+    const comeBack = (outcome: "undone" | { failed: unknown }) => {
+      if (!hold) {
+        if (!mountedRef.current) forgetSendKey(context);
+        return;
+      }
+      hold.release();
+      const text = typed
+        ? returnText(copyOwner, idempotencyKey, draftSlot, draftValues, outcome)
+        : undefined;
+      if (mountedRef.current) return setCameBack({ text });
+      forgetSendKey(context);
+      if (text) void keepAsDraft(text, draftValues, files);
+    };
 
     setHeld(true);
     setSending(true);
     sendWithUndo({
       seconds: undoSendSeconds,
       label: "Sending reply…",
-      send: () =>
-        replyToEmail(emailId, {
+      send: async () => {
+        const draft = await hold?.draft();
+        await replyToEmail(emailId, {
           ...payload,
           ...casePayload,
           idempotencyKey,
-        }).then(() => undefined),
+          draft,
+        });
+      },
       onUndo: () => {
         finishSend(context, idempotencyKey, "undone");
+        comeBack("undone");
         if (mountedRef.current) {
-          setUndoneOnce(true);
           setSending(false);
           setHeld(false);
-        } else {
-          // The conversation was closed meanwhile; the draft is saved.
-          showToast({
-            kind: "info",
-            message: "Reply not sent",
-            description:
-              "It's saved as a draft. Open Reply on the message to finish it.",
-          });
         }
       },
       onSent: () => {
         finishSend(context, idempotencyKey, "sent");
-        // The reply went out — discard its draft so it doesn't reappear.
-        clearDraft();
+        if (hold) {
+          dropSending(copyOwner, idempotencyKey);
+          // The reply went out: its draft goes too, unless a newer one took
+          // its place.
+          void hold.deleteIfUnchanged();
+        }
         // Notify the rest of the app — PersonDetail uses this to
         // auto-switch the active inbox tab when the user replied from a
         // different inbox than the one they were viewing.
@@ -435,6 +483,7 @@ export default function ReplyComposer({
         // The reply stays in the composer with the same key, so sending it
         // again cannot send it twice.
         finishSend(context, idempotencyKey, "failed");
+        comeBack({ failed: e });
         const keyProblem = sendKeyProblem(e, context);
         if (!mountedRef.current) return;
         setSending(false);
@@ -518,8 +567,9 @@ export default function ReplyComposer({
 
           {/* Compact metadata: From / To / Cc. */}
           <div className="shrink-0 divide-y divide-border-subtle border-b border-border bg-card">
-            <TrayMetaRow label="From">
+            <TrayMetaRow label="From" htmlFor="reply-from">
               <select
+                id="reply-from"
                 value={fromAddress}
                 onChange={(e) => setFromAddress(e.target.value)}
                 className="w-full bg-transparent py-2.5 pr-3 text-sm text-text-primary outline-none"
@@ -549,8 +599,7 @@ export default function ReplyComposer({
             )}
             <TrayMetaRow label="Cc">
               <CcInput
-                value={cc}
-                onChange={setCc}
+                {...ccInput}
                 internalDomains={internalDomains}
                 testId="reply-cc-input"
               />
@@ -604,12 +653,12 @@ export default function ReplyComposer({
                       }
                     />
                     {safeSignatureHtml && (
-                      <div
+                      <MailHtml
                         data-signature
                         data-testid="reply-signature-preview"
                         className="mt-4 border-t border-border-subtle pt-3 text-text-secondary opacity-80"
                         // Pre-sanitized via sanitizeEmailHtml above.
-                        dangerouslySetInnerHTML={{ __html: safeSignatureHtml }}
+                        html={safeSignatureHtml}
                       />
                     )}
                   </AttachmentPicker>
@@ -656,11 +705,12 @@ export default function ReplyComposer({
                             <p className="font-label mb-1 text-text-tertiary">
                               Body preview
                             </p>
-                            <div
-                              className="email-surface max-h-48 max-w-none overflow-auto rounded-lg px-3 py-2 text-sm"
-                              dangerouslySetInnerHTML={{
-                                __html: selectedTemplate.bodyHtml,
-                              }}
+                            <iframe
+                              title="Template preview"
+                              data-testid="reply-template-preview"
+                              sandbox=""
+                              srcDoc={safeTemplateHtml}
+                              className="email-surface h-48 w-full rounded-lg"
                             />
                           </div>
                         </div>
@@ -721,7 +771,12 @@ export default function ReplyComposer({
               paddingBottom: "max(0.625rem, env(safe-area-inset-bottom))",
             }}
           >
-            <div className="min-w-0 truncate text-xs text-text-tertiary">
+            <div
+              className={cn(
+                "min-w-0 text-xs text-text-tertiary",
+                !error && "truncate",
+              )}
+            >
               {error ? (
                 <span className="text-destructive" role="alert">
                   {error}

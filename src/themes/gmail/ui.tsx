@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Clock, CalendarClock, X } from "lucide-react";
+import SingleLettersOff from "@/components/SingleLettersOff";
 import { snoozePresets } from "@/hooks/useMailList";
 import { cn } from "@/lib/utils";
 import { colorIndex, initialOf, labelName, SHORTCUT_HELP } from "./lib";
@@ -377,6 +378,7 @@ export function ShortcutsDialog({
           <Dialog.Description className="sr-only">
             Single-key shortcuts available in the mail list and conversation.
           </Dialog.Description>
+          <SingleLettersOff onNavigate={onClose} />
           <div className="grid grid-cols-1 gap-x-10 gap-y-6 md:grid-cols-2">
             {SHORTCUT_HELP.map((g) => (
               <section key={g.group}>

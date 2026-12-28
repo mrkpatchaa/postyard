@@ -4,7 +4,27 @@
 
 ![Email templates](screenshots/templates.jpg)
 
-Create reusable HTML email templates with `{{variable}}` interpolation. Edit templates with a live HTML editor, preview rendered output, and send them via the API or the UI. Top-level variables are automatically extracted and validated before sending — a send that omits one is rejected with `400` rather than mailing a half-rendered template. Templates are scoped to allowed inboxes.
+Create reusable HTML email templates with `{{variable}}` interpolation. Edit templates with a live HTML editor, preview rendered output, and send them via the API or the UI. Top-level variables are automatically extracted and validated before sending — a send that omits one is rejected with `400` rather than mailing a half-rendered template.
+
+**Who can use and change a template.** A template names one inbox
+(`fromAddress`) or none; one without an inbox is shared by every inbox. Admins
+use and change all of them. A [member](inboxes.md#multi-inbox-with-team-permissions)
+uses, changes and deletes the templates of their own inboxes, and may move one
+to another of their inboxes but not make it shared (`403`). They read and use
+shared templates, and get `403` when they change or delete one. A template of
+any other inbox answers `404`, as if it did not exist: on every template route,
+in a send or a reply, over [MCP](mcp.md), and in a [sequence](sequences.md) that
+uses it.
+
+**The inbox field.** The web editor sets it under **Inbox**. An admin picks
+**All inboxes** (shared, the default for a new template) or one inbox; a member
+picks one of their own inboxes, and cannot create a template without one.
+Moving a shared template to one inbox takes it away from the members of the
+others, with every sequence that uses it. People already enrolled in such a
+sequence still get its mails.
+
+**Previews.** The editor and the reply box show a template in a sandboxed frame:
+its scripts and forms do not run there, and its styles do not reach the page.
 
 For a short answer dropped into a message you are writing, use a [saved reply](saved-replies.md).
 

@@ -36,6 +36,8 @@ export const AUDIT_ACTIONS = {
   ruleUpdated: "rule.updated",
   ruleDeleted: "rule.deleted",
   ruleToggled: "rule.toggled",
+  blocklistAdded: "blocklist.added",
+  blocklistRemoved: "blocklist.removed",
   userInvited: "user.invited",
   userJoined: "user.joined",
   userRoleChanged: "user.role_changed",
@@ -59,6 +61,8 @@ export const AUDIT_ACTIONS = {
   customerMerged: "customer.merged",
   sequenceEnrolled: "sequence.enrolled",
   sequenceCancelled: "sequence.cancelled",
+  sequenceStepFailed: "sequence.step_failed",
+  sequenceStepUnconfirmed: "sequence.step_unconfirmed",
   listMemberAdded: "list.member_added",
   listMemberRemoved: "list.member_removed",
   campaignScheduled: "campaign.scheduled",
@@ -100,6 +104,7 @@ export type AuditTargetType =
   | "user"
   | "api_key"
   | "rule"
+  | "block_rule"
   | "setting"
   | "list"
   | "campaign"

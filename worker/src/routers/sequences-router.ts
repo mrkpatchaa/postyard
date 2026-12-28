@@ -1,15 +1,29 @@
 import { auditSequenceCancelled } from "../lib/audit/crm-events";
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
-import { eq, and, inArray } from "drizzle-orm";
-import { inboxFilter } from "../lib/inbox-permissions";
+import { eq, and, getTableColumns, inArray } from "drizzle-orm";
+import {
+  inboxFilter,
+  isInboxAllowed,
+  type AllowedInboxes,
+} from "../lib/inbox-permissions";
 import { nanoid } from "nanoid";
 import { sequences } from "../db/sequences.schema";
 import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
 import { sequenceEmails } from "../db/sequence-emails.schema";
-import { emailTemplates } from "../db/email-templates.schema";
 import { people } from "../db/people.schema";
 import { json200Response, json201Response } from "../lib/helpers";
 import { enrollPersonInSequence } from "../lib/enroll-sequence";
+import {
+  canUseTemplate,
+  readSequenceSteps,
+  templatesBySlug,
+  usableSequences,
+  visibleSchedules,
+} from "../lib/template-access";
+import {
+  ErrorSchema,
+  inboxForbiddenResponse,
+} from "../lib/openapi-send-errors";
 import type { Variables } from "../variables";
 import { bearerSecurity } from "../lib/openapi-auth";
 import {
@@ -22,9 +36,12 @@ export const sequencesRouter = new OpenAPIHono<{
   Variables: Variables;
 }>();
 
-// --- Zod Schemas ---
+// Who enrolled is for the delivery only (lib/sequence-processor.ts): no route
+// returns it.
+const { enrolledBy: _enrolledBy, ...enrollmentColumns } =
+  getTableColumns(sequenceEnrollments);
 
-const ErrorSchema = z.object({ error: z.string() });
+// --- Zod Schemas ---
 
 const SequenceStepSchema = z.object({
   order: z.number().int().min(1),
@@ -83,17 +100,61 @@ const SequenceEmailSchema = z.object({
   stepOrder: z.number(),
   templateSlug: z.string(),
   scheduledAt: z.number(),
-  status: z.string(),
+  status: z.string().openapi({
+    description:
+      "`pending`, `queued`, `retrying`, `sent`, `suppressed`, `failed`, `cancelled`, or `unconfirmed`: not certain whether this was sent, so nothing sends it by itself",
+  }),
   sentAt: z.number().nullable(),
   sentEmailId: z.string().nullable(),
 });
+
+const ADMIN_ONLY_ERROR = "Only an admin can change sequences.";
+
+const adminOnlyResponse = {
+  403: {
+    description: "The caller is a member: only an admin changes sequences.",
+    content: { "application/json": { schema: ErrorSchema } },
+  },
+};
+
+const sequenceNotFoundResponse = {
+  404: {
+    description:
+      "No such sequence, one of its templates belongs to an inbox the caller may not use, or its stored steps cannot be read.",
+    content: { "application/json": { schema: ErrorSchema } },
+  },
+};
+
+const stepTemplateResponse = {
+  400: {
+    description:
+      "The body is invalid, or a step names a template that does not exist.",
+    content: { "application/json": { schema: ErrorSchema } },
+  },
+};
+
+/** The first template the steps name that the caller cannot use, or null. */
+async function unusableTemplate(
+  db: Variables["db"],
+  allowed: AllowedInboxes,
+  steps: Array<{ templateSlug: string }>,
+): Promise<string | null> {
+  const slugs = steps.map((step) => step.templateSlug);
+  const templates = await templatesBySlug(db, slugs);
+  const unusable = slugs.find((slug) => {
+    const template = templates.get(slug);
+    return !template || !canUseTemplate(allowed, template);
+  });
+  return unusable ?? null;
+}
 
 // --- LIST sequences ---
 const listRoute = createRoute({
   method: "get",
   path: "/",
   tags: ["Sequences"],
-  description: "List all sequences.",
+  description:
+    "List sequences. A member gets the ones whose templates they may all use.",
   responses: {
     ...json200Response(z.array(SequenceSchema), "List of sequences"),
   },
@@ -102,11 +163,7 @@ const listRoute = createRoute({
 sequencesRouter.openapi(listRoute, async (c) => {
   const db = c.get("db");
   const rows = await db.select().from(sequences).orderBy(sequences.createdAt);
-  const result = rows.map((r) => ({
-    ...r,
-    steps: JSON.parse(r.steps),
-  }));
-  return c.json(result, 200);
+  return c.json(await usableSequences(db, c.get("allowedInboxes")!, rows), 200);
 });
 
 // --- GET single sequence ---
@@ -120,6 +177,7 @@ const getRoute = createRoute({
   },
   responses: {
     ...json200Response(SequenceSchema, "Sequence details"),
+    ...sequenceNotFoundResponse,
   },
 });
 
@@ -132,11 +190,12 @@ sequencesRouter.openapi(getRoute, async (c) => {
     .where(eq(sequences.id, id))
     .limit(1);
 
-  if (rows.length === 0) {
+  const [sequence] = await usableSequences(db, c.get("allowedInboxes")!, rows);
+  if (!sequence) {
     return c.json({ error: "Sequence not found" }, 404);
   }
 
-  return c.json({ ...rows[0], steps: JSON.parse(rows[0].steps) }, 200);
+  return c.json(sequence, 200);
 });
 
 // --- CREATE sequence ---
@@ -144,7 +203,7 @@ const createSequenceRoute = createRoute({
   method: "post",
   path: "/",
   tags: ["Sequences"],
-  description: "Create a new sequence.",
+  description: "Create a new sequence. Admins only.",
   request: {
     body: {
       content: {
@@ -154,27 +213,22 @@ const createSequenceRoute = createRoute({
   },
   responses: {
     ...json201Response(SequenceSchema, "Sequence created"),
+    ...stepTemplateResponse,
+    ...adminOnlyResponse,
   },
 });
 
 sequencesRouter.openapi(createSequenceRoute, async (c) => {
+  const allowed = c.get("allowedInboxes")!;
+  if (!allowed.isAdmin) return c.json({ error: ADMIN_ONLY_ERROR }, 403);
   const db = c.get("db");
   const { name, steps } = c.req.valid("json");
   const now = Math.floor(Date.now() / 1000);
 
   // Validate that all template slugs exist
-  for (const step of steps) {
-    const tmpl = await db
-      .select({ id: emailTemplates.id })
-      .from(emailTemplates)
-      .where(eq(emailTemplates.slug, step.templateSlug))
-      .limit(1);
-    if (tmpl.length === 0) {
-      return c.json(
-        { error: `Template "${step.templateSlug}" not found` },
-        400,
-      );
-    }
+  const unusable = await unusableTemplate(db, allowed, steps);
+  if (unusable !== null) {
+    return c.json({ error: `Template "${unusable}" not found` }, 400);
   }
 
   const id = nanoid();
@@ -195,7 +249,7 @@ const updateRoute = createRoute({
   method: "put",
   path: "/{id}",
   tags: ["Sequences"],
-  description: "Update a sequence.",
+  description: "Update a sequence. Admins only.",
   request: {
     params: z.object({ id: z.string() }),
     body: {
@@ -211,10 +265,15 @@ const updateRoute = createRoute({
   },
   responses: {
     ...json200Response(SequenceSchema, "Sequence updated"),
+    ...stepTemplateResponse,
+    ...adminOnlyResponse,
+    ...sequenceNotFoundResponse,
   },
 });
 
 sequencesRouter.openapi(updateRoute, async (c) => {
+  const allowed = c.get("allowedInboxes")!;
+  if (!allowed.isAdmin) return c.json({ error: ADMIN_ONLY_ERROR }, 403);
   const db = c.get("db");
   const { id } = c.req.valid("param");
   const body = c.req.valid("json");
@@ -226,24 +285,15 @@ sequencesRouter.openapi(updateRoute, async (c) => {
     .where(eq(sequences.id, id))
     .limit(1);
 
-  if (existing.length === 0) {
+  if (existing.length === 0 || !readSequenceSteps(existing[0].steps)) {
     return c.json({ error: "Sequence not found" }, 404);
   }
 
   // Validate template slugs if steps are being updated
   if (body.steps) {
-    for (const step of body.steps) {
-      const tmpl = await db
-        .select({ id: emailTemplates.id })
-        .from(emailTemplates)
-        .where(eq(emailTemplates.slug, step.templateSlug))
-        .limit(1);
-      if (tmpl.length === 0) {
-        return c.json(
-          { error: `Template "${step.templateSlug}" not found` },
-          400,
-        );
-      }
+    const unusable = await unusableTemplate(db, allowed, body.steps);
+    if (unusable !== null) {
+      return c.json({ error: `Template "${unusable}" not found` }, 400);
     }
   }
 
@@ -267,7 +317,8 @@ const deleteRoute = createRoute({
   method: "delete",
   path: "/{id}",
   tags: ["Sequences"],
-  description: "Delete a sequence (only if no active enrollments).",
+  description:
+    "Delete a sequence (only if no active enrollments). Admins only.",
   request: {
     params: z.object({ id: z.string() }),
   },
@@ -277,10 +328,14 @@ const deleteRoute = createRoute({
       description: "Sequence has active enrollments",
       content: { "application/json": { schema: ErrorSchema } },
     },
+    ...adminOnlyResponse,
   },
 });
 
 sequencesRouter.openapi(deleteRoute, async (c) => {
+  if (!c.get("allowedInboxes")!.isAdmin) {
+    return c.json({ error: ADMIN_ONLY_ERROR }, 403);
+  }
   const db = c.get("db");
   const { id } = c.req.valid("param");
 
@@ -333,11 +388,13 @@ const enrollRoute = createRoute({
     ),
     400: {
       description:
-        "Person already in an active sequence, or all steps were skipped",
+        "Person already in an active sequence, all steps were skipped, or the template of a step no longer exists",
       content: { "application/json": { schema: ErrorSchema } },
     },
+    ...inboxForbiddenResponse,
     404: {
-      description: "Sequence or person not found",
+      description:
+        "Person not found, no such sequence, one of its templates belongs to an inbox the caller may not use, or its stored steps cannot be read",
       content: { "application/json": { schema: ErrorSchema } },
     },
   },
@@ -354,6 +411,7 @@ sequencesRouter.openapi(enrollRoute, async (c) => {
     sequenceId: id,
     input,
     allowed: c.get("allowedInboxes")!,
+    enrolledBy: c.get("user").id,
   });
 
   if (!result.ok) {
@@ -378,7 +436,8 @@ const getEnrollmentRoute = createRoute({
   method: "get",
   path: "/people/{personId}/enrollment",
   tags: ["Sequences"],
-  description: "Get active enrollment and scheduled emails for a person.",
+  description:
+    "Get active enrollment and scheduled emails for a person. For an enrollment in a sequence the caller may not see, only what it takes to cancel it: no name, variables or scheduled emails.",
   request: {
     params: z.object({ personId: z.string() }),
   },
@@ -400,7 +459,7 @@ sequencesRouter.openapi(getEnrollmentRoute, async (c) => {
   const allowed = c.get("allowedInboxes")!;
 
   const enrollments = await db
-    .select()
+    .select(enrollmentColumns)
     .from(sequenceEnrollments)
     .where(
       and(
@@ -420,18 +479,19 @@ sequencesRouter.openapi(getEnrollmentRoute, async (c) => {
 
   const enrollment = enrollments[0];
 
-  const emails = await db
-    .select()
-    .from(sequenceEmails)
-    .where(eq(sequenceEmails.enrollmentId, enrollment.id))
-    .orderBy(sequenceEmails.stepOrder);
-
-  // Get sequence name
-  const seqRow = await db
-    .select({ name: sequences.name })
-    .from(sequences)
-    .where(eq(sequences.id, enrollment.sequenceId))
-    .limit(1);
+  const { sequenceName, emails } = (
+    await visibleSchedules(db, allowed, [enrollment])
+  ).get(enrollment.id)!;
+  if (sequenceName === null) {
+    return c.json(
+      {
+        enrollment: { ...enrollment, variables: {} },
+        scheduledEmails: [],
+        sequenceName: null,
+      },
+      200,
+    );
+  }
 
   return c.json(
     {
@@ -440,7 +500,7 @@ sequencesRouter.openapi(getEnrollmentRoute, async (c) => {
         variables: JSON.parse(enrollment.variables),
       },
       scheduledEmails: emails,
-      sequenceName: seqRow[0]?.name ?? null,
+      sequenceName,
     },
     200,
   );
@@ -460,6 +520,15 @@ const cancelEnrollmentRoute = createRoute({
       z.object({ success: z.boolean() }),
       "Enrollment cancelled",
     ),
+    400: {
+      description: "Enrollment is not active",
+      content: { "application/json": { schema: ErrorSchema } },
+    },
+    404: {
+      description:
+        "No such enrollment, or it sends from an inbox the caller may not use",
+      content: { "application/json": { schema: ErrorSchema } },
+    },
   },
 });
 
@@ -474,7 +543,10 @@ sequencesRouter.openapi(cancelEnrollmentRoute, async (c) => {
     .where(eq(sequenceEnrollments.id, enrollmentId))
     .limit(1);
 
-  if (rows.length === 0) {
+  if (
+    rows.length === 0 ||
+    !isInboxAllowed(c.get("allowedInboxes")!, rows[0].fromAddress)
+  ) {
     return c.json({ error: "Enrollment not found" }, 404);
   }
 
@@ -482,10 +554,20 @@ sequencesRouter.openapi(cancelEnrollmentRoute, async (c) => {
     return c.json({ error: "Enrollment is not active" }, 400);
   }
 
-  await db
+  // The last step may complete it, or a reply cancel it, since the read above.
+  const cancelled = await db
     .update(sequenceEnrollments)
     .set({ status: "cancelled", cancelledAt: now })
-    .where(eq(sequenceEnrollments.id, enrollmentId));
+    .where(
+      and(
+        eq(sequenceEnrollments.id, enrollmentId),
+        eq(sequenceEnrollments.status, "active"),
+      ),
+    )
+    .returning({ id: sequenceEnrollments.id });
+  if (cancelled.length === 0) {
+    return c.json({ error: "Enrollment is not active" }, 400);
+  }
 
   await db
     .update(sequenceEmails)
@@ -511,7 +593,8 @@ const listEnrollmentsRoute = createRoute({
   method: "get",
   path: "/{id}/enrollments",
   tags: ["Sequences"],
-  description: "List all enrollments for a sequence.",
+  description:
+    "List the enrollments of a sequence that send from the caller's inboxes. One with a scheduled step on a template the caller may not use comes without variables and with 0 steps.",
   request: {
     params: z.object({ id: z.string() }),
   },
@@ -523,10 +606,14 @@ const listEnrollmentsRoute = createRoute({
           personName: z.string().nullable(),
           totalSteps: z.number(),
           sentSteps: z.number(),
+          unconfirmedSteps: z.number().openapi({
+            description: "Steps of which it is not certain that they were sent",
+          }),
         }),
       ),
       "Enrollment list",
     ),
+    ...sequenceNotFoundResponse,
   },
 });
 
@@ -535,8 +622,17 @@ sequencesRouter.openapi(listEnrollmentsRoute, async (c) => {
   const { id } = c.req.valid("param");
   const allowed = c.get("allowedInboxes")!;
 
+  const [sequence] = await usableSequences(
+    db,
+    allowed,
+    await db.select().from(sequences).where(eq(sequences.id, id)),
+  );
+  if (!sequence) {
+    return c.json({ error: "Sequence not found" }, 404);
+  }
+
   const enrollments = await db
-    .select()
+    .select(enrollmentColumns)
     .from(sequenceEnrollments)
     .where(
       and(
@@ -546,6 +642,7 @@ sequencesRouter.openapi(listEnrollmentsRoute, async (c) => {
     )
     .orderBy(sequenceEnrollments.enrolledAt);
 
+  const schedules = await visibleSchedules(db, allowed, enrollments);
   const result = [];
   for (const enrollment of enrollments) {
     // Get person info
@@ -555,24 +652,21 @@ sequencesRouter.openapi(listEnrollmentsRoute, async (c) => {
       .where(eq(people.id, enrollment.personId))
       .limit(1);
 
-    // Get email counts
-    const emailRows = await db
-      .select({ status: sequenceEmails.status })
-      .from(sequenceEmails)
-      .where(eq(sequenceEmails.enrollmentId, enrollment.id));
+    const { sequenceName, emails } = schedules.get(enrollment.id)!;
 
     result.push({
       ...enrollment,
-      variables: JSON.parse(enrollment.variables),
+      variables: sequenceName === null ? {} : JSON.parse(enrollment.variables),
       personEmail: personRow[0]?.email ?? "unknown",
       personName: personRow[0]?.name ?? null,
-      totalSteps: emailRows.length,
+      totalSteps: emails.length,
       // 'suppressed' is a completed-but-not-delivered terminal state —
       // count it toward sentSteps so completed-via-suppression enrollments
       // show full progress in the UI.
-      sentSteps: emailRows.filter(
+      sentSteps: emails.filter(
         (e) => e.status === "sent" || e.status === "suppressed",
       ).length,
+      unconfirmedSteps: emails.filter((e) => e.status === "unconfirmed").length,
     });
   }
 

@@ -30,6 +30,7 @@ import {
   type RuleWarning,
 } from "@/lib/api";
 import { showToast } from "@/lib/toast";
+import LoadError from "@/components/LoadError";
 import {
   Dialog,
   DialogContent,
@@ -37,6 +38,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
 
 const CONDITION_FIELDS: Array<{
   value: RuleCondition["field"];
@@ -62,6 +64,16 @@ const ACTION_TYPES: Array<{ value: RuleAction["type"]; label: string }> = [
   { value: "ai_file", label: "Let the AI file into folders" },
   { value: "reject", label: "Reject the message" },
 ];
+
+/** Actions that name a folder, a user or a sender of one inbox. */
+function needsInbox(type: RuleAction["type"]): boolean {
+  return (
+    type === "move_to_folder" ||
+    type === "assign" ||
+    type === "auto_reply" ||
+    type === "ai_file"
+  );
+}
 
 const OPERATORS: Record<RuleCondition["field"], string[]> = {
   from_address: ["equals", "contains", "ends_with"],
@@ -171,7 +183,8 @@ function emptyDraft(position: number): AutomationRuleInput {
     name: "",
     inbox: null,
     conditions: [],
-    actions: [{ type: "archive" }],
+    // None is chosen for you: an action that nobody picked acts on real mail.
+    actions: [],
     position,
     stopProcessing: false,
     enabled: true,
@@ -215,6 +228,9 @@ export default function AutomationsPage() {
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [mailboxes, setMailboxes] = useState<Mailbox[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  // Bumped by "Try again".
+  const [attempt, setAttempt] = useState(0);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [actionWarnings, setActionWarnings] = useState<RuleWarning[]>([]);
@@ -227,6 +243,8 @@ export default function AutomationsPage() {
 
   useEffect(() => {
     let cancelled = false;
+    setLoading(true);
+    setLoadFailed(false);
     Promise.all([fetchRules(), fetchAdminInboxes(), fetchAdminUsers()])
       .then(([nextRules, nextInboxes, nextUsers]) => {
         if (cancelled) return;
@@ -234,14 +252,8 @@ export default function AutomationsPage() {
         setInboxes(nextInboxes);
         setUsers(nextUsers);
       })
-      .catch((error) => {
-        if (!cancelled) {
-          showToast({
-            kind: "error",
-            message: "Couldn’t load automations",
-            description: error instanceof Error ? error.message : undefined,
-          });
-        }
+      .catch(() => {
+        if (!cancelled) setLoadFailed(true);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -249,7 +261,7 @@ export default function AutomationsPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [attempt]);
 
   useEffect(() => {
     if (!dialogOpen || !draft.inbox) {
@@ -293,7 +305,7 @@ export default function AutomationsPage() {
   // The Inboxes page's "Create the junk rule": a prefilled, inbox-scoped rule.
   const [searchParams, setSearchParams] = useSearchParams();
   useEffect(() => {
-    if (loading || searchParams.get("prefill") !== "junk") return;
+    if (loading || loadFailed || searchParams.get("prefill") !== "junk") return;
     const inbox = searchParams.get("inbox");
     setSearchParams({}, { replace: true });
     if (!inbox) return;
@@ -306,7 +318,7 @@ export default function AutomationsPage() {
       actions: [{ type: "mark_spam" }],
     }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, searchParams]);
+  }, [loading, loadFailed, searchParams]);
 
   function openEdit(rule: AutomationRule) {
     setEditingId(rule.id);
@@ -359,14 +371,7 @@ export default function AutomationsPage() {
       inbox,
       actions:
         inbox === null
-          ? current.actions.map((action) =>
-              action.type === "move_to_folder" ||
-              action.type === "assign" ||
-              action.type === "auto_reply" ||
-              action.type === "ai_file"
-                ? ({ type: "archive" } as const)
-                : action,
-            )
+          ? current.actions.filter((action) => !needsInbox(action.type))
           : current.actions,
     }));
     setActionWarnings([]);
@@ -374,9 +379,21 @@ export default function AutomationsPage() {
   }
 
   async function saveRule() {
+    if (draft.actions.length === 0) {
+      setServerError("Choose at least one action.");
+      return;
+    }
     const reasonProblem = rejectReasonProblem(draft.actions);
     if (reasonProblem) {
       setServerError(reasonProblem);
+      return;
+    }
+    if (
+      draft.conditions.length === 0 &&
+      !window.confirm(
+        "This rule has no condition, so it acts on every new message in its scope. Save it?",
+      )
+    ) {
       return;
     }
     setSaving(true);
@@ -501,6 +518,21 @@ export default function AutomationsPage() {
     }
   }
 
+  // Without an action yet: one row that asks for it.
+  const actionRows = draft.actions.length > 0 ? draft.actions : [null];
+  const actionOptions = ACTION_TYPES.map((type) => (
+    <option
+      key={type.value}
+      value={type.value}
+      disabled={
+        (!draft.inbox && needsInbox(type.value)) ||
+        (type.value === "reject" && draft.actions.length > 1)
+      }
+    >
+      {type.label}
+    </option>
+  ));
+
   return (
     <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-8 md:px-6">
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
@@ -515,20 +547,26 @@ export default function AutomationsPage() {
             Route new messages with ordered rules.
           </p>
         </div>
-        <button
+        <Button
           type="button"
           data-testid="automation-new"
           onClick={openCreate}
-          className="inline-flex items-center gap-1.5 rounded-[6px] bg-text-primary px-3 py-2 text-sm font-medium text-background"
+          // Its place in the order and its choices come from the load.
+          disabled={loadFailed}
         >
           <Plus className="h-4 w-4" />
           New automation
-        </button>
+        </Button>
       </div>
 
       <div className="overflow-hidden rounded-[8px] bg-card ring-1 ring-border">
         {loading ? (
           <p className="p-6 text-sm text-text-tertiary">Loading automations…</p>
+        ) : loadFailed ? (
+          <LoadError
+            message="The automations could not be loaded."
+            onRetry={() => setAttempt((n) => n + 1)}
+          />
         ) : rules.length === 0 ? (
           <p className="p-6 text-sm text-text-tertiary">
             No automations yet. Create one to route inbound mail.
@@ -544,7 +582,7 @@ export default function AutomationsPage() {
               >
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium text-text-primary">
+                    <span className="min-w-0 wrap-anywhere font-medium text-text-primary">
                       {rule.name}
                     </span>
                     <span className="rounded bg-bg-muted px-1.5 py-0.5 text-[10px] text-text-secondary">
@@ -553,7 +591,7 @@ export default function AutomationsPage() {
                     {rule.warnings.length > 0 && (
                       <span
                         data-testid="automation-warning-badge"
-                        className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700"
+                        className="pt-chip warn"
                       >
                         {rule.warnings.length}{" "}
                         {rule.warnings.length === 1 ? "warning" : "warnings"}
@@ -593,7 +631,7 @@ export default function AutomationsPage() {
                     className={
                       "rounded-full px-2 py-1 text-[11px] font-medium " +
                       (rule.enabled
-                        ? "bg-emerald-500/15 text-emerald-700"
+                        ? "bg-success-subtle text-success"
                         : "bg-bg-muted text-text-tertiary")
                     }
                   >
@@ -631,7 +669,7 @@ export default function AutomationsPage() {
                     type="button"
                     aria-label={"Delete " + rule.name}
                     onClick={() => void removeRule(rule)}
-                    className="rounded p-1.5 text-text-secondary hover:bg-bg-muted hover:text-red-600"
+                    className="rounded p-1.5 text-text-secondary hover:bg-bg-muted hover:text-destructive"
                   >
                     <Trash2 className="h-4 w-4" />
                   </button>
@@ -643,7 +681,7 @@ export default function AutomationsPage() {
       </div>
 
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto">
+        <DialogContent className="max-w-3xl">
           <DialogHeader>
             <DialogTitle>
               {editingId ? "Edit automation" : "New automation"}
@@ -720,7 +758,7 @@ export default function AutomationsPage() {
               {draft.conditions.length === 0 && (
                 <div
                   role="status"
-                  className="mb-3 rounded-[6px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800"
+                  className="mb-3 rounded-[6px] border border-warning-border bg-warning-bg px-3 py-2 text-xs text-warning-text"
                 >
                   This rule matches every message in its scope
                 </div>
@@ -896,7 +934,7 @@ export default function AutomationsPage() {
                           ),
                         }))
                       }
-                      className="rounded p-1.5 text-text-tertiary hover:bg-bg-muted hover:text-red-600"
+                      className="rounded p-1.5 text-text-tertiary hover:bg-bg-muted hover:text-destructive"
                     >
                       <Trash2 className="h-4 w-4" />
                     </button>
@@ -920,6 +958,7 @@ export default function AutomationsPage() {
                   // A reject rule has nothing else to run: the message is
                   // never stored.
                   disabled={
+                    draft.actions.length === 0 ||
                     draft.actions.length >= 5 ||
                     draft.actions.some((action) => action.type === "reject")
                   }
@@ -949,42 +988,35 @@ export default function AutomationsPage() {
               )}
 
               <div className="space-y-2">
-                {draft.actions.map((action, index) => (
+                {actionRows.map((action, index) => (
                   <div
                     key={index}
                     className="grid gap-2 rounded-[6px] border border-border bg-bg-subtle p-2 md:grid-cols-[1.1fr_1.7fr_auto]"
                   >
                     <select
                       aria-label={"Action " + String(index + 1) + " type"}
-                      value={action.type}
-                      onChange={(event) =>
-                        updateAction(index, () =>
-                          actionFor(
-                            event.target.value as RuleAction["type"],
-                            mailboxes,
-                            scopedUsers,
-                          ),
-                        )
-                      }
+                      value={action?.type ?? ""}
+                      onChange={(event) => {
+                        const chosen = actionFor(
+                          event.target.value as RuleAction["type"],
+                          mailboxes,
+                          scopedUsers,
+                        );
+                        if (action) updateAction(index, () => chosen);
+                        else
+                          setDraft((current) => ({
+                            ...current,
+                            actions: [chosen],
+                          }));
+                      }}
                       className="rounded-[6px] border border-border bg-card px-2 py-1.5 text-xs text-text-primary"
                     >
-                      {ACTION_TYPES.map((type) => (
-                        <option
-                          key={type.value}
-                          value={type.value}
-                          disabled={
-                            (!draft.inbox &&
-                              (type.value === "move_to_folder" ||
-                                type.value === "assign" ||
-                                type.value === "auto_reply" ||
-                                type.value === "ai_file")) ||
-                            (type.value === "reject" &&
-                              draft.actions.length > 1)
-                          }
-                        >
-                          {type.label}
+                      {!action && (
+                        <option value="" disabled>
+                          Choose an action
                         </option>
-                      ))}
+                      )}
+                      {actionOptions}
                     </select>
 
                     <div>
@@ -993,12 +1025,12 @@ export default function AutomationsPage() {
                         .map((warning) => (
                           <p
                             key={warning.code}
-                            className="mb-2 text-[11px] font-medium text-amber-700"
+                            className="mb-2 text-[11px] font-medium text-warning-text"
                           >
                             {warningMessage(warning)}
                           </p>
                         ))}
-                      {action.type === "move_to_folder" && (
+                      {action?.type === "move_to_folder" && (
                         <select
                           aria-label={"Action " + String(index + 1) + " folder"}
                           value={action.mailboxId}
@@ -1024,7 +1056,7 @@ export default function AutomationsPage() {
                           ))}
                         </select>
                       )}
-                      {action.type === "snooze" && (
+                      {action?.type === "snooze" && (
                         <input
                           aria-label={"Action " + String(index + 1) + " hours"}
                           type="number"
@@ -1044,7 +1076,7 @@ export default function AutomationsPage() {
                           className="w-full rounded-[6px] border border-border bg-card px-2 py-1.5 text-xs text-text-primary"
                         />
                       )}
-                      {action.type === "assign" && (
+                      {action?.type === "assign" && (
                         <select
                           aria-label={"Action " + String(index + 1) + " user"}
                           value={action.userId}
@@ -1070,7 +1102,7 @@ export default function AutomationsPage() {
                           ))}
                         </select>
                       )}
-                      {action.type === "auto_reply" && (
+                      {action?.type === "auto_reply" && (
                         <div className="space-y-2">
                           <input
                             aria-label={
@@ -1122,7 +1154,7 @@ export default function AutomationsPage() {
                           </p>
                         </div>
                       )}
-                      {action.type === "ai_file" && (
+                      {action?.type === "ai_file" && (
                         <div className="space-y-2">
                           <label className="flex items-center gap-2 text-xs text-text-secondary">
                             <input
@@ -1159,7 +1191,7 @@ export default function AutomationsPage() {
                           </p>
                         </div>
                       )}
-                      {action.type === "reject" && (
+                      {action?.type === "reject" && (
                         <div className="space-y-2">
                           <input
                             aria-label={
@@ -1187,14 +1219,14 @@ export default function AutomationsPage() {
                             !REJECT_REASON_PATTERN.test(action.reason) && (
                               <p
                                 role="alert"
-                                className="text-[11px] leading-4 text-red-600"
+                                className="text-[11px] leading-4 text-destructive"
                               >
                                 Use plain letters, digits and punctuation only.
                               </p>
                             )}
                           <p
                             id={"reject-warning-" + String(index)}
-                            className="text-[11px] leading-4 text-amber-700"
+                            className="text-[11px] leading-4 text-warning-text"
                           >
                             The sender&apos;s server is told the message was
                             refused. Nothing is stored. This must be the
@@ -1202,8 +1234,8 @@ export default function AutomationsPage() {
                           </p>
                         </div>
                       )}
-                      {(action.type === "archive" ||
-                        action.type === "mark_spam") && (
+                      {(action?.type === "archive" ||
+                        action?.type === "mark_spam") && (
                         <span className="inline-flex h-8 items-center text-xs text-text-tertiary">
                           No additional settings
                         </span>
@@ -1223,7 +1255,7 @@ export default function AutomationsPage() {
                         }));
                         setActionWarnings([]);
                       }}
-                      className="rounded p-1.5 text-text-tertiary hover:bg-bg-muted hover:text-red-600 disabled:opacity-30"
+                      className="rounded p-1.5 text-text-tertiary hover:bg-bg-muted hover:text-destructive disabled:opacity-30"
                     >
                       <Trash2 className="h-4 w-4" />
                     </button>
@@ -1292,7 +1324,7 @@ export default function AutomationsPage() {
             {serverError && (
               <p
                 role="alert"
-                className="rounded-[6px] border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-700"
+                className="rounded-[6px] border border-destructive/30 bg-destructive-subtle px-3 py-2 text-sm text-destructive"
               >
                 {serverError}
               </p>
@@ -1302,20 +1334,19 @@ export default function AutomationsPage() {
               <button
                 type="button"
                 onClick={() => setDialogOpen(false)}
-                className="rounded-[6px] border border-border px-3 py-2 text-sm text-text-secondary hover:bg-bg-muted"
+                className="pointer-coarse:min-h-11 rounded-[6px] border border-border px-3 py-2 text-sm text-text-secondary hover:bg-bg-muted"
               >
                 Cancel
               </button>
-              <button
+              <Button
                 type="button"
                 data-testid="automation-save"
                 disabled={saving}
                 onClick={() => void saveRule()}
-                className="inline-flex items-center gap-1.5 rounded-[6px] bg-text-primary px-3 py-2 text-sm font-medium text-background disabled:opacity-50"
               >
                 {saving && <Loader2 className="h-4 w-4 animate-spin" />}
                 Save automation
-              </button>
+              </Button>
             </div>
           </div>
         </DialogContent>

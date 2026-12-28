@@ -22,6 +22,8 @@ import {
   ReplyAll,
   Trash2,
 } from "lucide-react";
+import OlderMessages from "@/components/OlderMessages";
+import type { OlderState } from "@/hooks/useTimeline";
 import ImageAttachments, {
   splitAttachments,
 } from "@/components/ImageAttachments";
@@ -31,6 +33,8 @@ import InjectionChip from "@/components/InjectionChip";
 import CaseLabel from "@/components/cases/CaseLabel";
 import { deleteEmail, type Email, type GroupedItem } from "@/lib/api";
 import { sanitizeEmailHtml } from "@/lib/sanitize-html";
+import MailHtml from "@/components/MailHtml";
+import { PRINT_BOX, printMail } from "@/lib/mail-box";
 import {
   copyMessageLink,
   messageDomId,
@@ -118,17 +122,18 @@ function escapeHtml(s: string): string {
 
 /** Print one message (Outlook's ⋯ > Print): a clean page with the header. */
 function printEmail(email: Email, party: (a: string | null) => Party) {
-  const w = window.open("", "_blank", "width=820,height=900");
-  if (!w) return;
   const from = party(email.fromAddress);
   const to = email.type === "sent" ? email.toAddress : email.recipient;
   const body = email.bodyHtml
-    ? sanitizeEmailHtml(email.bodyHtml)
+    ? PRINT_BOX
     : `<pre style="white-space:pre-wrap;font:inherit">${escapeHtml(email.bodyText ?? "")}</pre>`;
-  w.document.write(
-    `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(
-      email.subject ?? "Message",
-    )}</title><style>body{font:14px/1.5 "Segoe UI",system-ui,sans-serif;color:#242424;margin:32px}h1{font-size:20px;margin:0 0 12px}table{border-collapse:collapse;margin-bottom:16px}td{padding:2px 12px 2px 0;vertical-align:top}td:first-child{color:#616161}hr{border:0;border-top:1px solid #e0e0e0;margin:16px 0}img{max-width:100%}</style></head><body><h1>${escapeHtml(
+  printMail({
+    title: escapeHtml(email.subject ?? "Message"),
+    pageStyle:
+      'body{font:14px/1.5 "Segoe UI",system-ui,sans-serif;color:#242424;margin:32px}',
+    textStyle:
+      "h1{font-size:20px;margin:0 0 12px}table{border-collapse:collapse;margin-bottom:16px}td{padding:2px 12px 2px 0;vertical-align:top}td:first-child{color:#616161}hr{border:0;border-top:1px solid #e0e0e0;margin:16px 0}img{max-width:100%}",
+    page: `<h1>${escapeHtml(
       email.subject ?? "(No subject)",
     )}</h1><table><tr><td>From</td><td>${escapeHtml(`${from.name} <${from.email}>`)}</td></tr><tr><td>Sent</td><td>${escapeHtml(
       formatFullDate(email.timestamp),
@@ -136,11 +141,9 @@ function printEmail(email: Email, party: (a: string | null) => Party) {
       email.cc?.length
         ? `<tr><td>Cc</td><td>${escapeHtml(email.cc.map((c) => c.email).join("; "))}</td></tr>`
         : ""
-    }</table><hr>${body}</body></html>`,
-  );
-  w.document.close();
-  w.focus();
-  window.setTimeout(() => w.print(), 300);
+    }</table><hr>${body}`,
+    messages: email.bodyHtml ? [email.bodyHtml] : [],
+  });
 }
 
 /** "View message source": the stored headers and HTML, as text. */
@@ -161,7 +164,7 @@ function SourceDialog({
         email.replyTo ? `Reply-To: ${email.replyTo}` : null,
         `Subject: ${email.subject ?? ""}`,
         `Date: ${new Date(email.timestamp * 1000).toUTCString()}`,
-        `X-Saasmail-Id: ${email.id}`,
+        `X-Postyard-Id: ${email.id}`,
         email.status ? `X-Delivery-Status: ${email.status}` : null,
         "",
         email.bodyHtml ?? email.bodyText ?? "",
@@ -583,12 +586,10 @@ function MessageCard({
 
       <div className="ol-msg-body">
         {email.bodyHtml ? (
-          <div
+          <MailHtml
+            look="outlook"
             className="ol-mail-html"
-            // Sanitized via sanitizeEmailHtml (DOMPurify).
-            dangerouslySetInnerHTML={{
-              __html: sanitizeEmailHtml(email.bodyHtml),
-            }}
+            html={email.bodyHtml}
           />
         ) : (
           <p className="whitespace-pre-wrap break-words text-[14px] leading-relaxed text-text-primary">
@@ -613,9 +614,13 @@ export default function Conversation({
   loading,
   error,
   reload,
+  hasOlder,
+  olderState,
+  onLoadOlder,
   conversationView,
   onCompose,
   onBlock,
+  canBlock,
   variant = "pane",
   replyState,
   setReplyState,
@@ -626,9 +631,13 @@ export default function Conversation({
   loading: boolean;
   error: string | null;
   reload: () => void;
+  hasOlder: boolean;
+  olderState: OlderState;
+  onLoadOlder: () => void;
   conversationView: boolean;
   onCompose: (prefill: ComposePrefill) => void;
   onBlock: () => void;
+  canBlock: boolean;
   variant?: "pane" | "mobile";
   replyState: ReplyState | null;
   setReplyState: (s: ReplyState | null) => void;
@@ -642,6 +651,7 @@ export default function Conversation({
   const navigate = useNavigate();
   const isPopout = new URLSearchParams(location.search).get("popout") === "1";
   const initFor = useRef<string | null>(null);
+  const scrolledTo = useRef<string | null>(null);
   const key = `${item.type}:${item.id}`;
 
   // Newest and unread messages start expanded.
@@ -655,12 +665,24 @@ export default function Conversation({
     if (target) s.add(target);
     setExpanded(s);
     setShowAll(false);
-    if (target)
+  }, [emails, key, location.hash]);
+
+  // Scroll to a linked message, once: it may be on an older page, which
+  // comes in after the first.
+  useEffect(() => {
+    const target = readMessageHash(location.hash);
+    if (!target || scrolledTo.current === `${key}#${target}`) return;
+    if (!emails.some((e) => e.id === target)) return;
+    scrolledTo.current = `${key}#${target}`;
+    if (emails[0].id !== target) setShowAll(true);
+    // Two frames: the first lets React put the message in the page.
+    requestAnimationFrame(() =>
       requestAnimationFrame(() =>
         document
           .getElementById(messageDomId(target))
           ?.scrollIntoView({ block: "start" }),
-      );
+      ),
+    );
   }, [emails, key, location.hash]);
 
   useEffect(() => {
@@ -811,7 +833,7 @@ export default function Conversation({
           onForward={() => forward(m)}
           onDelete={() => void removeMessage(m)}
           onBlock={onBlock}
-          canBlock={item.type === "person" && m.type === "received"}
+          canBlock={canBlock && item.type === "person" && m.type === "received"}
           onSource={() => setSourceEmail(m)}
           onRawSource={() => setRawEmail(m)}
           onPrint={() => printEmail(m, party)}
@@ -836,6 +858,13 @@ export default function Conversation({
           Show {hidden} more {hidden === 1 ? "message" : "messages"} in this
           conversation
         </button>
+      )}
+      {hasOlder && hidden === 0 && (
+        <OlderMessages
+          state={olderState}
+          onLoad={onLoadOlder}
+          buttonClassName="ol-btn-outline"
+        />
       )}
       {emails.length === 0 && !loading && (
         <p className="p-8 text-center text-[14px] text-text-secondary">

@@ -7,6 +7,7 @@ import {
   updateAdminSettings,
   type AdminSettings,
 } from "@/lib/api";
+import { Button } from "@/components/ui/button";
 
 /** "14:02" today, "Oct 3, 14:02" another day. */
 export function formatPausedSince(since: number, now = new Date()): string {
@@ -80,14 +81,9 @@ export default function SendingPausedBanner() {
           {error}
         </span>
       )}
-      <button
-        type="button"
-        onClick={resume}
-        disabled={busy}
-        className="rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background hover:bg-text-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
-      >
+      <Button type="button" onClick={resume} disabled={busy} size="sm">
         {busy ? "Resuming…" : "Resume"}
-      </button>
+      </Button>
     </div>
   );
 }

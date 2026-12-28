@@ -4,9 +4,13 @@ import Rail from "./Rail";
 import TopBand from "./TopBand";
 import CommandPalette from "./CommandPalette";
 import ShortcutsSheet from "./ShortcutsSheet";
+import SkipLink from "./SkipLink";
+import LiveRegion from "./LiveRegion";
 import { shellStore } from "./shellStore";
 import { MAIL_VIEWS, mailViewHref } from "./nav";
-import { goChord, shouldIgnoreKey } from "@/lib/shortcuts";
+import { useSingleLetterShortcuts } from "@/lib/default-layout-settings";
+import { useMediaQuery } from "@/lib/use-media-query";
+import { goChord, isSingleKey, shouldIgnoreKey } from "@/lib/shortcuts";
 
 /** Second key of a "g" chord → mail view id. */
 const GO_TO: Record<string, string> = {
@@ -18,20 +22,6 @@ const GO_TO: Record<string, string> = {
   a: "archive",
   q: "sequenced",
 };
-
-function useMediaQuery(q: string): boolean {
-  const [m, setM] = useState(() =>
-    typeof window === "undefined" ? false : window.matchMedia(q).matches,
-  );
-  useEffect(() => {
-    const mq = window.matchMedia(q);
-    const on = () => setM(mq.matches);
-    on();
-    mq.addEventListener("change", on);
-    return () => mq.removeEventListener("change", on);
-  }, [q]);
-  return m;
-}
 
 /**
  * The default theme's frame: navy chrome (rail + top band) around one
@@ -48,15 +38,17 @@ export default function PortalShell({
   const drawer = useMediaQuery("(max-width: 900px)");
   const [navOpen, setNavOpen] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
-  const { pathname } = useLocation();
+  const { pathname, key: locationKey } = useLocation();
   const navigate = useNavigate();
   const onComposeRef = useRef(onCompose);
   onComposeRef.current = onCompose;
 
   useEffect(() => {
     if (scroller.current) scroller.current.scrollTop = 0;
-    setNavOpen(false);
   }, [pathname]);
+
+  // The key changes on every navigation, also to the page that is open.
+  useEffect(() => setNavOpen(false), [locationKey]);
 
   useEffect(() => {
     if (!navOpen) return;
@@ -77,12 +69,14 @@ export default function PortalShell({
     return () => document.removeEventListener("keydown", onKey);
   }, []);
 
+  const singleLetters = useSingleLetterShortcuts();
   // App-wide single keys: "?" shortcuts, "c" compose, "/" search, and
   // "g" then a letter to jump to a mail view. The inbox adds its own
   // (j/k, e, s…) in InboxPage.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (shouldIgnoreKey(e)) return;
+      if (isSingleKey(e) && !singleLetters.current) return;
       const s = shellStore.get();
       if (s.cmdk || s.keys) return;
       if (goChord.pending()) {
@@ -95,6 +89,8 @@ export default function PortalShell({
         return;
       }
       if (e.key === "?") {
+        // /mail has keys of its own, and its own list of them.
+        if (pathname === "/mail" || pathname.startsWith("/mail/")) return;
         e.preventDefault();
         shellStore.set({ keys: true });
       } else if (e.key === "g") {
@@ -115,20 +111,20 @@ export default function PortalShell({
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [navigate]);
+  }, [navigate, singleLetters, pathname]);
 
   return (
     <div className={`pt-app${drawer && navOpen ? " nav-open" : ""}`}>
-      <a
-        href="#pt-main"
-        className="sr-only focus:not-sr-only focus:absolute focus:left-3 focus:top-3 focus:z-[70] focus:rounded-md focus:bg-card focus:px-3 focus:py-2 focus:text-text-primary"
-      >
-        Skip to content
-      </a>
+      <SkipLink />
+      <LiveRegion />
       <div className="pt-scrim" onClick={() => setNavOpen(false)} />
       <Rail drawer={drawer} />
       <div className="pt-col">
-        <TopBand onMenu={() => setNavOpen(true)} onCompose={onCompose} />
+        <TopBand
+          navOpen={drawer && navOpen}
+          onMenu={() => setNavOpen(true)}
+          onCompose={onCompose}
+        />
         <main id="pt-main" className="pt-paper" tabIndex={-1}>
           <div className="pt-scroll" ref={scroller}>
             {children}

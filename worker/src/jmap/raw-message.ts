@@ -154,7 +154,7 @@ function leafHeaders(leaf: ContentLeaf): string[] {
 
 function renderPart(part: ContentPart, state: RenderState): string {
   if (isMultipart(part)) {
-    const boundary = `=_saasmail_${state.contentId}_${state.multiparts}`;
+    const boundary = `=_postyard_${state.contentId}_${state.multiparts}`;
     state.multiparts += 1;
     const lines = [`Content-Type: ${part.type}; boundary="${boundary}"`, ""];
     for (const sub of part.subParts) {

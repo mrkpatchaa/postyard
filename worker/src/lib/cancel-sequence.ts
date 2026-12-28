@@ -1,12 +1,42 @@
-import { eq, and, inArray, sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
-import { sequenceEmails } from "../db/sequence-emails.schema";
 import { batchSql } from "./cases/batch";
 import { inboxFilter, type AllowedInboxes } from "./inbox-permissions";
 
 /**
- * Cancel all active sequence enrollments for a given person.
+ * Ends the active enrollments of the people in `personIds` (a subquery) and
+ * their steps not yet taken, in one transaction. A step that waits for a
+ * retry is ended by the outbox (`settleStoppedSequenceMail`).
+ */
+async function cancelActive(
+  db: DrizzleD1Database<any>,
+  personIds: SQL,
+  allowed?: AllowedInboxes,
+): Promise<number> {
+  const now = Math.floor(Date.now() / 1000);
+  const scope = allowed
+    ? inboxFilter(allowed, sequenceEnrollments.fromAddress)
+    : undefined;
+  const active = sql`${sequenceEnrollments.status} = 'active'
+    AND ${sequenceEnrollments.personId} IN (${personIds})
+    ${scope ? sql`AND ${scope}` : sql``}`;
+  // The mail first: the second statement changes what the first one selects.
+  const [, enrollments] = await batchSql(db, [
+    sql`UPDATE sequence_emails SET status = 'cancelled'
+        WHERE status IN ('pending', 'queued')
+          AND enrollment_id IN (SELECT id FROM sequence_enrollments WHERE ${active})`,
+    sql`UPDATE sequence_enrollments
+        SET status = 'cancelled', cancelled_at = ${now}
+        WHERE ${active}`,
+  ]);
+  return enrollments!.meta.changes;
+}
+
+/**
+ * Cancel all active sequence enrollments for a given person, and for every
+ * other contact with the same address in other capitals: older contacts were
+ * stored as they were typed.
  * Called when any email exchange occurs (inbound or outbound).
  *
  * Agent callers pass `allowed` so a permission change made while an approval
@@ -18,45 +48,33 @@ export async function cancelSequencesForPerson(
   personId: string,
   allowed?: AllowedInboxes,
 ): Promise<number> {
-  const now = Math.floor(Date.now() / 1000);
-  const activeEnrollments = await db
-    .select({ id: sequenceEnrollments.id })
-    .from(sequenceEnrollments)
-    .where(
-      and(
-        eq(sequenceEnrollments.personId, personId),
-        eq(sequenceEnrollments.status, "active"),
-        allowed
-          ? inboxFilter(allowed, sequenceEnrollments.fromAddress)
-          : undefined,
-      ),
-    );
-  if (activeEnrollments.length === 0) return 0;
+  return cancelActive(
+    db,
+    sql`SELECT ${personId} UNION ${sameAddressAs(sql`${personId}`)}`,
+    allowed,
+  );
+}
 
-  const enrollmentIds = activeEnrollments.map((e) => e.id);
-  for (const enrollmentId of enrollmentIds) {
-    await db
-      .update(sequenceEnrollments)
-      .set({ status: "cancelled", cancelledAt: now })
-      .where(eq(sequenceEnrollments.id, enrollmentId));
-  }
-  for (const enrollmentId of enrollmentIds) {
-    await db
-      .update(sequenceEmails)
-      .set({ status: "cancelled" })
-      .where(
-        and(
-          eq(sequenceEmails.enrollmentId, enrollmentId),
-          inArray(sequenceEmails.status, ["pending", "queued"]),
-        ),
-      );
-  }
-  return enrollmentIds.length;
+/** The same, for mail to an address that may have no contact of its own. */
+export async function cancelSequencesForAddress(
+  db: DrizzleD1Database<any>,
+  email: string,
+): Promise<number> {
+  return cancelActive(
+    db,
+    sql`SELECT id FROM people WHERE lower(email) = ${email.trim().toLowerCase()}`,
+  );
+}
+
+/** The contacts that share the address of a person. */
+function sameAddressAs(personId: SQL): SQL {
+  return sql`SELECT o.id FROM people p JOIN people o ON lower(o.email) = lower(p.email) WHERE p.id = ${personId}`;
 }
 
 /**
  * A stored received message stops its sender's sequences: the enrollments
- * that were running when it was received, and their mail not yet sent.
+ * that were running when it was received, of any contact with that address,
+ * and their mail not yet sent.
  * An enrollment that began after the message is left alone, so mail
  * brought in later (an import, a mailbox's history) only counts as the
  * reply it was. Mail to a test inbox stops nothing. One batch, and safe to
@@ -69,10 +87,11 @@ export async function cancelSequencesForReceivedEmail(
   const now = Math.floor(Date.now() / 1000);
   // The enrollments the message answers. Read by both statements, so the
   // mail goes first: the second one changes what this selects.
+  const sender = sql`(SELECT person_id FROM emails WHERE id = ${emailId})`;
   const answered = sql`(
     SELECT se.id FROM sequence_enrollments se
-    JOIN emails e ON e.person_id = se.person_id
-    WHERE e.id = ${emailId}
+    JOIN emails e ON e.id = ${emailId}
+    WHERE se.person_id IN (SELECT ${sender} UNION ${sameAddressAs(sender)})
       AND se.status = 'active'
       AND se.enrolled_at <= e.received_at
       AND NOT EXISTS (

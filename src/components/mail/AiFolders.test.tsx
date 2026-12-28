@@ -90,7 +90,6 @@ describe("folder chips", () => {
       "Bugs",
       "Leads",
     ]);
-    expect(chips[0].className).toContain("text-teal-700");
     expect(screen.getByText("+1").getAttribute("title")).toBe("Legal");
   });
 

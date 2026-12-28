@@ -29,6 +29,8 @@ interface ThreadInboxSectionProps {
   onReply: (emailId: string) => void;
   onDelete: (emailId: string) => void;
   onReassign?: (email: Email) => void;
+  /** Shown above the oldest message (the button for older ones). */
+  older?: React.ReactNode;
 }
 
 export default function ThreadInboxSection({
@@ -43,6 +45,7 @@ export default function ThreadInboxSection({
   onReply,
   onDelete,
   onReassign,
+  older,
 }: ThreadInboxSectionProps) {
   // Within a group, emails arrive newest-first. Show the latest expanded (HTML)
   // and collapse older messages behind a toggle.
@@ -73,6 +76,8 @@ export default function ThreadInboxSection({
             </button>
           </div>
         )}
+        {/* While the loaded ones are folded away, the button above comes first. */}
+        {(isOlderExpanded || olderChronological.length === 0) && older}
         {isOlderExpanded &&
           olderChronological.map((email, idx) => {
             const prev = olderChronological[idx - 1];

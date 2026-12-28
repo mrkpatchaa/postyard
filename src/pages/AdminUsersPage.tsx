@@ -12,6 +12,7 @@ import {
   Users,
 } from "lucide-react";
 import { useSession } from "@/lib/auth-client";
+import { useBranding } from "@/lib/branding";
 import {
   fetchUsers,
   fetchInvites,
@@ -35,7 +36,10 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import PageHeader, { PageContainer } from "@/components/PageHeader";
+import LoadError from "@/components/LoadError";
 import { SectionHeader } from "@/components/PageForm";
+import { failureMessage } from "@/lib/error-message";
+import { showToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { avatarColor, initials } from "@/lib/avatar";
 import { Button } from "@/components/ui/button";
@@ -57,9 +61,12 @@ function relativeTime(ts: number): string {
   return diff < 0 ? `${days}d ago` : `in ${days}d`;
 }
 
-type InviteStatus = "pending" | "used" | "expired";
+// "spent": used up with no account to show for it. Creating one broke halfway,
+// or the account it made was deleted.
+type InviteStatus = "pending" | "accepted" | "spent" | "expired";
 function inviteStatus(invite: Invite): InviteStatus {
-  if (invite.usedBy) return "used";
+  if (invite.usedBy) return "accepted";
+  if (invite.usedAt) return "spent";
   if (invite.expiresAt * 1000 < Date.now()) return "expired";
   return "pending";
 }
@@ -68,16 +75,22 @@ const INVITE_STATUS_META: Record<
   InviteStatus,
   { label: string; chip: string }
 > = {
-  pending: { label: "Pending", chip: "ok" },
-  used: { label: "Accepted", chip: "accent" },
+  pending: { label: "Pending", chip: "warn" },
+  accepted: { label: "Accepted", chip: "ok" },
+  spent: { label: "Used", chip: "" },
   expired: { label: "Expired", chip: "" },
 };
 
 export default function AdminUsersPage() {
   const { data: session } = useSession();
+  const { brandName } = useBranding();
   const [users, setUsers] = useState<User[]>([]);
   const [invites, setInvites] = useState<Invite[]>([]);
   const [loading, setLoading] = useState(true);
+  // Whether `users` and `invites` are an answer: empty may be a failed load.
+  const [loaded, setLoaded] = useState(false);
+  // The last reload failed: the rows on screen may be old.
+  const [loadFailed, setLoadFailed] = useState(false);
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
   // `?invite=1` (the command palette's "Invite a teammate") opens the
   // invite dialog, on arrival or while already on this page. The param is
@@ -101,6 +114,7 @@ export default function AdminUsersPage() {
   const [inviteExpiry, setInviteExpiry] = useState("7");
   const [generatedLink, setGeneratedLink] = useState("");
   const [inviteLoading, setInviteLoading] = useState(false);
+  const [inviteError, setInviteError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   async function loadData() {
@@ -109,8 +123,10 @@ export default function AdminUsersPage() {
       const [u, i] = await Promise.all([fetchUsers(), fetchInvites()]);
       setUsers(u);
       setInvites(i);
+      setLoaded(true);
+      setLoadFailed(false);
     } catch {
-      // ignore
+      setLoadFailed(true);
     } finally {
       setLoading(false);
     }
@@ -124,8 +140,10 @@ export default function AdminUsersPage() {
     return <Navigate to="/" replace />;
   }
 
-  async function handleCreateInvite() {
+  async function handleCreateInvite(e: React.FormEvent) {
+    e.preventDefault();
     setInviteLoading(true);
+    setInviteError(null);
     try {
       const invite = await createInvite({
         role: inviteRole,
@@ -135,8 +153,13 @@ export default function AdminUsersPage() {
       setGeneratedLink(`${window.location.origin}/invite/${invite.token}`);
       setCopied(false);
       await loadData();
-    } catch {
-      // ignore
+    } catch (err) {
+      setInviteError(
+        failureMessage(
+          err,
+          "The invitation could not be created. Check the address and try again.",
+        ),
+      );
     } finally {
       setInviteLoading(false);
     }
@@ -147,21 +170,35 @@ export default function AdminUsersPage() {
     setCopied(true);
   }
 
-  async function handleRoleChange(userId: string, role: "admin" | "member") {
-    await updateUserRole(userId, role);
+  /** Runs a change, then loads the lists again; says why when it fails. */
+  async function change(request: () => Promise<unknown>, failure: string) {
+    try {
+      await request();
+    } catch (err) {
+      showToast({ kind: "error", message: failureMessage(err, failure) });
+      return;
+    }
     await loadData();
+  }
+
+  async function handleRoleChange(userId: string, role: "admin" | "member") {
+    await change(
+      () => updateUserRole(userId, role),
+      "The role could not be changed.",
+    );
   }
 
   async function handleDelete(userId: string) {
     if (!confirm("Delete this user? This can't be undone.")) return;
-    await deleteUser(userId);
-    await loadData();
+    await change(() => deleteUser(userId), "The user could not be deleted.");
   }
 
   async function handleRevoke(inviteId: string) {
     if (!confirm("Revoke this invitation? This cannot be undone.")) return;
-    await revokeInvite(inviteId);
-    await loadData();
+    await change(
+      () => revokeInvite(inviteId),
+      "The invitation could not be revoked.",
+    );
   }
 
   return (
@@ -176,6 +213,7 @@ export default function AdminUsersPage() {
               setInviteDialogOpen(open);
               if (!open) {
                 setGeneratedLink("");
+                setInviteError(null);
                 setInviteEmail("");
                 setInviteRole("member");
                 setInviteExpiry("7");
@@ -195,7 +233,7 @@ export default function AdminUsersPage() {
                 </DialogTitle>
               </DialogHeader>
               {!generatedLink ? (
-                <div className="space-y-4">
+                <form onSubmit={handleCreateInvite} className="space-y-4">
                   <div className="space-y-1.5">
                     <span className="block text-[13px] font-medium text-text-primary">
                       Role
@@ -237,6 +275,9 @@ export default function AdminUsersPage() {
                       Lock the invite to one address, or leave blank for any
                       teammate to accept.
                     </p>
+                    <p className="text-xs text-text-tertiary">
+                      We don't send this link. Copy it and share it yourself.
+                    </p>
                   </div>
 
                   <div className="space-y-1.5">
@@ -257,15 +298,21 @@ export default function AdminUsersPage() {
                     />
                   </div>
 
+                  {inviteError && (
+                    <p role="alert" className="text-[13px] text-destructive">
+                      {inviteError}
+                    </p>
+                  )}
+
                   <Button
-                    onClick={handleCreateInvite}
+                    type="submit"
                     disabled={inviteLoading}
                     size="lg"
                     className="w-full"
                   >
                     {inviteLoading ? "Creating…" : "Create invite"}
                   </Button>
-                </div>
+                </form>
               ) : (
                 <div className="space-y-3">
                   <p className="text-[13px] text-text-secondary">
@@ -291,13 +338,22 @@ export default function AdminUsersPage() {
       />
 
       <div className="max-w-4xl space-y-5">
+        {loaded && loadFailed && (
+          <LoadError
+            message="The users and invitations could not be loaded again."
+            onRetry={loadData}
+            inline
+            className="pt-card"
+          />
+        )}
+
         {/* --- Members --- */}
         <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-card">
           <div className="border-b border-border px-5 py-4">
             <SectionHeader
               icon={Users}
-              title={`Members (${users.length})`}
-              subtitle="Everyone with a login on this Postyard instance."
+              title={loaded ? `Members (${users.length})` : "Members"}
+              subtitle={`Everyone with a login on ${brandName}.`}
             />
           </div>
 
@@ -313,6 +369,11 @@ export default function AdminUsersPage() {
                 </div>
               ))}
             </div>
+          ) : !loaded ? (
+            <LoadError
+              message="The users could not be loaded."
+              onRetry={loadData}
+            />
           ) : users.length === 0 ? (
             <EmptyState
               icon={Users}
@@ -409,12 +470,21 @@ export default function AdminUsersPage() {
           <div className="border-b border-border px-5 py-4">
             <SectionHeader
               icon={Mail}
-              title={`Invitations (${invites.length})`}
+              title={loaded ? `Invitations (${invites.length})` : "Invitations"}
               subtitle="Outstanding and historical invites."
             />
           </div>
 
-          {invites.length === 0 ? (
+          {loading && !loaded ? (
+            <div className="px-5 py-4" aria-busy="true">
+              <span className="pt-skel h-4 w-1/2" />
+            </div>
+          ) : !loaded ? (
+            <LoadError
+              message="The invitations could not be loaded."
+              onRetry={loadData}
+            />
+          ) : invites.length === 0 ? (
             <EmptyState
               icon={UserPlus}
               title="No invitations yet"
@@ -446,9 +516,11 @@ export default function AdminUsersPage() {
                         {invite.role} ·{" "}
                         {status === "expired"
                           ? `expired ${formatDate(invite.expiresAt)}`
-                          : status === "used"
+                          : status === "accepted"
                             ? `accepted ${invite.usedAt ? formatDate(invite.usedAt) : ""}`
-                            : `expires ${relativeTime(invite.expiresAt)}`}
+                            : status === "spent"
+                              ? "no account"
+                              : `expires ${relativeTime(invite.expiresAt)}`}
                       </p>
                     </div>
                     {status === "pending" && (

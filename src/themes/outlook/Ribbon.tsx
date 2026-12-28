@@ -53,6 +53,7 @@ import {
 } from "./Conversation";
 import { useMailUi } from "./actions";
 import { itemKey } from "@/hooks/useMailList";
+import { canArchiveRow, SENT_ONLY_HINT } from "@/lib/archive-rows";
 import { FILTER_LABELS, type ListFilter } from "./lib";
 import { FlagGlyph } from "./ui";
 
@@ -112,11 +113,13 @@ function RBtn({
 function RMenuBtn({
   icon,
   label,
+  title = label,
   disabled,
   children,
 }: {
   icon: ReactNode;
   label: string;
+  title?: string;
   disabled?: boolean;
   children: ReactNode;
 }) {
@@ -127,7 +130,7 @@ function RMenuBtn({
           type="button"
           className="ol-rbtn"
           disabled={disabled}
-          title={label}
+          title={title}
         >
           <span className="ol-rbtn-icon" aria-hidden>
             {icon}
@@ -170,6 +173,9 @@ export default function Ribbon({
   const anyUnread = t.some((i) => i.unreadCount > 0);
   const personTarget = t.length === 1 && t[0].type === "person" ? t[0] : null;
   const inTrash = mail.folder === "deleted";
+  // Archive and snooze: off without a row, or with only sent mail.
+  const archiveOff = !t.some(canArchiveRow);
+  const offTitle = !none && archiveOff ? SENT_ONLY_HINT : undefined;
 
   const readingPaneMenu = (
     <MenuRadioGroup
@@ -292,14 +298,16 @@ export default function Ribbon({
               compact
               icon={<Archive size={18} />}
               label="Archive"
-              disabled={none}
+              title={offTitle}
+              disabled={archiveOff}
               onClick={() => mail.ops.archive(t)}
             />
           ),
           menu: (
             <MenuItem
               icon={<Archive size={16} />}
-              disabled={none}
+              title={offTitle}
+              disabled={archiveOff}
               onSelect={() => mail.ops.archive(t)}
             >
               Archive
@@ -330,27 +338,35 @@ export default function Ribbon({
           } as RibbonItem,
         ]
       : []),
-    {
-      id: "report",
-      width: 120,
-      node: (
-        <RBtn
-          icon={<Ban size={18} />}
-          label="Block sender"
-          disabled={!personTarget}
-          onClick={() => personTarget && void mail.ops.block(personTarget)}
-        />
-      ),
-      menu: (
-        <MenuItem
-          icon={<Ban size={16} />}
-          disabled={!personTarget}
-          onSelect={() => personTarget && void mail.ops.block(personTarget)}
-        >
-          Block sender
-        </MenuItem>
-      ),
-    },
+    ...(mail.canBlock
+      ? [
+          {
+            id: "report",
+            width: 120,
+            node: (
+              <RBtn
+                icon={<Ban size={18} />}
+                label="Block sender"
+                disabled={!personTarget}
+                onClick={() =>
+                  personTarget && void mail.ops.block(personTarget)
+                }
+              />
+            ),
+            menu: (
+              <MenuItem
+                icon={<Ban size={16} />}
+                disabled={!personTarget}
+                onSelect={() =>
+                  personTarget && void mail.ops.block(personTarget)
+                }
+              >
+                Block sender
+              </MenuItem>
+            ),
+          } as RibbonItem,
+        ]
+      : []),
     {
       id: "sweep",
       width: 74,
@@ -388,6 +404,8 @@ export default function Ribbon({
           </MenuItem>
           <MenuItem
             icon={<Archive size={16} />}
+            title={offTitle}
+            disabled={archiveOff}
             onSelect={() => mail.ops.archive(t)}
           >
             Archive
@@ -417,7 +435,8 @@ export default function Ribbon({
             </MenuItem>
             <MenuItem
               icon={<Archive size={16} />}
-              disabled={none}
+              title={offTitle}
+              disabled={archiveOff}
               onSelect={() => mail.ops.archive(t)}
             >
               Archive
@@ -586,7 +605,12 @@ export default function Ribbon({
       id: "snooze",
       width: 90,
       node: (
-        <RMenuBtn icon={<Clock size={18} />} label="Snooze" disabled={none}>
+        <RMenuBtn
+          icon={<Clock size={18} />}
+          label="Snooze"
+          title={offTitle}
+          disabled={archiveOff}
+        >
           <SnoozeMenuItems
             onPick={(u) => mail.ops.snooze(t, u)}
             onCustom={onSnoozeCustom}
@@ -595,7 +619,9 @@ export default function Ribbon({
       ),
       menu: (
         <MenuSub>
-          <MenuSubTrigger icon={<Clock size={16} />}>Snooze</MenuSubTrigger>
+          <MenuSubTrigger icon={<Clock size={16} />} disabled={archiveOff}>
+            Snooze
+          </MenuSubTrigger>
           <MenuSubContent>
             <SnoozeMenuItems
               onPick={(u) => mail.ops.snooze(t, u)}

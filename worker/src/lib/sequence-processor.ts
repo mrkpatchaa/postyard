@@ -1,25 +1,34 @@
-import { threadKeyForNewMessage } from "./messages/thread-key";
-import { eq, and, inArray, lte } from "drizzle-orm";
-import { nanoid } from "nanoid";
+import { eq, and, between, inArray, isNotNull, lte, or } from "drizzle-orm";
+import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { createEmailSender, type EmailSender } from "./email-sender";
 import { isDemoMode } from "./is-dev";
 import { createDb } from "../db/client";
+import { users } from "../db/auth.schema";
 import { sequenceEmails } from "../db/sequence-emails.schema";
 import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
 import { emailTemplates } from "../db/email-templates.schema";
 import { people } from "../db/people.schema";
-import { sentEmails } from "../db/sent-emails.schema";
-import { outboxEmails } from "../db/outbox-emails.schema";
 import {
   interpolate,
   TemplateParseError,
   type TemplateVariables,
 } from "./interpolate";
-import { formatFromAddress } from "./format-from-address";
-import { deliveredMessageId, generateMessageId } from "./message-id";
-import { sendViaOutbox } from "./outbox";
+import { attemptOutboxRow } from "./outbox";
+import { claimSequenceStep, WAITING_STEP } from "./sequence-delivery";
+import {
+  isQueuedByOlderVersion,
+  recordOlderStep,
+  settleUnrecorded,
+} from "./sequence-older-steps";
 import { completeEnrollmentIfDone } from "./enrollment-completion";
 import { queryBudgetLeft } from "./query-budget";
+import { AUDIT_ACTIONS } from "./audit/events";
+import { recordAudit } from "./audit/record";
+import {
+  resolveAllowedInboxes,
+  type AllowedInboxes,
+} from "./inbox-permissions";
+import { canUseTemplate, type TemplateOwner } from "./template-access";
 
 export interface SequenceEmailMessage {
   sequenceEmailId: string;
@@ -30,10 +39,14 @@ const DISPATCH_LIMIT = 1100;
 /**
  * Emails marked by one statement and pushed by one queue call. D1 (100
  * parameters) and a queue batch (100 messages) would allow more, but a crash
- * between the mark and the push strands the whole chunk in `queued`, as it
- * stranded one email when they were pushed one by one: so keep it small.
+ * between the mark and the push leaves the whole chunk `queued` until a later
+ * run: so keep it small.
  */
 const DISPATCH_CHUNK = 25;
+
+/** A step still `queued` this long after its time is pushed again. */
+const REQUEUE_AFTER = 3600;
+const REQUEUE_BEFORE = 24 * 3600;
 
 /**
  * Cron handler: find due pending emails, those due longest first, and push
@@ -49,14 +62,28 @@ export async function handleScheduled(env: CloudflareBindings): Promise<void> {
   const db = createDb(env);
   const now = Math.floor(Date.now() / 1000);
 
-  // Find pending emails that are due
+  // Pending emails that are due, and those a crash or a lost message left
+  // `queued`. Pushing one that is only slow again is harmless: a step is
+  // claimed once. One that is more than a day late is not sent by itself, nor
+  // is one an older version queued (no `queued_at`), which claimed nothing.
   const dueEmails = await db
     .select({ id: sequenceEmails.id })
     .from(sequenceEmails)
     .where(
-      and(
-        eq(sequenceEmails.status, "pending"),
-        lte(sequenceEmails.scheduledAt, now),
+      or(
+        and(
+          eq(sequenceEmails.status, "pending"),
+          lte(sequenceEmails.scheduledAt, now),
+        ),
+        and(
+          eq(sequenceEmails.status, "queued"),
+          isNotNull(sequenceEmails.queuedAt),
+          between(
+            sequenceEmails.scheduledAt,
+            now - REQUEUE_BEFORE,
+            now - REQUEUE_AFTER,
+          ),
+        ),
       ),
     )
     .orderBy(sequenceEmails.scheduledAt)
@@ -64,7 +91,7 @@ export async function handleScheduled(env: CloudflareBindings): Promise<void> {
 
   if (dueEmails.length === 0) return;
 
-  // Mark as queued first (prevents re-pickup on crash), then push to queue.
+  // Mark as queued first, then push to queue.
   let queued = 0;
   for (let start = 0; start < dueEmails.length; start += DISPATCH_CHUNK) {
     // One query to mark a chunk, and one to give it back if the push fails.
@@ -72,14 +99,14 @@ export async function handleScheduled(env: CloudflareBindings): Promise<void> {
     const ids = dueEmails
       .slice(start, start + DISPATCH_CHUNK)
       .map((email) => email.id);
-    // Only those still pending: one cancelled since the read stays cancelled.
+    // Only those still waiting: one cancelled since the read stays cancelled.
     const marked = await db
       .update(sequenceEmails)
-      .set({ status: "queued" })
+      .set({ status: "queued", queuedAt: now })
       .where(
         and(
           inArray(sequenceEmails.id, ids),
-          eq(sequenceEmails.status, "pending"),
+          inArray(sequenceEmails.status, WAITING_STEP),
         ),
       )
       .returning({ id: sequenceEmails.id });
@@ -93,10 +120,9 @@ export async function handleScheduled(env: CloudflareBindings): Promise<void> {
         }),
       );
     } catch (err) {
-      // Nobody else looks at a queued email, so a whole chunk would be lost.
-      // Only those this call marked: another run may have queued the others.
-      // If some messages did go out, the consumer drops them (the email is
-      // not queued) and the next run queues it again.
+      // Due again at the next run, instead of an hour later. Only those this
+      // call marked: another run may have queued the others. If some messages
+      // did go out, the first delivery claims the step.
       await db
         .update(sequenceEmails)
         .set({ status: "pending" })
@@ -130,17 +156,57 @@ export async function handleScheduled(env: CloudflareBindings): Promise<void> {
  * `enrollPersonInSequence` refuses to enroll anyone who already has an active
  * enrollment, that contact can never be enrolled in any sequence again. A
  * failed final step should end the drip, not wedge the person.
+ *
+ * False when another delivery took the step meanwhile: it is left as it is.
  */
 async function failStep(
   db: ReturnType<typeof drizzle>,
   sequenceEmailId: string,
   enrollmentId: string,
-): Promise<void> {
-  await db
+): Promise<boolean> {
+  const failed = await db
     .update(sequenceEmails)
     .set({ status: "failed" })
-    .where(eq(sequenceEmails.id, sequenceEmailId));
+    .where(
+      and(
+        eq(sequenceEmails.id, sequenceEmailId),
+        inArray(sequenceEmails.status, WAITING_STEP),
+      ),
+    )
+    .returning({ id: sequenceEmails.id });
   await completeEnrollmentIfDone(db, enrollmentId);
+  return failed.length > 0;
+}
+
+/**
+ * Why a step may not send the template its slug names now, or null. The slug
+ * of a deleted template can be given to a new one, which goes out only if the
+ * person who enrolled may use it. A template that is still the one of the
+ * enrollment goes out, also after it moved to another inbox
+ * (docs/templates.md), and so does every step from before migration 0105.
+ */
+async function templateRefusal(
+  db: DrizzleD1Database<any>,
+  enrollment: { enrolledBy: string | null },
+  step: { templateSlug: string; templateId: string | null },
+  template: TemplateOwner | undefined,
+): Promise<string | null> {
+  if (!template) return `its template "${step.templateSlug}" no longer exists`;
+  if (step.templateId === null || step.templateId === template.id) return null;
+
+  const [enroller] = enrollment.enrolledBy
+    ? await db
+        .select({ id: users.id, role: users.role })
+        .from(users)
+        .where(eq(users.id, enrollment.enrolledBy))
+        .limit(1)
+    : [];
+  const allowed: AllowedInboxes = enroller
+    ? await resolveAllowedInboxes(db, enroller)
+    : { isAdmin: false, inboxes: [] };
+  return canUseTemplate(allowed, template)
+    ? null
+    : `the name "${step.templateSlug}" now belongs to another template, which the person who enrolled the contact may not use`;
 }
 
 export async function processSequenceEmail(
@@ -148,10 +214,10 @@ export async function processSequenceEmail(
   sender: EmailSender,
   env: CloudflareBindings,
   sequenceEmailId: string,
+  /** How often the queue delivered this message, this time included. */
+  delivery = 1,
 ): Promise<void> {
-  const now = Math.floor(Date.now() / 1000);
-
-  // Fetch the outbox row
+  // Fetch the step
   const emailRows = await db
     .select()
     .from(sequenceEmails)
@@ -161,8 +227,8 @@ export async function processSequenceEmail(
   if (emailRows.length === 0) return;
   const seqEmail = emailRows[0];
 
-  // Bail if not queued (already cancelled or sent)
-  if (seqEmail.status !== "queued") return;
+  // Bail if already taken, cancelled or sent
+  if (!WAITING_STEP.includes(seqEmail.status)) return;
 
   // Fetch enrollment — bail if not active
   const enrollmentRows = await db
@@ -184,54 +250,20 @@ export async function processSequenceEmail(
     await db
       .update(sequenceEmails)
       .set({ status: "cancelled" })
-      .where(eq(sequenceEmails.id, sequenceEmailId));
+      .where(
+        and(
+          eq(sequenceEmails.id, sequenceEmailId),
+          inArray(sequenceEmails.status, WAITING_STEP),
+        ),
+      );
     return;
   }
 
-  // Crash-redelivery guard: if the queue message is redelivered after a crash
-  // mid-bookkeeping (e.g. the sentEmails insert threw), an outbox row may already
-  // exist for this step even though the step status is still "queued". Sending again
-  // would insert a second outbox row and generate a duplicate email. Instead, repair:
-  // insert the missing sentEmails row (no-op if it already exists) and flip the step
-  // to "retrying" so the outbox owns the retry from here.
-  const existingOutboxRows = await db
-    .select()
-    .from(outboxEmails)
-    .where(eq(outboxEmails.sequenceEmailId, sequenceEmailId))
-    .limit(1);
-  if (existingOutboxRows.length > 0) {
-    const outboxRow = existingOutboxRows[0];
-    const repairNow = Math.floor(Date.now() / 1000);
-    const repairMessageId: string | null = outboxRow.headers
-      ? (JSON.parse(outboxRow.headers)["Message-ID"] ?? null)
-      : null;
-    await db
-      .insert(sentEmails)
-      .values({
-        id: outboxRow.sentEmailId,
-        personId: enrollment.personId,
-        fromAddress,
-        toAddress: outboxRow.toAddress,
-        subject: outboxRow.subject,
-        bodyHtml: outboxRow.bodyHtml ?? null,
-        bodyText: outboxRow.bodyText ?? null,
-        messageId: repairMessageId,
-        // Each sequence step is its own thread in a headers-mode inbox.
-        threadKey: await threadKeyForNewMessage(db, {
-          inbox: fromAddress,
-          messageId: repairMessageId,
-        }),
-        status: "retrying" as const,
-        sequenceId: enrollment.sequenceId,
-        sequenceEnrollmentId: enrollment.id,
-        sentAt: repairNow,
-        createdAt: repairNow,
-      })
-      .onConflictDoNothing();
-    await db
-      .update(sequenceEmails)
-      .set({ status: "retrying" })
-      .where(eq(sequenceEmails.id, sequenceEmailId));
+  if (await recordOlderStep(db, seqEmail, enrollment)) return;
+  // An older version queued a step once, so its first delivery was not tried
+  // before. A later one may have gone out.
+  if (delivery > 1 && isQueuedByOlderVersion(seqEmail)) {
+    await settleUnrecorded(db, seqEmail, enrollment);
     return;
   }
 
@@ -242,12 +274,24 @@ export async function processSequenceEmail(
     .where(eq(emailTemplates.slug, seqEmail.templateSlug))
     .limit(1);
 
-  if (templateRows.length === 0) {
-    await failStep(db, sequenceEmailId, enrollment.id);
+  const template = templateRows[0];
+  const refusal = await templateRefusal(db, enrollment, seqEmail, template);
+  if (refusal) {
+    if (!(await failStep(db, sequenceEmailId, enrollment.id))) return;
+    await recordAudit(db, {
+      action: AUDIT_ACTIONS.sequenceStepFailed,
+      targetType: "sequence",
+      targetId: enrollment.sequenceId,
+      inbox: fromAddress,
+      summary: `Step ${seqEmail.stepOrder} of an enrollment was not sent: ${refusal}`,
+      details: {
+        enrollmentId: enrollment.id,
+        personId: enrollment.personId,
+        template: seqEmail.templateSlug,
+      },
+    });
     return;
   }
-
-  const template = templateRows[0];
 
   // Fetch person for auto-variables
   const personRows = await db
@@ -302,88 +346,14 @@ export async function processSequenceEmail(
     throw err;
   }
 
-  const messageId = generateMessageId(fromAddress);
-  const formattedFrom = await formatFromAddress(db, fromAddress);
-  const sentId = nanoid();
-  const { outcome, send: sendResult } = await sendViaOutbox({
-    db,
-    env,
-    sender,
-    sentEmailId: sentId,
+  const outboxId = await claimSequenceStep(db, {
     sequenceEmailId,
     fromAddress,
-    from: formattedFrom,
     to: person.email,
     subject: renderedSubject,
     html: renderedHtml,
-    headers: { "Message-ID": messageId },
   });
-
-  if (outcome === "suppressed") {
-    // Recipient is on the suppression list — skip transport, mark suppressed,
-    // do NOT retry. Suppression is a final state. sentAt's semantic is "time
-    // the transport was called" — no transport call happened, so it stays null.
-    console.log(
-      "[sequence] recipient suppressed",
-      JSON.stringify({
-        sequenceEmailId,
-        from: fromAddress,
-        suppressed: sendResult.suppressed,
-      }),
-    );
-    await db
-      .update(sequenceEmails)
-      .set({ status: "suppressed" })
-      .where(eq(sequenceEmails.id, sequenceEmailId));
-  } else {
-    const result = sendResult.result!;
-
-    // Store sent email record. The helper may have mutated the body to
-    // interpolate {{unsubscribe_url}} or auto-append a footer — record
-    // exactly what was on the wire, not the pre-helper template render.
-    const storedMessageId = deliveredMessageId(messageId, result);
-    await db.insert(sentEmails).values({
-      id: sentId,
-      personId: person.id,
-      fromAddress,
-      toAddress: person.email,
-      subject: renderedSubject,
-      bodyHtml: sendResult.renderedHtml ?? renderedHtml,
-      bodyText: sendResult.renderedText ?? null,
-      messageId: storedMessageId,
-      threadKey: await threadKeyForNewMessage(db, {
-        inbox: fromAddress,
-        messageId: storedMessageId,
-      }),
-      resendId: result.id,
-      status: outcome,
-      sequenceId: enrollment.sequenceId,
-      sequenceEnrollmentId: enrollment.id,
-      sentAt: now,
-      createdAt: now,
-    });
-
-    if (outcome === "retrying") {
-      // The outbox owns the retry from here; the queue message is ACKed.
-      await db
-        .update(sequenceEmails)
-        .set({ status: "retrying" })
-        .where(eq(sequenceEmails.id, sequenceEmailId));
-      return;
-    }
-
-    if (outcome === "failed") {
-      await db
-        .update(sequenceEmails)
-        .set({ status: "failed" })
-        .where(eq(sequenceEmails.id, sequenceEmailId));
-    } else {
-      await db
-        .update(sequenceEmails)
-        .set({ status: "sent", sentAt: now, sentEmailId: sentId })
-        .where(eq(sequenceEmails.id, sequenceEmailId));
-    }
-  }
-
-  await completeEnrollmentIfDone(db, enrollment.id);
+  // Another delivery of this step got there first, or it was cancelled.
+  if (!outboxId) return;
+  await attemptOutboxRow(db, env, sender, outboxId);
 }

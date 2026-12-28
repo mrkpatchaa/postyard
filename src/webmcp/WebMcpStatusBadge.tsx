@@ -1,21 +1,17 @@
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import { Bot } from "lucide-react";
-import { getModelContext } from "./runtime";
+import { registeredToolCount, subscribeToolCount } from "./runtime";
 
 /**
- * Small header indicator. Shows whether the WebMCP tool surface is active in
- * this browser (native API present or polyfill loaded). Purely informational.
+ * Small header indicator. Shows how many WebMCP tools are registered in this
+ * page now, and nothing when there are none. Purely informational.
  */
-export function WebMcpStatusBadge({ toolCount }: { toolCount: number }) {
-  const [active, setActive] = useState(false);
-  useEffect(() => {
-    let alive = true;
-    getModelContext().then((mc) => alive && setActive(!!mc));
-    return () => {
-      alive = false;
-    };
-  }, []);
-  if (!active) return null;
+export function WebMcpStatusBadge() {
+  const toolCount = useSyncExternalStore(
+    subscribeToolCount,
+    registeredToolCount,
+  );
+  if (toolCount === 0) return null;
   return (
     <span
       className="hidden h-6 items-center gap-1.5 rounded-full border border-chrome-line px-2 text-[11px] font-medium text-chrome-dim md:inline-flex"

@@ -11,6 +11,7 @@ import {
   type SendUsage,
 } from "@/lib/api";
 import { formatPausedSince } from "@/components/SendingPausedBanner";
+import { Button } from "@/components/ui/button";
 
 const CHANNELS: { channel: SendChannel; label: string; hint: string }[] = [
   { channel: "web", label: "Web app", hint: "Composer, replies, chat" },
@@ -169,18 +170,19 @@ export default function SendingSettings() {
               </p>
             )}
           </div>
-          <button
+          <Button
             type="button"
             onClick={togglePause}
             disabled={!settings || busy !== null}
-            className="shrink-0 rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background hover:bg-text-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
+            size="sm"
+            className="shrink-0"
           >
             {busy === "pause"
               ? "Saving…"
               : settings?.outboundPaused
                 ? "Resume sending"
                 : "Pause sending"}
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -229,14 +231,14 @@ export default function SendingSettings() {
           </div>
         )}
         <div className="mt-4">
-          <button
+          <Button
             type="button"
             onClick={saveLimits}
             disabled={!drafts || busy !== null}
-            className="rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background hover:bg-text-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
+            size="sm"
           >
             {busy === "limits" ? "Saving…" : "Save limits"}
-          </button>
+          </Button>
         </div>
 
         {usage && (
@@ -289,14 +291,14 @@ export default function SendingSettings() {
       </div>
 
       {error && (
-        <p className="text-xs text-red-600" role="alert">
+        <p className="text-xs text-destructive" role="alert">
           {error}
         </p>
       )}
       {success && (
         <p
           role="status"
-          className="text-xs text-emerald-600"
+          className="text-xs text-success"
           data-testid="sending-success"
         >
           {success}

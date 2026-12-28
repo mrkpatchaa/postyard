@@ -1,6 +1,6 @@
 /**
  * Tiny global toast system. Anywhere in the app can call `showToast`;
- * the singleton <Toaster/> mounted in DashboardLayout subscribes to
+ * the singleton <Toaster/> mounted in App subscribes to
  * the same custom event and renders the queue.
  *
  * Custom events keep the wiring zero-dependency — no React context,

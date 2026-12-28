@@ -370,7 +370,7 @@ export default function ConnectedMailboxes({
           </h2>
           <p className="mt-0.5 text-xs text-text-tertiary">
             Mail is pulled from each connected mailbox {SYNC_INTERVAL_LABEL}, so
-            a freshly connected mailbox can look idle for a quarter of an hour.
+            a freshly connected mailbox can look idle for up to an hour.
           </p>
         </div>
         <button
@@ -381,7 +381,7 @@ export default function ConnectedMailboxes({
           onClick={() => handleStartConnect()}
           disabled={connecting}
           data-testid={`${ui.key}-connect-button`}
-          className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-accent px-4 text-sm font-medium text-accent-foreground shadow-card transition-colors hover:bg-accent-hover disabled:opacity-50"
+          className="inline-flex h-9 pointer-coarse:h-11 shrink-0 items-center gap-1.5 rounded-lg bg-accent px-4 text-sm font-medium text-accent-foreground shadow-card transition-colors hover:bg-accent-hover disabled:opacity-50"
         >
           {connecting ? (
             <Loader2 size={14} className="animate-spin" />

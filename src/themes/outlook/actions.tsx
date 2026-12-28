@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { fetchGroupedPeople, type GroupedItem } from "@/lib/api";
+import { archivableRows, canArchiveRow } from "@/lib/archive-rows";
 import { cn } from "@/lib/utils";
 import { senderAddresses, sweepSelection } from "./lib";
 import { SnoozeDialog } from "./Snooze";
@@ -74,8 +75,11 @@ function MoveDialog({
 }) {
   const [q, setQ] = useState("");
   const [active, setActive] = useState(0);
-  const shown = MOVE_TARGETS.filter((t) =>
-    t.label.toLowerCase().includes(q.trim().toLowerCase()),
+  const canArchive = !!items?.some(canArchiveRow);
+  const shown = MOVE_TARGETS.filter(
+    (t) =>
+      t.label.toLowerCase().includes(q.trim().toLowerCase()) &&
+      (canArchive || (t.id !== "archive" && t.id !== "snoozed")),
   );
   useEffect(() => {
     setQ("");
@@ -316,7 +320,10 @@ export function MailUiProvider({
   const [sweepSeed, setSweepSeed] = useState<GroupedItem[] | null>(null);
   const value = useMemo<MailUi>(
     () => ({
-      requestSnooze: (items) => items.length && setSnoozeItems(items),
+      requestSnooze: (rows) => {
+        const items = archivableRows(rows);
+        if (items.length) setSnoozeItems(items);
+      },
       requestMove: (items) => items.length && setMoveItems(items),
       requestSweep: (items) => setSweepSeed(items),
     }),
@@ -339,7 +346,7 @@ export function MailUiProvider({
         onPick={(t) => {
           const items = moveItems ?? [];
           setMoveItems(null);
-          if (t === "snoozed") setSnoozeItems(items);
+          if (t === "snoozed") value.requestSnooze(items);
           else mail.ops.moveTo(items, t);
         }}
       />

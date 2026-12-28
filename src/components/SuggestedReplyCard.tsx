@@ -11,6 +11,7 @@ import {
 } from "@/lib/api";
 import { onSuggestedReplyReady } from "@/lib/suggested-reply-events";
 import { showToast } from "@/lib/toast";
+import { Button } from "@/components/ui/button";
 
 interface SuggestedReplyCardProps {
   emailId: string;
@@ -124,10 +125,10 @@ export default function SuggestedReplyCard({
   return (
     <aside
       data-testid="suggested-reply-card"
-      className="rounded-[8px] border border-violet/20 bg-violet/5 p-3"
+      className="rounded-[8px] border border-accent/20 bg-accent/5 p-3"
     >
       <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-text-primary">
-        <Sparkles size={13} style={{ color: "#7c5cfc" }} aria-hidden />
+        <Sparkles size={13} className="text-accent" aria-hidden />
         Suggested reply
       </div>
       <p
@@ -137,21 +138,21 @@ export default function SuggestedReplyCard({
         {suggestion.bodyText}
       </p>
       <div className="mt-3 flex items-center gap-2">
-        <button
+        <Button
           type="button"
           data-testid="suggested-reply-use"
           disabled={busy}
           onClick={() => void handleUse()}
-          className="rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50"
+          size="sm"
         >
           Use
-        </button>
+        </Button>
         <button
           type="button"
           data-testid="suggested-reply-dismiss"
           disabled={busy}
           onClick={() => void handleDismiss()}
-          className="rounded-[6px] px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-muted disabled:opacity-50"
+          className="pointer-coarse:min-h-11 rounded-[6px] px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-muted disabled:opacity-50"
         >
           Dismiss
         </button>

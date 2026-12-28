@@ -19,6 +19,7 @@ import {
 } from "@/lib/api";
 import { showToast } from "@/lib/toast";
 import type { ComposePrefill } from "@/pages/ComposeModal";
+import { Button } from "@/components/ui/button";
 
 const TERMINAL_TOOL_STATES = new Set([
   "output-available",
@@ -44,6 +45,26 @@ function terminalToolCallIdFromStreamError(
     ),
   );
   return isTerminal ? toolCallId : null;
+}
+
+/**
+ * Whether the agent's last message ends at a batch of actions of which the
+ * server refused to run one (a reason on the denied card). The stored card says
+ * so in every tab and after a reload, when the stream's error is gone.
+ */
+function endsAtRefusedAction(messages: UIMessage[]): boolean {
+  const last = messages[messages.length - 1];
+  if (last?.role !== "assistant") return false;
+  let inBatch = false;
+  for (const part of [...last.parts].reverse()) {
+    if (part.type === "text" || (inBatch && part.type === "step-start")) break;
+    if (!isToolUIPart(part)) continue;
+    inBatch = true;
+    if (part.state === "output-denied" && part.approval.reason?.trim()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 type OpenCompose = (prefill?: ComposePrefill, contextKey?: string) => void;
@@ -271,18 +292,18 @@ function ToolBadge({
           {needsApproval && approvalId && (
             <div className="flex gap-2">
               {!approvalBlocked && (
-                <button
+                <Button
                   type="button"
                   onClick={() => onApproval({ id: approvalId, approved: true })}
-                  className="rounded-[6px] bg-text-primary px-2.5 py-1 font-medium text-bg"
+                  size="sm"
                 >
                   Approve
-                </button>
+                </Button>
               )}
               <button
                 type="button"
                 onClick={() => onApproval({ id: approvalId, approved: false })}
-                className="rounded-[6px] border border-border bg-card px-2.5 py-1 font-medium text-text-primary"
+                className="pointer-coarse:min-h-11 rounded-[6px] border border-border bg-card px-2.5 py-1 font-medium text-text-primary"
               >
                 {approvalBlocked ? "Dismiss" : "Deny"}
               </button>
@@ -391,6 +412,8 @@ export default function AgentChatSession({
     messages,
   );
   const visibleError = terminalToolStreamError ? undefined : error;
+  const canRetry =
+    Boolean(visibleError) || (!busy && endsAtRefusedAction(messages));
 
   useEffect(() => {
     if (terminalToolStreamError) clearError();
@@ -520,7 +543,7 @@ export default function AgentChatSession({
         {visibleError && (
           <div
             data-testid="agent-chat-error"
-            className="rounded-[6px] border border-rose-500/30 bg-rose-500/10 p-2 text-xs text-rose-700"
+            className="rounded-[6px] border border-destructive/30 bg-destructive-subtle p-2 text-xs text-destructive"
           >
             {visibleError.message}
           </div>
@@ -537,11 +560,11 @@ export default function AgentChatSession({
           className="min-h-20 w-full resize-none rounded-[6px] border border-border bg-bg px-3 py-2 text-sm text-text-primary outline-none"
         />
         <div className="mt-2 flex items-center justify-end gap-2">
-          {visibleError && (
+          {canRetry && (
             <button
               type="button"
               onClick={() => void regenerate()}
-              className="inline-flex items-center gap-1 rounded-[6px] border border-border px-2.5 py-1.5 text-xs text-text-primary"
+              className="pointer-coarse:min-h-11 inline-flex items-center gap-1 rounded-[6px] border border-border px-2.5 py-1.5 text-xs text-text-primary"
             >
               <RotateCcw className="h-3 w-3" />
               Retry
@@ -551,19 +574,15 @@ export default function AgentChatSession({
             <button
               type="button"
               onClick={() => void stop()}
-              className="inline-flex items-center gap-1 rounded-[6px] border border-border px-2.5 py-1.5 text-xs text-text-primary"
+              className="pointer-coarse:min-h-11 inline-flex items-center gap-1 rounded-[6px] border border-border px-2.5 py-1.5 text-xs text-text-primary"
             >
               <Square className="h-3 w-3" />
               Stop
             </button>
           )}
-          <button
-            type="submit"
-            disabled={busy || !input.trim()}
-            className="rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-bg disabled:opacity-40"
-          >
+          <Button type="submit" disabled={busy || !input.trim()} size="sm">
             Send
-          </button>
+          </Button>
         </div>
       </form>
     </div>

@@ -1,9 +1,13 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { nanoid } from "nanoid";
 import { asyncJobs } from "../db/async-jobs.schema";
-import { listMembers } from "../db/list-members.schema";
 import { findOrCreateContact } from "./contacts";
+import {
+  activeMemberCount,
+  activeMemberCountSql,
+  MAX_LIST_MEMBERS,
+} from "./list-members";
 import { parseCsv, readCsvHeader } from "./parse-csv";
 
 export interface ListImportMessage {
@@ -97,6 +101,35 @@ export function stageCsv(text: string): {
   return { rows, skipped, totalRows: parsed.length - 1 };
 }
 
+/**
+ * Rows an import left out because the list was full, exact where the job's
+ * error list is cut. Kept in the job's `params`; 0 for a job without it.
+ */
+export function listFullCountOf(job: { params: string | null }): number {
+  if (!job.params) return 0;
+  const { listFullCount } = JSON.parse(job.params) as {
+    listFullCount?: number;
+  };
+  return listFullCount ?? 0;
+}
+
+/** The memberships the addresses of one page have in a list, by address. */
+async function pageMemberships(
+  db: DrizzleD1Database<any>,
+  listId: string,
+  page: StagedRow[],
+): Promise<Map<string, { importJobId: string | null }>> {
+  const rows = await db.all<{ email: string; importJobId: string | null }>(sql`
+    SELECT c.email AS email, m.import_job_id AS importJobId
+    FROM contacts c
+    JOIN list_members m ON m.contact_id = c.id AND m.list_id = ${listId}
+    WHERE c.email IN (
+      SELECT value FROM json_each(${JSON.stringify(page.map((r) => r.email))})
+    )
+  `);
+  return new Map(rows.map((r) => [r.email, r]));
+}
+
 async function finish(
   db: DrizzleD1Database<any>,
   jobId: string,
@@ -182,7 +215,8 @@ export async function runListImportPage(
         ),
         updatedAt: now,
       })
-      .where(eq(asyncJobs.id, jobId));
+      // A second delivery of the first message must not rewind the job.
+      .where(and(eq(asyncJobs.id, jobId), isNull(asyncJobs.cursor)));
   }
 
   // --- Page through the staged rows ---
@@ -200,73 +234,105 @@ export async function runListImportPage(
     .from(asyncJobs)
     .where(eq(asyncJobs.id, jobId))
     .limit(1);
-  const cursor = Number.parseInt(fresh[0]?.cursor ?? "0", 10);
+  const current = fresh[0];
+  if (!current || current.cursor === null) return;
+  const cursor = Number.parseInt(current.cursor, 10);
   const page = rows.slice(cursor, cursor + IMPORT_PAGE_SIZE);
 
-  let imported = 0;
+  // Upsert semantics: an existing membership keeps its status — an import
+  // must not silently resurrect someone who unsubscribed. The contact's name
+  // is filled in by findOrCreateContact when it was previously unknown.
+  const before = await pageMemberships(db, job.refId, page);
+  const newRows: StagedRow[] = [];
   for (const staged of page) {
+    if (before.has(staged.email)) {
+      await findOrCreateContact(db, staged.email, staged.name, now);
+    } else {
+      newRows.push(staged);
+    }
+  }
+
+  // Contacts only for the rows that have a place: a refused address leaves
+  // nothing behind.
+  const free = Math.max(
+    0,
+    MAX_LIST_MEMBERS - (await activeMemberCount(db, job.refId)),
+  );
+  const candidates: Array<{ id: string; contactId: string; email: string }> =
+    [];
+  for (const staged of newRows.slice(0, free)) {
     const contact = await findOrCreateContact(
       db,
       staged.email,
       staged.name,
       now,
     );
-
-    const existing = await db
-      .select({ id: listMembers.id })
-      .from(listMembers)
-      .where(
-        and(
-          eq(listMembers.listId, job.refId),
-          eq(listMembers.contactId, contact.id),
-        ),
-      )
-      .limit(1);
-
-    if (existing[0]) {
-      // Upsert semantics: an existing membership keeps its status — an import
-      // must not silently resurrect someone who unsubscribed. The contact's
-      // name is filled in by findOrCreateContact when it was previously unknown.
-      continue;
-    }
-
-    await db
-      .insert(listMembers)
-      .values({
-        id: nanoid(),
-        listId: job.refId,
-        contactId: contact.id,
-        email: contact.email,
-        status: "subscribed",
-        source: "import",
-        consentSource: "import",
-        consentAt: job.createdAt,
-        importJobId: jobId,
-        subscribedAt: now,
-        unsubscribedAt: null,
-        unsubscribeReason: null,
-        createdAt: now,
-      })
-      // Concurrent pages or a replayed message must not throw here.
-      .onConflictDoNothing();
-    imported++;
+    candidates.push({
+      id: nanoid(),
+      contactId: contact.id,
+      email: contact.email,
+    });
   }
 
+  if (candidates.length > 0) {
+    // One statement counts and inserts, so the limit holds against anything
+    // else that adds members meanwhile. A replayed page inserts nothing twice.
+    await db.run(sql`
+      INSERT INTO list_members
+        (id, list_id, contact_id, email, status, source, consent_source,
+         consent_at, import_job_id, subscribed_at, created_at)
+      SELECT value ->> 'id', ${job.refId}, value ->> 'contactId',
+        value ->> 'email', 'subscribed', 'import', 'import',
+        ${job.createdAt}, ${jobId}, ${now}, ${now}
+      FROM json_each(${JSON.stringify(candidates)})
+      WHERE NOT EXISTS (
+        SELECT 1 FROM list_members m
+        WHERE m.list_id = ${job.refId} AND m.contact_id = value ->> 'contactId'
+      )
+      ORDER BY key
+      LIMIT max(0, ${MAX_LIST_MEMBERS} - ${activeMemberCountSql(job.refId)})
+      ON CONFLICT DO NOTHING
+    `);
+  }
+
+  // Counted from what is stored, not from what this run wrote, so that a page
+  // delivered twice gives the same numbers.
+  const after = await pageMemberships(db, job.refId, page);
+  const imported = page.filter(
+    (r) => after.get(r.email)?.importJobId === jobId,
+  ).length;
+  const refused: SkippedRow[] = page
+    .filter((r) => !after.has(r.email))
+    .map((r) => ({ row: r.row, reason: "list_full" }));
+
   const nextCursor = cursor + page.length;
-  await db
+  const done = nextCursor >= rows.length;
+  const errors = JSON.parse(current.errorSummary ?? "[]") as SkippedRow[];
+  const written = await db
     .update(asyncJobs)
     .set({
       cursor: String(nextCursor),
       processedRows: nextCursor,
-      importedCount: sql`${asyncJobs.importedCount} + ${imported}`,
+      importedCount: current.importedCount + imported,
+      skippedCount: current.skippedCount + refused.length,
+      errorSummary: JSON.stringify(
+        [...errors, ...refused].slice(0, MAX_ERROR_SUMMARY),
+      ),
+      params: JSON.stringify({
+        listFullCount: listFullCountOf(current) + refused.length,
+      }),
       updatedAt: Math.floor(Date.now() / 1000),
+      ...(done ? { status: "completed" as const } : {}),
     })
-    .where(eq(asyncJobs.id, jobId));
-
-  if (nextCursor >= rows.length) {
-    await finish(db, jobId, "completed");
+    .where(and(eq(asyncJobs.id, jobId), eq(asyncJobs.cursor, current.cursor)));
+  // Another delivery did this page, and it queued the next one.
+  if (
+    Number((written as { meta?: { changes?: number } }).meta?.changes ?? 0) ===
+    0
+  ) {
     return;
   }
+  if (done) return;
 
   // Re-check cancellation immediately before re-enqueuing: this is the point
   // where a cancel actually takes effect.

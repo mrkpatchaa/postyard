@@ -1,11 +1,12 @@
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { CcEntry } from "@/lib/api";
 
 interface CcInputProps {
-  value: CcEntry[];
-  onChange: (next: CcEntry[]) => void;
+  /** The contacts, and the text still being typed (from `useCc`). */
+  field: CcField;
+  onFieldChange: (next: CcField) => void;
   /** Domains we treat as "internal" — used for chip color. */
   internalDomains?: string[];
   /** Placeholder for the typing area when no chips are present. */
@@ -16,20 +17,68 @@ interface CcInputProps {
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+interface CcField {
+  chips: CcEntry[];
+  typing: string;
+}
+
+/** "Name <addr>" or bare addresses, separated by , or ; */
 function parseTokens(raw: string): CcEntry[] {
-  // Accept "Name <addr>" or bare addresses, separated by , or ; or whitespace.
-  const out: CcEntry[] = [];
-  for (const piece of raw.split(/[,;]+/).map((p) => p.trim())) {
-    if (!piece) continue;
-    const m = piece.match(/^\s*(.*?)\s*<\s*([^>\s]+)\s*>\s*$/);
-    if (m && EMAIL_RE.test(m[2])) {
+  return raw
+    .split(/[,;]+/)
+    .map((piece) => piece.trim())
+    .filter(Boolean)
+    .map((piece) => {
+      const m = piece.match(/^\s*(.*?)\s*<\s*([^>\s]+)\s*>\s*$/);
+      if (!m || !EMAIL_RE.test(m[2])) return { email: piece };
       const name = m[1].replace(/^"|"$/g, "").trim();
-      out.push({ email: m[2], name: name || null });
-      continue;
-    }
-    if (EMAIL_RE.test(piece)) out.push({ email: piece });
-  }
-  return out;
+      return { email: m[2], name: name || null };
+    });
+}
+
+/** Everyone in the field: what is no address yet is an entry as it was typed. */
+function entriesOf({ chips, typing }: CcField): CcEntry[] {
+  const seen = new Set<string>();
+  return [...chips, ...parseTokens(typing)].filter(({ email }) => {
+    const known = seen.has(email.toLowerCase());
+    seen.add(email.toLowerCase());
+    return !known;
+  });
+}
+
+function fieldOf(entries: CcEntry[]): CcField {
+  return {
+    chips: entries.filter((c) => EMAIL_RE.test(c.email)),
+    typing: entries
+      .filter((c) => !EMAIL_RE.test(c.email))
+      .map((c) => c.email)
+      .join(", "),
+  };
+}
+
+/**
+ * The CC of a composer, with what is still being typed in it: that is part of
+ * the message for sending, for its draft and for whether there is one. Use as
+ * `[cc, setCc, ccInput]`, with `ccInput` for CcInput.
+ */
+export function useCc(initial: CcEntry[] | (() => CcEntry[]) = []) {
+  const [field, setField] = useState(() =>
+    fieldOf(typeof initial === "function" ? initial() : initial),
+  );
+  const setCc = useCallback(
+    (next: CcEntry[] | ((now: CcEntry[]) => CcEntry[])) =>
+      setField((now) =>
+        fieldOf(typeof next === "function" ? next(entriesOf(now)) : next),
+      ),
+    [],
+  );
+  return [entriesOf(field), setCc, { field, onFieldChange: setField }] as const;
+}
+
+/** Why a message with this CC cannot be sent, or null. */
+export function ccProblem(cc: CcEntry[]): string | null {
+  const wrong = cc.find((c) => !EMAIL_RE.test(c.email));
+  return wrong ? `This CC address does not look right: ${wrong.email}` : null;
 }
 
 function domainOf(email: string): string {
@@ -54,43 +103,31 @@ function labelOf(c: CcEntry): string {
  * Internal contacts (matching `internalDomains`) get a accent tint.
  */
 export default function CcInput({
-  value,
-  onChange,
+  field,
+  onFieldChange,
   internalDomains = [],
   placeholder = "Add CC — Enter to confirm",
   testId,
 }: CcInputProps) {
-  const [draft, setDraft] = useState("");
+  const { chips, typing } = field;
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  function commit() {
-    const parsed = parseTokens(draft);
-    if (parsed.length === 0) return;
-    const seen = new Set(value.map((c) => c.email.toLowerCase()));
-    const next = [...value];
-    for (const p of parsed) {
-      if (!seen.has(p.email.toLowerCase())) {
-        next.push(p);
-        seen.add(p.email.toLowerCase());
-      }
-    }
-    onChange(next);
-    setDraft("");
-  }
+  const commit = () => onFieldChange(fieldOf(entriesOf(field)));
+  const setChips = (next: CcEntry[]) => onFieldChange({ chips: next, typing });
 
   function remove(email: string) {
-    onChange(value.filter((c) => c.email !== email));
+    setChips(chips.filter((c) => c.email !== email));
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
     if (e.key === "Enter" || e.key === "," || e.key === "Tab") {
-      if (draft.trim()) {
+      if (typing.trim()) {
         e.preventDefault();
         commit();
       }
-    } else if (e.key === "Backspace" && draft === "" && value.length > 0) {
+    } else if (e.key === "Backspace" && typing === "" && chips.length > 0) {
       // Remove the last chip when backspacing into empty input
-      onChange(value.slice(0, -1));
+      setChips(chips.slice(0, -1));
     }
   }
 
@@ -99,14 +136,14 @@ export default function CcInput({
       className="flex min-h-9 flex-wrap items-center gap-1 rounded-lg border border-border-strong bg-card px-2 py-1 shadow-card transition-[border-color,box-shadow] focus-within:border-accent focus-within:ring-3 focus-within:ring-accent/15"
       onClick={() => inputRef.current?.focus()}
     >
-      {value.map((c) => {
+      {chips.map((c) => {
         const internal = isInternal(c.email, internalDomains);
         return (
           <span
             key={c.email}
             title={c.email}
             className={cn(
-              "inline-flex items-center gap-1 h-6 rounded-full border pl-2 pr-1 text-xs font-medium leading-none",
+              "inline-flex min-h-6 max-w-full items-center gap-1 wrap-anywhere rounded-full border pl-2 pr-1 text-xs font-medium leading-none",
               internal
                 ? "border-accent-subtle bg-accent-subtle text-accent-subtle-fg"
                 : "border-border bg-bg-subtle text-text-secondary",
@@ -130,13 +167,15 @@ export default function CcInput({
       <input
         ref={inputRef}
         type="text"
-        value={draft}
-        onChange={(e) => setDraft(e.currentTarget.value)}
+        value={typing}
+        onChange={(e) =>
+          onFieldChange({ chips, typing: e.currentTarget.value })
+        }
         onKeyDown={handleKeyDown}
         onBlur={() => {
-          if (draft.trim()) commit();
+          if (typing.trim()) commit();
         }}
-        placeholder={value.length === 0 ? placeholder : ""}
+        placeholder={chips.length === 0 ? placeholder : ""}
         data-testid={testId}
         className="min-w-[120px] flex-1 border-0 bg-transparent text-sm text-text-primary outline-none placeholder:text-text-tertiary"
       />

@@ -160,4 +160,201 @@ test.describe.serial("native agent panel", () => {
       page.getByRole("button", { name: `Restore ${title}` }),
     ).toBeVisible();
   });
+
+  test.describe("over the page, on a tablet", () => {
+    test.use({ viewport: { width: 768, height: 1024 } });
+
+    test("a new message or another page keeps the text and the session", async ({
+      page,
+      api,
+    }) => {
+      const { sessions } = await (await api.get("/api/agent/sessions")).json();
+      for (const { id } of sessions)
+        await api.delete(`/api/agent/sessions/${encodeURIComponent(id)}`);
+      await page.route("**/api/agent/status", (route) =>
+        route.fulfill({
+          json: { configured: true, provider: "openai", model: "layout-test" },
+        }),
+      );
+      // Each session has one answer, which names it and offers a draft.
+      await page.route("**/get-messages*", (route) => {
+        const name = new URL(route.request().url()).pathname.split("/").at(-2)!;
+        return route.fulfill({
+          json: [
+            {
+              id: `answer-${name}`,
+              role: "assistant",
+              parts: [
+                { type: "text", text: `Answer in ${name}` },
+                {
+                  type: "tool-draft_message",
+                  toolCallId: `draft-${name}`,
+                  state: "output-available",
+                  input: {},
+                  output: { saved: true, contextKey: "compose:e2e-agent" },
+                },
+              ],
+            },
+          ],
+        });
+      });
+
+      await page.goto("/?ui=default");
+      const toggle = page.getByRole("button", { name: /^Toggle mail agent/ });
+      const panel = page.locator("[data-agent-panel]");
+      const box = page.getByTestId("agent-composer");
+      const rows = panel.getByText("New conversation", { exact: true });
+      await toggle.click();
+      for (const count of [1, 2]) {
+        await page.getByTestId("agent-new-session").click();
+        await expect(rows).toHaveCount(count);
+      }
+      // Work in the older one: the newest is what a fresh panel opens.
+      const answer = panel.getByText(/^Answer in /);
+      await expect(answer).toBeVisible();
+      const newest = await answer.innerText();
+      await rows.last().click();
+      await expect(answer).not.toHaveText(newest);
+      const older = await answer.innerText();
+      await box.fill("A question that is not sent");
+
+      const stillThere = async () => {
+        await expect(box).toBeVisible();
+        await expect(box).toHaveValue("A question that is not sent");
+        await expect(answer).toHaveText(older);
+      };
+
+      await panel.getByRole("button", { name: "Open draft" }).click();
+      const compose = page.getByRole("dialog", { name: "New message" });
+      await expect(compose).toBeVisible();
+      await expect(box).not.toBeVisible();
+      await compose.getByRole("button", { name: "Close", exact: true }).click();
+      await expect(compose).not.toBeVisible();
+      await toggle.click();
+      await stillThere();
+
+      await page.keyboard.press("Control+k");
+      await page.keyboard.type("Templates");
+      await page.keyboard.press("Enter");
+      await expect(page).toHaveURL(/\/templates/);
+      await expect(box).not.toBeVisible();
+      await toggle.click();
+      await stillThere();
+    });
+
+    test("the page behind it is out of reach, and gets the focus back", async ({
+      page,
+    }) => {
+      const changes: string[] = [];
+      await page.route(/\/api\/(mail-state|messages\/)/, async (route) => {
+        const body = route.request().postData() ?? "";
+        if (!/"(archived|starred|trashed)"/.test(body)) return route.fallback();
+        changes.push(body);
+        await route.fulfill({ json: { data: [], undo: [], success: true } });
+      });
+      await page.goto("/?ui=default");
+      const row = page
+        .getByTestId("person-row")
+        .filter({ hasText: "Bob Brown" });
+      await expect(row).toBeVisible();
+      await row.focus();
+      await page.keyboard.press("Control+j");
+      const panel = page.locator("[data-agent-panel]");
+      await expect(panel).toBeFocused();
+
+      for (const key of ["s", "e", "#", "c", "?"])
+        await page.keyboard.press(key);
+      for (let i = 0; i < 12; i++) {
+        await page.keyboard.press("Tab");
+        expect(
+          await page.evaluate(
+            () =>
+              document.activeElement === document.body ||
+              !!document.activeElement?.closest("[data-agent-panel]"),
+          ),
+        ).toBe(true);
+      }
+      await expect(page.getByRole("dialog")).toHaveCount(1);
+      expect(changes).toEqual([]);
+
+      await page.keyboard.press("Escape");
+      await expect(panel).not.toBeVisible();
+      await expect(row).toBeFocused();
+      // The same key works again: it was off, not missing.
+      await page.keyboard.press("s");
+      await expect.poll(() => changes.length).toBe(1);
+    });
+
+    test("New message from the command palette goes back to the open one", async ({
+      page,
+    }) => {
+      await page.goto("/?ui=default");
+      await expect(page.getByTestId("person-row").first()).toBeVisible();
+      const newMessage = async () => {
+        await page.keyboard.press("Control+k");
+        await page.keyboard.type("New message");
+        await page.keyboard.press("Enter");
+      };
+      await newMessage();
+      const to = page.locator("#compose-to");
+      await expect(to).toBeFocused();
+
+      await page.keyboard.press("Control+j");
+      const panel = page.locator("[data-agent-panel]");
+      await expect(panel).toBeFocused();
+      await newMessage();
+      await expect(panel).not.toBeVisible();
+      await expect(to).toBeFocused();
+      await page.keyboard.type("someone@example.com");
+      await expect(to).toHaveValue("someone@example.com");
+    });
+
+    test("does not cover a window that is open when the screen gets narrower", async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.goto("/?ui=default");
+      await expect(page.getByTestId("person-row").first()).toBeVisible();
+      await page.keyboard.press("Control+j");
+      const panel = page.locator("[data-agent-panel]");
+      await expect(panel).toBeVisible();
+      await page.getByTestId("person-row").first().focus();
+      await page.keyboard.press("?");
+      const keys = page.getByRole("dialog", { name: /shortcuts/i });
+      await expect(keys).toBeVisible();
+
+      await page.setViewportSize({ width: 768, height: 1024 });
+      await expect(panel).not.toBeVisible();
+      await keys.getByRole("button", { name: "Close" }).click();
+      await expect(keys).not.toBeVisible();
+      await page.getByRole("button", { name: /^Toggle mail agent/ }).click();
+      await expect(panel).toBeVisible();
+    });
+
+    test("leaves a message that is being written in front when the screen gets narrower", async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.goto("/?ui=default");
+      await expect(page.getByTestId("person-row").first()).toBeVisible();
+      await page.keyboard.press("Control+j");
+      const panel = page.locator("[data-agent-panel]");
+      await expect(panel).toBeVisible();
+      await page.getByTestId("person-row").first().focus();
+      await page.keyboard.press("c");
+      const to = page.locator("#compose-to");
+      await expect(to).toBeFocused();
+      await page.keyboard.type("someone");
+
+      await page.setViewportSize({ width: 768, height: 1024 });
+      await expect(panel).not.toBeVisible();
+      await expect(to).toBeFocused();
+      await page.keyboard.type("@example.com");
+      await expect(to).toHaveValue("someone@example.com");
+
+      // Asked for, the panel does come over the message.
+      await page.keyboard.press("Control+j");
+      await expect(panel).toBeFocused();
+    });
+  });
 });

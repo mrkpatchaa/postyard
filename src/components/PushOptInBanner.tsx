@@ -1,9 +1,11 @@
 import { useState } from "react";
 import { Bell } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useBranding } from "@/lib/branding";
 import { enablePush, markPromptDismissed } from "@/lib/push";
 
 export function PushOptInBanner({ onClose }: { onClose: () => void }) {
+  const { brandName } = useBranding();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -39,7 +41,7 @@ export function PushOptInBanner({ onClose }: { onClose: () => void }) {
             </p>
           ) : (
             <p className="mt-1 text-xs text-text-secondary">
-              Postyard can send browser push notifications when a new email
+              {brandName} can send browser push notifications when a new email
               arrives.
             </p>
           )}

@@ -1,6 +1,39 @@
 @import "tailwindcss";
 @import "./styles/portal.css";
 
+/* Where the Mail page shows folders, list and message side by side: from
+   1280px, or from 1024px in the Outlook layout, whose left menu is narrower.
+   `:where` adds no specificity, so stacked variants still win as usual. */
+@custom-variant mail-wide {
+  @media (width >= 80rem) {
+    @slot;
+  }
+  @media (width >= 64rem) {
+    :where(:root[data-ui="outlook"]) & {
+      @slot;
+    }
+  }
+}
+
+/* `dark:` follows the mode chosen in Postyard, not the one of the system. */
+@custom-variant dark (&:where([data-mode="dark"], [data-mode="dark"] *));
+
+/* On a touch screen, an invisible area of 44px around a smaller control. The
+   control must be positioned, and have room: two areas may not overlap. */
+@utility tap {
+  @media (pointer: coarse) {
+    &::after {
+      content: "";
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: max(100%, 44px);
+      height: max(100%, 44px);
+      transform: translate(-50%, -50%);
+    }
+  }
+}
+
 /* ──────────────────────────────────────────────────────────────
    Design tokens
 
@@ -8,7 +41,7 @@
    bg-accent …) through `@theme inline`, which points each one at a raw
    variable below. The raw variables change with two attributes on <html>,
    set by PreferencesProvider (src/lib/preferences.tsx) and by the
-   pre-paint script in index.html:
+   pre-paint script in public/theme.js:
 
      data-ui="default | gmail | outlook"   which mail client to emulate
      data-mode="light | dark"              resolved colour mode
@@ -84,12 +117,10 @@
 
   /* Brand pure-tones (wordmark only) */
   --color-lime: #bfff00;
-  --color-violet: #7c5cfc;
 
   /* Fonts */
   --font-sans: var(--sm-font-sans);
   --font-mono: var(--sm-font-mono);
-  --font-script: "Caveat", cursive;
 
   /* Radii */
   --radius-sm: var(--sm-radius-sm);
@@ -106,6 +137,9 @@
 
 /* ── Default: cite-met portal, light ("Navy") ─────────────────── */
 :root {
+  /* Native checkboxes, radios and sliders */
+  accent-color: var(--sm-accent);
+
   color-scheme: light;
   --sm-font-sans:
     "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -119,7 +153,7 @@
   --sm-ink: rgb(20 23 28);
   --sm-ink-2: rgb(56 62 72);
   --sm-muted: rgb(97 104 115);
-  --sm-faint: rgb(153 161 174);
+  --sm-faint: rgb(100 107 120);
   --sm-line: rgb(230 233 238);
   --sm-line-soft: rgb(238 241 245);
   --sm-line-2: rgb(211 216 224);
@@ -156,8 +190,8 @@
   --chrome-edge: #2c3a5c;
   --chrome-fg: #ffffff;
   --chrome-fg-2: rgba(232, 236, 246, 0.74);
-  --chrome-dim: rgba(232, 236, 246, 0.52);
-  --chrome-faint: rgba(232, 236, 246, 0.38);
+  --chrome-dim: rgba(232, 236, 246, 0.6);
+  --chrome-faint: rgba(232, 236, 246, 0.55);
   --chrome-soft: rgba(255, 255, 255, 0.06);
   --chrome-hover: rgba(255, 255, 255, 0.09);
   --chrome-on: rgba(255, 255, 255, 0.15);
@@ -177,7 +211,7 @@
   --sm-ink: rgb(242 244 248);
   --sm-ink-2: rgb(200 207 218);
   --sm-muted: rgb(152 161 176);
-  --sm-faint: rgb(134 143 160);
+  --sm-faint: rgb(146 155 171);
   --sm-line: rgb(39 45 55);
   --sm-line-soft: rgb(33 38 46);
   --sm-line-2: rgb(52 60 72);
@@ -206,8 +240,8 @@
   --chrome-edge: #262c36;
   --chrome-fg: #f2f4f8;
   --chrome-fg-2: rgba(242, 244, 248, 0.76);
-  --chrome-dim: rgba(242, 244, 248, 0.54);
-  --chrome-faint: rgba(242, 244, 248, 0.38);
+  --chrome-dim: rgba(242, 244, 248, 0.6);
+  --chrome-faint: rgba(242, 244, 248, 0.55);
   --chrome-soft: rgba(255, 255, 255, 0.05);
   --chrome-hover: rgba(255, 255, 255, 0.08);
   --chrome-on: rgba(255, 255, 255, 0.14);
@@ -345,8 +379,8 @@
   --chrome-edge: #2a2e36;
   --chrome-fg: #f2f4f8;
   --chrome-fg-2: rgba(242, 244, 248, 0.76);
-  --chrome-dim: rgba(242, 244, 248, 0.54);
-  --chrome-faint: rgba(242, 244, 248, 0.38);
+  --chrome-dim: rgba(242, 244, 248, 0.6);
+  --chrome-faint: rgba(242, 244, 248, 0.55);
   --chrome-soft: rgba(255, 255, 255, 0.05);
   --chrome-hover: rgba(255, 255, 255, 0.08);
   --chrome-on: rgba(255, 255, 255, 0.14);
@@ -375,7 +409,7 @@
   --sm-ink: #1f1f1f;
   --sm-ink-2: #3c4043;
   --sm-muted: #444746;
-  --sm-faint: #747775;
+  --sm-faint: #6b6e6c;
   --sm-line: #e0e3e7;
   --sm-line-soft: #f1f3f4;
   --sm-line-2: #c4c7c5;
@@ -426,7 +460,7 @@
   --sm-ink: #e3e3e3;
   --sm-ink-2: #c4c7c5;
   --sm-muted: #c4c7c5;
-  --sm-faint: #8e918f;
+  --sm-faint: #9da09e;
   --sm-line: #3c4043;
   --sm-line-soft: #2d2f31;
   --sm-line-2: #5f6368;
@@ -471,7 +505,7 @@
   --sm-ink: #242424;
   --sm-ink-2: #424242;
   --sm-muted: #616161;
-  --sm-faint: #707070;
+  --sm-faint: #6c6c6c;
   --sm-line: #e0e0e0;
   --sm-line-soft: #f0f0f0;
   --sm-line-2: #d1d1d1;
@@ -483,7 +517,7 @@
   --sm-on-accent: #ffffff;
   --sm-ok: #107c10;
   --sm-ok-bg: #f1faf1;
-  --sm-warn: #bc4b09;
+  --sm-warn: #b84a09;
   --sm-warn-bg: #fff9f5;
   --sm-warn-line: #fdcfb4;
   --sm-bad: #c50f1f;
@@ -504,7 +538,7 @@
   --chrome-edge: #0f548c;
   --chrome-fg: #ffffff;
   --chrome-fg-2: rgba(255, 255, 255, 0.9);
-  --chrome-dim: rgba(255, 255, 255, 0.72);
+  --chrome-dim: rgba(255, 255, 255, 0.9);
   --chrome-hover: rgba(255, 255, 255, 0.12);
   --chrome-on: rgba(255, 255, 255, 0.2);
   --chrome-line: rgba(255, 255, 255, 0.2);
@@ -521,7 +555,7 @@
   --sm-ink: #ffffff;
   --sm-ink-2: #d6d6d6;
   --sm-muted: #adadad;
-  --sm-faint: #8f8f8f;
+  --sm-faint: #a3a3a3;
   --sm-line: #3d3d3d;
   --sm-line-soft: #2e2e2e;
   --sm-line-2: #525252;
@@ -530,14 +564,14 @@
   --sm-accent-tint: #082338;
   --sm-accent-tint-2: #0e4775;
   --sm-accent-ink: #96c6fa;
-  --sm-on-accent: #ffffff;
+  --sm-on-accent: #0a2540;
   --sm-ok: #54b054;
   --sm-ok-bg: #052505;
   --sm-warn: #fa9e65;
   --sm-warn-bg: #411200;
-  --sm-bad: #f1707b;
+  --sm-bad: #f27983;
   --sm-bad-bg: #3b0509;
-  --sm-run: #479ef5;
+  --sm-run: #4ca1f5;
   --sm-run-bg: #082338;
   --sm-star: #f1707b;
   --sm-sh: 0 0 2px rgba(0, 0, 0, 0.24), 0 1px 2px rgba(0, 0, 0, 0.28);
@@ -601,12 +635,6 @@ body {
   }
 }
 
-/* ── Brand utilities ─────────────────────────────────────────── */
-
-.font-script {
-  font-family: var(--font-script);
-}
-
 /* Honor the user's reduced-motion preference globally. */
 @media (prefers-reduced-motion: reduce) {
   *,
@@ -665,6 +693,27 @@ body {
 }
 .drawer-overlay[data-state="closed"] {
   animation: drawer-overlay-out 160ms ease-in;
+}
+
+/* Dialogs grow a little into place, over the drawer's backdrop. `scale` is
+   apart from the `translate` that centres them. */
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    scale: 0.96;
+  }
+}
+@keyframes dialog-out {
+  to {
+    opacity: 0;
+    scale: 0.96;
+  }
+}
+.dialog-content[data-state="open"] {
+  animation: dialog-in 150ms ease-out;
+}
+.dialog-content[data-state="closed"] {
+  animation: dialog-out 120ms ease-in;
 }
 
 /* Bottom-anchored tray modal (Gmail-style compose).
@@ -968,11 +1017,26 @@ body {
   }
 }
 
-/* The mobile Compose button would cover an open thread's reply bar or the
-   selection bar. */
+/* The mobile Compose button would cover an open thread's reply bar, an open
+   message or the selection bar. */
 html:has([data-thread-open]) .compose-fab,
+html:has([data-reading]) .compose-fab,
 html:has([data-selecting]) .compose-fab {
   display: none;
+}
+
+/* What the agent panel (z-index 45) lies over: the page, and a window that was
+   open before it. A window that opens later has 50 or more. */
+[data-covered] {
+  z-index: 40 !important;
+  isolation: isolate;
+}
+
+/* Room at the end of a list, so the last row can be scrolled clear of it. */
+@media (max-width: 639.98px) {
+  html:has(.compose-fab) .fab-room {
+    padding-bottom: 88px;
+  }
 }
 
 /* DashboardLayout puts the sending-paused banner above the layout and the

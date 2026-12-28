@@ -8,7 +8,7 @@ import { sentEmails } from "../../db/sent-emails.schema";
 import { addressParser } from "postal-mime";
 import { parseRaw, type ParsedEmail } from "../email-parser";
 import {
-  cancelSequencesForPerson,
+  cancelSequencesForAddress,
   stopSequencesAnsweredBy,
 } from "../cancel-sequence";
 import { storeSentMessage } from "../inbound/store-sent";
@@ -690,9 +690,8 @@ export async function mirrorSentMessage(
   // like a Postyard-typed one — fails on the behaviour that is most visible
   // to the customer.
   //
-  // Conditional because `sent_emails.person_id` is nullable on mirrored rows:
-  // a message to an address we have never heard from has no timeline and no
-  // enrollments to cancel.
+  // By address: the row has no person when the contact was stored with other
+  // capitals. An address we have never heard from has nothing to cancel.
   //
   // Guarded, unlike the identical call on the inbound path, because the
   // consequence of a throw differs here. The row above is already committed,
@@ -704,10 +703,9 @@ export async function mirrorSentMessage(
   //
   // Not for an import: a reply sent weeks ago says nothing about a sequence
   // the person may have been enrolled in since.
-  const personId = stored.personId;
-  if (personId && !opts.historical) {
+  if (!opts.historical) {
     try {
-      await cancelSequencesForPerson(db, personId);
+      await cancelSequencesForAddress(db, toAddress);
     } catch (err) {
       console.error(
         `${label} sync for ${inbox}: mirrored sent message ${gmailMessageId}, but cancelling sequences for ${toAddress} failed; that person may keep receiving automated follow-ups:`,

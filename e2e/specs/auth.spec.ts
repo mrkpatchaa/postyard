@@ -220,6 +220,23 @@ test.describe.serial("auth flow", () => {
     expect(new URL(page.url()).pathname).toBe("/");
   });
 
+  test("signing in leads to the page that was asked for", async ({ page }) => {
+    await page.goto("/settings?from=mail#appearance");
+    await expect(page).toHaveURL(/\/login$/);
+
+    await page
+      .getByRole("button", { name: "Sign in with email instead" })
+      .click();
+    await page.getByPlaceholder("Email").fill(ADMIN.email);
+    await page.getByPlaceholder("Password").fill(ADMIN.password);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+
+    await expect(page).toHaveURL(/\/settings\?from=mail#appearance$/);
+    await expect(
+      page.getByRole("heading", { name: "Appearance" }),
+    ).toBeVisible();
+  });
+
   test("login with wrong password shows error", async ({ page }) => {
     await page.goto("/login");
 

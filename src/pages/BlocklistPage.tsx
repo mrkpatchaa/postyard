@@ -1,21 +1,25 @@
 import { useEffect, useState } from "react";
 import { ShieldBan, Plus, Trash2 } from "lucide-react";
 import {
+  ApiError,
   fetchBlocklist,
   addBlock,
   removeBlock,
   purgeBlockedMail,
 } from "@/lib/api";
 import type { BlockRule, BlockRuleType } from "@/lib/api";
+import { serverErrorMessage } from "@/lib/error-message";
 import {
   Dialog,
   DialogContent,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useSession } from "@/lib/auth-client";
 import PageHeader, { PageContainer } from "@/components/PageHeader";
+import LoadError from "@/components/LoadError";
 import { SectionHeader } from "@/components/PageForm";
-import { cn } from "@/lib/utils";
+import { appendById, cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -31,9 +35,15 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DOMAIN_RE = /^[^\s@]+\.[^\s@]+$/;
 
 export default function BlocklistPage() {
+  // A rule acts on every inbox, so the server lets only admins change them.
+  const { data: session } = useSession();
+  const isAdmin = session?.user?.role === "admin";
   const [items, setItems] = useState<BlockRule[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // Whether `items` is an answer: an empty list may be a failed load.
+  const [loaded, setLoaded] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [addOpen, setAddOpen] = useState(false);
@@ -54,21 +64,26 @@ export default function BlocklistPage() {
       const res = await fetchBlocklist();
       setItems(res.items);
       setNextCursor(res.nextCursor);
+      setLoaded(true);
     } catch {
-      setError("Failed to load blocklist.");
+      // `loaded` stays false: LoadError takes the place of the list.
     } finally {
       setLoading(false);
     }
   }
 
   async function loadMore() {
-    if (!nextCursor) return;
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    setError(null);
     try {
       const res = await fetchBlocklist(nextCursor);
-      setItems((prev) => [...prev, ...res.items]);
+      setItems((prev) => appendById(prev, res.items));
       setNextCursor(res.nextCursor);
     } catch {
       setError("Failed to load more.");
+    } finally {
+      setLoadingMore(false);
     }
   }
 
@@ -98,6 +113,7 @@ export default function BlocklistPage() {
     setAddError(null);
     try {
       const created = await addBlock({ type: addType, value });
+      if (!loaded) void loadInitial();
       setItems((prev) => {
         const idx = prev.findIndex((b) => b.id === created.id);
         if (idx >= 0) {
@@ -109,8 +125,10 @@ export default function BlocklistPage() {
       });
       setAddOpen(false);
       resetAdd();
-    } catch {
-      setAddError("Failed to add. It may be one of your own addresses.");
+    } catch (err) {
+      setAddError(serverErrorMessage(err) ?? "Failed to add. Try again.");
+      // Unless it was refused, the rule may be in force all the same.
+      if (!(err instanceof ApiError && err.status < 500)) void loadInitial();
     } finally {
       setAddSubmitting(false);
     }
@@ -132,7 +150,7 @@ export default function BlocklistPage() {
     try {
       const res = await purgeBlockedMail();
       setPurgeResult(
-        `Deleted ${res.emailsDeleted} email(s) from ${res.peopleDeleted} blocked sender(s).`,
+        `Deleted ${res.peopleDeleted} contact(s), ${res.emailsDeleted} message(s) received from them and ${res.sentDeleted} sent to them.`,
       );
     } catch {
       setError("Failed to delete blocked mail.");
@@ -146,17 +164,26 @@ export default function BlocklistPage() {
     <PageContainer>
       <PageHeader
         title="Blocklist"
-        subtitle="Blocked addresses and domains are hidden from the inbox, and future mail from them is dropped."
+        subtitle={
+          <>
+            The conversations of blocked senders are hidden from the inbox, and
+            future mail from them is dropped. Group conversations and message
+            search still show the mail they sent before.
+            {!isAdmin && " Only an admin can change the blocklist."}
+          </>
+        }
         action={
-          <Button
-            onClick={() => {
-              resetAdd();
-              setAddOpen(true);
-            }}
-          >
-            <Plus />
-            Add block
-          </Button>
+          isAdmin && (
+            <Button
+              onClick={() => {
+                resetAdd();
+                setAddOpen(true);
+              }}
+            >
+              <Plus />
+              Add block
+            </Button>
+          )
         }
       />
 
@@ -165,25 +192,34 @@ export default function BlocklistPage() {
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
             <SectionHeader
               icon={ShieldBan}
-              title={`Blocked (${items.length}${nextCursor ? "+" : ""})`}
+              title={
+                loaded
+                  ? `Blocked (${items.length}${nextCursor ? "+" : ""})`
+                  : "Blocked"
+              }
               subtitle="Inbound mail from these senders is dropped."
             />
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                setPurgeResult(null);
-                setPurgeOpen(true);
-              }}
-              className="shrink-0 hover:bg-destructive-subtle hover:text-destructive"
-            >
-              <Trash2 />
-              Delete blocked mail
-            </Button>
+            {isAdmin && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setPurgeResult(null);
+                  setPurgeOpen(true);
+                }}
+                className="shrink-0 hover:bg-destructive-subtle hover:text-destructive"
+              >
+                <Trash2 />
+                Delete blocked mail
+              </Button>
+            )}
           </div>
 
           {error && (
-            <div className="border-b border-border bg-destructive-subtle px-5 py-2 text-xs font-medium text-destructive">
+            <div
+              role="alert"
+              className="border-b border-border bg-destructive-subtle px-5 py-2 text-xs font-medium text-destructive"
+            >
               {error}
             </div>
           )}
@@ -199,12 +235,20 @@ export default function BlocklistPage() {
                 <span key={i} className="pt-skel block h-4 w-full" />
               ))}
             </div>
-          ) : items.length === 0 ? (
+          ) : !loaded ? (
+            <LoadError
+              message="The blocklist could not be loaded."
+              onRetry={loadInitial}
+            />
+          ) : items.length === 0 && !nextCursor ? (
             <div className="pt-empty">
               <span className="ic">
                 <ShieldBan size={18} />
               </span>
-              <p>Nothing is blocked. Block a sender from any conversation.</p>
+              <p>
+                Nothing is blocked.
+                {isAdmin && " Block a sender from any conversation."}
+              </p>
             </div>
           ) : (
             <>
@@ -216,9 +260,11 @@ export default function BlocklistPage() {
                       <th>Type</th>
                       <th className="hidden md:table-cell">Added by</th>
                       <th>Added</th>
-                      <th className="w-0">
-                        <span className="sr-only">Actions</span>
-                      </th>
+                      {isAdmin && (
+                        <th className="w-0">
+                          <span className="sr-only">Actions</span>
+                        </th>
+                      )}
                     </tr>
                   </thead>
                   <tbody>
@@ -243,16 +289,18 @@ export default function BlocklistPage() {
                         <td className="muted whitespace-nowrap">
                           {relativeTime(item.createdAt)}
                         </td>
-                        <td className="!py-1.5 text-right">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => setConfirmDelete(item)}
-                            aria-label={`Unblock ${item.value}`}
-                          >
-                            Unblock
-                          </Button>
-                        </td>
+                        {isAdmin && (
+                          <td className="!py-1.5 text-right">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => setConfirmDelete(item)}
+                              aria-label={`Unblock ${item.value}`}
+                            >
+                              Unblock
+                            </Button>
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
@@ -263,9 +311,10 @@ export default function BlocklistPage() {
                   <Button
                     variant="outline"
                     onClick={loadMore}
+                    disabled={loadingMore}
                     className="w-full"
                   >
-                    Load more
+                    {loadingMore ? "Loading…" : "Load more"}
                   </Button>
                 </div>
               )}
@@ -287,7 +336,11 @@ export default function BlocklistPage() {
             <DialogTitle>Add block</DialogTitle>
           </DialogHeader>
           <form onSubmit={handleAdd} className="space-y-4">
-            <div className="pt-seg flex w-full" role="radiogroup">
+            <div
+              className="pt-seg flex w-full"
+              role="radiogroup"
+              aria-label="What to block"
+            >
               {(["email", "domain"] as BlockRuleType[]).map((t) => (
                 <button
                   key={t}
@@ -305,12 +358,20 @@ export default function BlocklistPage() {
               autoFocus
               value={addValue}
               onChange={(e) => setAddValue(e.target.value)}
+              aria-label={addType === "email" ? "Email address" : "Domain"}
+              aria-describedby={addError ? "add-block-error" : undefined}
               placeholder={
                 addType === "email" ? "user@example.com" : "example.com"
               }
             />
             {addError && (
-              <p className="text-xs font-medium text-destructive">{addError}</p>
+              <p
+                id="add-block-error"
+                role="alert"
+                className="text-xs font-medium text-destructive"
+              >
+                {addError}
+              </p>
             )}
             <div className="flex justify-end gap-2 pt-1">
               <button
@@ -375,10 +436,26 @@ export default function BlocklistPage() {
           <DialogHeader>
             <DialogTitle>Delete all blocked mail?</DialogTitle>
           </DialogHeader>
-          <p className="text-sm text-text-secondary">
-            This permanently deletes every hidden email from blocked senders.
-            This cannot be undone.
-          </p>
+          <div className="space-y-2 text-sm text-text-secondary">
+            <p>
+              For every contact whose address or domain is blocked, in every
+              inbox, this deletes:
+            </p>
+            <ul className="list-disc space-y-1 pl-5">
+              <li>all mail received from them, in group threads too</li>
+              <li>
+                mail your team sent to them, including messages still scheduled
+              </li>
+              <li>their contact</li>
+            </ul>
+            <p>
+              Mail to a blocked address that has no contact, or that has it only
+              in Cc, stays. So does an older contact whose address was stored
+              with capitals (Bob@Example.com), unless its domain is blocked: it
+              is only hidden.
+            </p>
+            <p>This is permanent and cannot be undone.</p>
+          </div>
           <div className="flex justify-end gap-2 pt-1">
             <button
               type="button"

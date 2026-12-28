@@ -641,6 +641,8 @@ export default function AdminInboxTable({
             value={newEmail}
             onChange={(e) => setNewEmail(e.currentTarget.value)}
             placeholder="inbox@example.com"
+            aria-label="Inbox address"
+            aria-describedby={createError ? "inbox-create-error" : undefined}
             data-testid="inbox-create-email"
             className="h-9 w-full rounded-lg border border-border-strong bg-card px-3 text-sm text-text-primary shadow-card transition-[border-color,box-shadow] placeholder:text-text-tertiary hover:border-text-tertiary/60 focus:border-accent focus:outline-none focus:ring-3 focus:ring-accent/15 flex-1"
           />
@@ -649,6 +651,7 @@ export default function AdminInboxTable({
             value={newDisplayName}
             onChange={(e) => setNewDisplayName(e.currentTarget.value)}
             placeholder="Display name (optional)"
+            aria-label="Display name (optional)"
             data-testid="inbox-create-display-name"
             className="h-9 w-full rounded-lg border border-border-strong bg-card px-3 text-sm text-text-primary shadow-card transition-[border-color,box-shadow] placeholder:text-text-tertiary hover:border-text-tertiary/60 focus:border-accent focus:outline-none focus:ring-3 focus:ring-accent/15 flex-1"
           />
@@ -663,7 +666,13 @@ export default function AdminInboxTable({
           </button>
         </div>
         {createError && (
-          <div className="mt-2 text-xs text-destructive">{createError}</div>
+          <div
+            id="inbox-create-error"
+            role="alert"
+            className="mt-2 text-xs text-destructive"
+          >
+            {createError}
+          </div>
         )}
       </form>
 
@@ -754,7 +763,7 @@ export default function AdminInboxTable({
             <table className="w-full text-left text-sm">
               <thead className="bg-bg-subtle/40">
                 <tr className="font-label border-b border-border text-text-tertiary">
-                  <th className="w-10 px-4 py-2.5">
+                  <th className="w-10 px-4 py-2.5 pointer-coarse:h-11">
                     <Checkbox
                       checked={allSelected}
                       onChange={toggleSelectAll}
@@ -824,7 +833,7 @@ export default function AdminInboxTable({
                       </td>
 
                       {/* Display name (inline editable, blur to save) */}
-                      <td className="px-3 py-2.5">
+                      <td className="min-w-[180px] px-3 py-2.5">
                         <DisplayNameInput
                           inbox={inbox}
                           onCommit={(v) => commitName(inbox, v)}
@@ -841,14 +850,12 @@ export default function AdminInboxTable({
                             "inline-flex h-7 items-center gap-1.5 rounded-lg border px-2 text-[11px] font-medium transition-colors",
                             inbox.signatureHtml
                               ? "border-accent-subtle bg-accent-subtle text-accent-subtle-fg"
-                              : "border-border bg-bg-muted/40 text-text-tertiary hover:border-text-primary/30 hover:text-text-secondary",
+                              : "border-border bg-bg-muted/40 text-text-secondary hover:border-text-primary/30 hover:text-text-primary",
                           )}
                         >
                           <Pen size={11} />
                           {inbox.signatureHtml ? "Set" : "—"}
-                          <span className="ml-0.5 text-[10px] opacity-70">
-                            Edit
-                          </span>
+                          <span className="ml-0.5 text-[10px]">Edit</span>
                         </button>
                       </td>
 
@@ -977,7 +984,7 @@ export default function AdminInboxTable({
                       {/* Agent suggested replies + instructions */}
                       <td className="px-3 py-2.5 align-top">
                         <div className="min-w-[260px] space-y-2">
-                          <label className="flex items-center gap-2 text-[11px] font-medium text-text-secondary">
+                          <label className="flex items-center gap-2 text-[11px] font-medium text-text-secondary pointer-coarse:min-h-11">
                             <button
                               type="button"
                               role="switch"
@@ -1065,7 +1072,7 @@ export default function AdminInboxTable({
                           data-testid="inbox-export-link"
                           aria-label={`Export ${inbox.email}`}
                           title="Export mailbox…"
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-[5px] text-text-tertiary opacity-60 transition-all hover:bg-bg-muted hover:text-text-primary hover:opacity-100"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-[5px] text-text-tertiary transition-all hover:bg-bg-muted hover:text-text-primary"
                         >
                           <Download size={13} />
                         </Link>
@@ -1074,7 +1081,7 @@ export default function AdminInboxTable({
                           data-testid="inbox-delete-button"
                           onClick={() => handleDelete([inbox.email])}
                           aria-label={`Delete inbox ${inbox.email}`}
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-text-tertiary opacity-60 transition-all hover:bg-destructive/10 hover:text-destructive hover:opacity-100"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-text-tertiary transition-all hover:bg-destructive/10 hover:text-destructive"
                         >
                           <Trash2 size={13} />
                         </button>
@@ -1148,6 +1155,7 @@ function DisplayNameInput({ inbox, onCommit }: DisplayNameInputProps) {
     <input
       type="text"
       value={value}
+      title={value}
       onChange={(e) => setValue(e.currentTarget.value)}
       onBlur={() => onCommit(value)}
       onKeyDown={(e) => {
@@ -1479,7 +1487,7 @@ function TestInboxControl({ inbox, error, onChange }: TestInboxControlProps) {
 
   return (
     <div className="mt-2 max-w-[220px] space-y-1">
-      <label className="flex items-center gap-2 text-[11px] font-medium text-text-secondary">
+      <label className="flex items-center gap-2 text-[11px] font-medium text-text-secondary pointer-coarse:min-h-11">
         <button
           type="button"
           role="switch"
@@ -1566,7 +1574,7 @@ function PlusAddressesControl({
   const domain = at > 0 ? inbox.email.slice(at + 1) : "";
   return (
     <div className="mt-2 max-w-[220px] space-y-1">
-      <label className="flex items-center gap-2 text-[11px] font-medium text-text-secondary">
+      <label className="flex items-center gap-2 text-[11px] font-medium text-text-secondary pointer-coarse:min-h-11">
         <button
           type="button"
           role="switch"
@@ -1589,7 +1597,7 @@ function PlusAddressesControl({
         Accept plus addresses
       </label>
       <p className="text-[11px] font-light leading-snug text-text-tertiary">
-        Mail to {local}+anything@{domain} lands here.
+        When this is on, mail to {local}+anything@{domain} lands here.
       </p>
       {error && (
         <p
@@ -1709,6 +1717,7 @@ function SignatureEditor({ inbox, onCancel, onSave }: SignatureEditorProps) {
           content={html}
           onUpdate={setHtml}
           placeholder="Cheers, the Team"
+          ariaLabel="Signature"
           autoFocus
         />
       </div>
@@ -1756,7 +1765,7 @@ function Checkbox({ checked, onChange, ariaLabel }: CheckboxProps) {
         onChange();
       }}
       className={cn(
-        "flex h-4 w-4 shrink-0 items-center justify-center rounded-md border transition-colors",
+        "tap relative flex h-4 w-4 shrink-0 items-center justify-center rounded-md border transition-colors",
         checked
           ? "border-text-primary bg-accent text-accent-foreground"
           : "border-border bg-card hover:border-text-primary/40",

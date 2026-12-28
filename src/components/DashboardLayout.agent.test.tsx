@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Outlet, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Outlet, Route, Routes } from "react-router-dom";
 import DashboardLayout from "@/components/DashboardLayout";
 
 // Each layout's shell renders the shared toggle in its global actions; the
@@ -20,7 +20,6 @@ vi.mock("@/lib/preferences", () => ({ useUiTheme: () => "default" }));
 vi.mock("@/components/SendingPausedBanner", () => ({ default: () => null }));
 vi.mock("@/components/ComposeFab", () => ({ default: () => null }));
 vi.mock("@/pages/ComposeModal", () => ({ default: () => null }));
-vi.mock("@/components/Toaster", () => ({ default: () => null }));
 vi.mock("@/webmcp/registerTools", () => ({
   WebMcpTools: () => null,
 }));
@@ -37,7 +36,12 @@ vi.mock("@/components/AgentPanel", () => ({
 }));
 
 function Page() {
-  return <Outlet />;
+  return (
+    <>
+      <Link to="/lists">Lists</Link>
+      <Outlet />
+    </>
+  );
 }
 
 function renderLayout() {
@@ -46,6 +50,7 @@ function renderLayout() {
       <Routes>
         <Route element={<DashboardLayout />}>
           <Route path="/mail" element={<Page />} />
+          <Route path="/lists" element={<Page />} />
         </Route>
       </Routes>
     </MemoryRouter>,
@@ -94,5 +99,36 @@ describe("DashboardLayout agent panel", () => {
     Object.defineProperty(composing, "isComposing", { value: true });
     fireEvent(window, composing);
     expect(screen.getByTestId("agent-panel")).toBeTruthy();
+  });
+
+  it("on a narrow screen it neither opens by itself nor stays on the next page", () => {
+    window.localStorage.setItem("saasmail.agentPanelOpen", "true");
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(max-width: 1023.98px)",
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    try {
+      renderLayout();
+      expect(screen.queryByTestId("agent-panel")).toBeNull();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: /Toggle mail agent/ }),
+      );
+      expect(screen.getByTestId("agent-panel")).toBeTruthy();
+      const box = screen.getByLabelText("Message the mail agent");
+      fireEvent.change(box, { target: { value: "not sent yet" } });
+      fireEvent.click(screen.getByText("Lists"));
+      // Out of reach, with its chat and the text in it still there.
+      expect(screen.queryByRole("textbox")).toBeNull();
+      expect(screen.getByLabelText("Message the mail agent")).toBe(box);
+      expect((box as HTMLTextAreaElement).value).toBe("not sent yet");
+      // The choice made on a wide screen is kept for that screen.
+      expect(window.localStorage.getItem("saasmail.agentPanelOpen")).toBe(
+        "true",
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -4,11 +4,35 @@ export type ModelContextLike = {
   registerTool(descriptor: object, opts?: { signal?: AbortSignal }): unknown;
 };
 
+// One entry per tool the browser holds now, so removing one twice is harmless.
+const registrations = new Set<AbortController>();
+const countListeners = new Set<() => void>();
+let warned = false;
+
+/** How many tools are registered in this page now. */
+export function registeredToolCount(): number {
+  return registrations.size;
+}
+
+export function subscribeToolCount(listener: () => void): () => void {
+  countListeners.add(listener);
+  return () => countListeners.delete(listener);
+}
+
+function notifyCount() {
+  countListeners.forEach((listener) => listener());
+}
+
 let testOverride: ModelContextLike | null | undefined;
 
-/** Test seam: force the resolved model context (null = "unavailable"). */
+/**
+ * Test seam: force the resolved model context (null = "unavailable") and forget
+ * earlier registrations.
+ */
 export function __setModelContextForTests(mc: ModelContextLike | null) {
   testOverride = mc;
+  registrations.clear();
+  warned = false;
 }
 
 function nativeModelContext(): ModelContextLike | null {
@@ -41,15 +65,44 @@ export async function getModelContext(): Promise<ModelContextLike | null> {
 
 /**
  * Register one tool. Returns an unregister fn. If no model context is
- * available the call is a no-op and the returned fn does nothing, so callers
- * never need to branch on support.
+ * available, `cancelled` is already aborted, or the browser refuses the tool,
+ * the returned fn does nothing, so callers never need to branch on support.
+ *
+ * `mc.registerTool` may return a promise. It is not awaited, so one that never
+ * settles cannot keep the unregister fn from the caller; the tool counts once
+ * it resolves.
  */
 export async function registerTool(
   descriptor: WebMcpToolDescriptor,
+  cancelled?: AbortSignal,
 ): Promise<() => void> {
   const mc = await getModelContext();
-  if (!mc) return () => {};
+  if (!mc || cancelled?.aborted) return () => {};
   const controller = new AbortController();
-  mc.registerTool(descriptor as object, { signal: controller.signal });
-  return () => controller.abort();
+  const { signal } = controller;
+
+  const refused = (error: unknown) => {
+    // An abort of ours rejects a pending registration: that is no refusal.
+    if (signal.aborted || warned) return;
+    warned = true;
+    console.warn("WebMCP: the browser refused to register a tool.", error);
+  };
+
+  let result: unknown;
+  try {
+    result = mc.registerTool(descriptor as object, { signal });
+  } catch (error) {
+    refused(error);
+    return () => {};
+  }
+  Promise.resolve(result).then(() => {
+    if (signal.aborted) return;
+    registrations.add(controller);
+    notifyCount();
+  }, refused);
+
+  return () => {
+    controller.abort();
+    if (registrations.delete(controller)) notifyCount();
+  };
 }

@@ -18,7 +18,13 @@ vi.mock("@/lib/default-layout-settings", () => ({
   ],
 }));
 vi.mock("@/lib/use-draft-autosave", () => ({
-  useDraftAutosave: () => ({ clear: () => {} }),
+  useDraftAutosave: () => ({
+    holdForSend: () => ({
+      release: () => {},
+      draft: async () => undefined,
+      deleteIfUnchanged: async () => {},
+    }),
+  }),
 }));
 vi.mock("@/components/TiptapEditor", () => ({
   default: ({

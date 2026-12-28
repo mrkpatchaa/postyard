@@ -8,6 +8,8 @@ import {
   authFetch,
   getDb,
 } from "./helpers";
+import { emailTemplates } from "../db/email-templates.schema";
+import { inboxPermissions } from "../db/inbox-permissions.schema";
 import { suppressions } from "../db/suppressions.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import { outboxEmails } from "../db/outbox-emails.schema";
@@ -60,6 +62,43 @@ describe("email templates router", () => {
         }),
       });
       expect(res.status).toBe(400);
+    });
+
+    it("refuses a slug that is in use, without saying whose it is", async () => {
+      const stored = await createTestTemplate({
+        slug: "welcome",
+        fromAddress: "private@postyard.test",
+      });
+      const member = await createTestUser({
+        id: "slug-member",
+        email: "slug-member@example.com",
+        role: "member",
+      });
+      await getDb().insert(inboxPermissions).values({
+        userId: "slug-member",
+        email: "inbox@postyard.test",
+        createdAt: 1,
+        createdBy: null,
+      });
+      const res = await authFetch("/api/email-templates", {
+        apiKey: member.apiKey,
+        method: "POST",
+        body: JSON.stringify({
+          slug: "welcome",
+          name: "Mine",
+          subject: "Mine",
+          bodyHtml: "<p>Mine</p>",
+          fromAddress: "inbox@postyard.test",
+        }),
+      });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({
+        error:
+          "Another template already uses this slug. Choose a different one.",
+      });
+      expect(await getDb().select().from(emailTemplates)).toEqual([
+        expect.objectContaining(stored),
+      ]);
     });
 
     it("rejects a template whose sections do not parse", async () => {

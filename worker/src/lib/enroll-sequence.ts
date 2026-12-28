@@ -1,16 +1,23 @@
 import { AUDIT_ACTIONS } from "./audit/events";
 import { recordAudit } from "./audit/record";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { nanoid } from "nanoid";
 import { people } from "../db/people.schema";
 import { sequenceEmails } from "../db/sequence-emails.schema";
 import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
 import { sequences } from "../db/sequences.schema";
+import { findPersonIdByEmail } from "./find-person";
 import { assertInboxAllowed, type AllowedInboxes } from "./inbox-permissions";
 import { isDemoMode } from "./is-dev";
 import type { TemplateVariables } from "./interpolate";
+import { findOrCreatePersonId } from "./sent-bookkeeping";
 import type { SequenceEmailMessage } from "./sequence-processor";
+import {
+  canUseTemplate,
+  templatesBySlug,
+  usableSequences,
+} from "./template-access";
 
 export type EnrollSequenceInput = {
   personId?: string;
@@ -27,6 +34,8 @@ export type EnrollSequenceParams = {
   sequenceId: string;
   input: EnrollSequenceInput;
   allowed: AllowedInboxes;
+  /** The user who enrolls, whose `allowed` this is. */
+  enrolledBy: string;
 };
 
 export type EnrollmentRecord = {
@@ -63,7 +72,8 @@ export type EnrollSequenceFailure = {
     | "SEQUENCE_NOT_FOUND"
     | "PERSON_NOT_FOUND"
     | "ALREADY_ENROLLED"
-    | "NO_STEPS_REMAINING";
+    | "NO_STEPS_REMAINING"
+    | "TEMPLATE_NOT_FOUND";
   message: string;
 };
 
@@ -90,7 +100,7 @@ function snapToNextHour(timestampSeconds: number): number {
 export async function enrollPersonInSequence(
   params: EnrollSequenceParams,
 ): Promise<EnrollSequenceResult> {
-  const { db, env, sequenceId, input, allowed } = params;
+  const { db, env, sequenceId, input, allowed, enrolledBy } = params;
   const {
     personId: inputPersonId,
     personEmail,
@@ -112,7 +122,10 @@ export async function enrollPersonInSequence(
     .where(eq(sequences.id, sequenceId))
     .limit(1);
 
-  if (seqRows.length === 0) {
+  // Every step counts, skipped ones too: the caller sees all of a sequence or
+  // none of it. Before the contact below is created.
+  const [sequence] = await usableSequences(db, allowed, seqRows);
+  if (!sequence) {
     return {
       ok: false,
       code: "SEQUENCE_NOT_FOUND",
@@ -120,11 +133,43 @@ export async function enrollPersonInSequence(
     };
   }
 
-  // Resolve person: by ID, or by email (create if needed)
+  // Filter out skipped steps
+  const activeSteps = sequence.steps.filter(
+    (s) => !skipSteps.includes(s.order),
+  );
+
+  if (activeSteps.length === 0) {
+    return {
+      ok: false,
+      code: "NO_STEPS_REMAINING",
+      message: "At least one step must remain after skipping",
+    };
+  }
+
+  // A step whose template was deleted could never send.
+  const templates = await templatesBySlug(
+    db,
+    activeSteps.map((s) => s.templateSlug),
+  );
+  const missing = activeSteps.find(({ templateSlug }) => {
+    const template = templates.get(templateSlug);
+    return !template || !canUseTemplate(allowed, template);
+  });
+  if (missing) {
+    return {
+      ok: false,
+      code: "TEMPLATE_NOT_FOUND",
+      message: `Template "${missing.templateSlug}" not found`,
+    };
+  }
+
+  // Resolve person: by ID, or by email (create if needed). Last of the checks,
+  // so a refused call leaves no new contact behind.
   let personId: string;
+  let email: string;
   if (inputPersonId) {
     const personRows = await db
-      .select({ id: people.id })
+      .select({ email: people.email })
       .from(people)
       .where(eq(people.id, inputPersonId))
       .limit(1);
@@ -136,69 +181,22 @@ export async function enrollPersonInSequence(
       };
     }
     personId = inputPersonId;
+    email = personRows[0].email.toLowerCase();
   } else {
     // personEmail is guaranteed by the schema refinement
-    const existing = await db
+    email = personEmail!.trim().toLowerCase();
+    // The lowercase row first: an older one may differ from it by capitals.
+    const exact = await db
       .select({ id: people.id })
       .from(people)
-      .where(eq(people.email, personEmail!))
+      .where(eq(people.email, email))
       .limit(1);
-
-    if (existing.length > 0) {
-      personId = existing[0].id;
-    } else {
-      personId = nanoid();
-      await db.insert(people).values({
-        id: personId,
-        email: personEmail!,
-        name: null,
-        lastEmailAt: now,
-        unreadCount: 0,
-        totalCount: 0,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
+    personId =
+      exact[0]?.id ??
+      (await findPersonIdByEmail(db, email)) ??
+      (await findOrCreatePersonId(db, email, now));
   }
 
-  // Check person is not already in an active sequence
-  const existingEnrollment = await db
-    .select({ id: sequenceEnrollments.id })
-    .from(sequenceEnrollments)
-    .where(
-      and(
-        eq(sequenceEnrollments.personId, personId),
-        eq(sequenceEnrollments.status, "active"),
-      ),
-    )
-    .limit(1);
-
-  if (existingEnrollment.length > 0) {
-    return {
-      ok: false,
-      code: "ALREADY_ENROLLED",
-      message: "Person is already in an active sequence",
-    };
-  }
-
-  const steps: Array<{
-    order: number;
-    templateSlug: string;
-    delayHours: number;
-  }> = JSON.parse(seqRows[0].steps);
-
-  // Filter out skipped steps
-  const activeSteps = steps.filter((s) => !skipSteps.includes(s.order));
-
-  if (activeSteps.length === 0) {
-    return {
-      ok: false,
-      code: "NO_STEPS_REMAINING",
-      message: "At least one step must remain after skipping",
-    };
-  }
-
-  // Create enrollment
   const enrollmentId = nanoid();
   const enrollment = {
     id: enrollmentId,
@@ -210,9 +208,8 @@ export async function enrollPersonInSequence(
     enrolledAt: now,
     cancelledAt: null,
   };
-  await db.insert(sequenceEnrollments).values(enrollment);
 
-  // Create outbox emails with computed schedule
+  // Outbox emails with computed schedule
   // First email sends immediately; subsequent emails accumulate delays from
   // snapToNextHour(now) so each step fires delayHours after the previous one.
   const baseTime = snapToNextHour(now);
@@ -231,23 +228,80 @@ export async function enrollPersonInSequence(
       stepOrder: step.order,
       templateSlug: step.templateSlug,
       scheduledAt: isFirstEmail ? now : baseTime + cumulativeHours * 3600,
-      // In demo mode there is no queue/cron to advance "queued" emails, so
-      // leave everything as "pending" — the records exist for the UI to show
-      // but nothing is dispatched.
-      status: isDemoMode(env) ? "pending" : isFirstEmail ? "queued" : "pending",
+      // The first one too: if its push below fails, the hourly run takes it.
+      status: "pending",
       sentAt: null,
       sentEmailId: null,
     };
   });
 
-  await db.insert(sequenceEmails).values(scheduledEmails);
+  // What the delivery checks; it stays out of the answer to the caller.
+  const storedEmails = scheduledEmails.map((email) => ({
+    ...email,
+    templateId: templates.get(email.templateSlug)!.id,
+  }));
+
+  // One batch, with the check inside the write, so calls that arrive together
+  // enroll once. The person is matched by id as well as by address: SQLite's
+  // lower() folds ASCII only. The emails travel as one JSON parameter to stay
+  // under D1's limit of 100 bound parameters. Both selects list every column
+  // in schema order.
+  const [inserted] = await db.batch([
+    db.insert(sequenceEnrollments).select(
+      sql`SELECT ${enrollmentId}, ${sequenceId}, ${personId}, ${enrollment.status},
+            ${enrollment.variables}, ${fromAddress}, ${now}, NULL, ${enrolledBy}
+          WHERE NOT EXISTS (
+            SELECT 1 FROM sequence_enrollments e
+            JOIN people p ON p.id = e.person_id
+            WHERE e.status = 'active'
+              AND (e.person_id = ${personId} OR lower(p.email) = ${email})
+          )`,
+    ),
+    db.insert(sequenceEmails).select(
+      sql`SELECT value ->> 'id', value ->> 'enrollmentId', value ->> 'stepOrder',
+            value ->> 'templateSlug', value ->> 'scheduledAt',
+            value ->> 'status', value ->> 'sentAt', value ->> 'sentEmailId',
+            value ->> 'templateId', NULL
+          FROM json_each(${JSON.stringify(storedEmails)})
+          WHERE EXISTS (
+            SELECT 1 FROM sequence_enrollments WHERE id = ${enrollmentId}
+          )`,
+    ),
+  ]);
+
+  if (inserted.meta.changes === 0) {
+    return {
+      ok: false,
+      code: "ALREADY_ENROLLED",
+      message: "Person is already in an active sequence",
+    };
+  }
 
   // Immediately queue the first email so it sends without waiting for cron.
   // Skipped in demo mode where no EMAIL_QUEUE binding exists.
   if (!isDemoMode(env)) {
     const firstEmail = scheduledEmails[0];
     const message: SequenceEmailMessage = { sequenceEmailId: firstEmail.id };
-    await env.EMAIL_QUEUE.send(message);
+    try {
+      await env.EMAIL_QUEUE.send(message);
+      await db
+        .update(sequenceEmails)
+        .set({ status: "queued", queuedAt: now })
+        .where(
+          and(
+            eq(sequenceEmails.id, firstEmail.id),
+            // The consumer may have sent it already.
+            eq(sequenceEmails.status, "pending"),
+          ),
+        );
+      firstEmail.status = "queued";
+    } catch (error) {
+      // The person is enrolled: the step stays due, for the hourly run.
+      console.error(
+        `[sequence] first step ${firstEmail.id} waits for the hourly run:`,
+        error,
+      );
+    }
   }
 
   await recordAudit(db, {

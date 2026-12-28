@@ -173,7 +173,7 @@ test.describe.serial("inboxes CRUD", () => {
     const toggle = row().getByTestId("inbox-plus-addresses-toggle");
     await expect(toggle).toHaveAttribute("aria-checked", "false");
     await expect(row()).toContainText(
-      "Mail to plus-ui+anything@e2e.test lands here.",
+      "When this is on, mail to plus-ui+anything@e2e.test lands here.",
     );
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-checked", "true");

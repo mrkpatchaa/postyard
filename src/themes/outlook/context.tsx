@@ -4,12 +4,15 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
+import { useNavigate } from "react-router-dom";
 import type { ComposePrefill } from "@/pages/ComposeModal";
 import { fetchStats } from "@/lib/api";
 import { useLayoutSettings } from "@/lib/preferences";
+import { focusCompose } from "./ComposeForm";
 import { DEFAULT_FAVORITES, type SwipeAction } from "./lib";
 
 /**
@@ -154,8 +157,15 @@ interface OutlookContextValue extends LayoutPrefs {
     extras?: { files?: File[]; error?: string },
   ) => void;
   closeCompose: () => void;
+  /**
+   * Leaves the new-mail form for `then`, when one is open: it closes as with
+   * its own Close button, and stays when its text could be kept nowhere.
+   */
+  leaveCompose: (then?: () => void) => void;
+  /** The open form says how it closes. Call the result to end. */
+  registerLeave: (leave: (then?: () => void) => void) => () => void;
   /** The shared bottom-right tray, for flows the theme does not own. */
-  openTrayCompose: (prefill?: ComposePrefill) => void;
+  openTrayCompose: (prefill?: ComposePrefill, contextKey?: string) => void;
   settingsOpen: boolean;
   setSettingsOpen: (open: boolean) => void;
   shortcutsOpen: boolean;
@@ -176,7 +186,7 @@ export function OutlookProvider({
   onTrayCompose,
 }: {
   children: ReactNode;
-  onTrayCompose: (prefill?: ComposePrefill) => void;
+  onTrayCompose: (prefill?: ComposePrefill, contextKey?: string) => void;
 }) {
   // Saved to the account (follows the user across devices).
   const [rawLayout, updateLayout] = useLayoutSettings(
@@ -224,11 +234,15 @@ export function OutlookProvider({
     [narrow, setLayout],
   );
 
+  const openRef = useRef(false);
+  openRef.current = !!compose;
   const openCompose = useCallback(
     (
       prefill?: ComposePrefill | null,
       extras?: { files?: File[]; error?: string },
     ) => {
+      // "New mail" while one is being written goes back to that one.
+      if (openRef.current && !prefill) return focusCompose();
       setCompose((prev) => ({
         id: (prev?.id ?? 0) + 1,
         prefill: prefill ?? null,
@@ -238,6 +252,20 @@ export function OutlookProvider({
     [],
   );
   const closeCompose = useCallback(() => setCompose(null), []);
+  const leaveRef = useRef<((then?: () => void) => void) | null>(null);
+  const registerLeave = useCallback((leave: (then?: () => void) => void) => {
+    leaveRef.current = leave;
+    return () => {
+      if (leaveRef.current === leave) leaveRef.current = null;
+    };
+  }, []);
+  const leaveCompose = useCallback((then?: () => void) => {
+    if (leaveRef.current) leaveRef.current(then);
+    else {
+      setCompose(null);
+      then?.();
+    }
+  }, []);
 
   const value = useMemo<OutlookContextValue>(
     () => ({
@@ -253,6 +281,8 @@ export function OutlookProvider({
       compose,
       openCompose,
       closeCompose,
+      leaveCompose,
+      registerLeave,
       openTrayCompose: onTrayCompose,
       settingsOpen,
       setSettingsOpen,
@@ -276,6 +306,8 @@ export function OutlookProvider({
       compose,
       openCompose,
       closeCompose,
+      leaveCompose,
+      registerLeave,
       onTrayCompose,
       settingsOpen,
       shortcutsOpen,
@@ -294,6 +326,16 @@ export function useOutlook(): OutlookContextValue {
   const ctx = useContext(OutlookContext);
   if (!ctx) throw new Error("useOutlook must be used inside OutlookShell");
   return ctx;
+}
+
+/** Goes to a page as the open new-mail form's Close button would let it. */
+export function useGo(): (to: string) => void {
+  const { leaveCompose } = useOutlook();
+  const navigate = useNavigate();
+  return useCallback(
+    (to) => leaveCompose(() => navigate(to)),
+    [leaveCompose, navigate],
+  );
 }
 
 /** Media query hook. */

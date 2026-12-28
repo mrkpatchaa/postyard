@@ -27,7 +27,8 @@ export type PublicAuthFailure = {
  * "Password too short"). Anything else is an internal failure: a D1 error's
  * message names the statement it was running, and on these routes its bound
  * parameters are the credentials being registered. That text goes to the log
- * and never into a response body.
+ * (without those values: `db/query-error.ts` removes them) and never into a
+ * response body.
  *
  * `instanceof` fails closed — an error that is not the `APIError` subclass
  * takes the generic branch — which is the direction a mistake here should go.
@@ -51,8 +52,10 @@ export function publicAuthFailure(
   if (err instanceof APIError && isClientError(err.statusCode)) {
     return { body: err.message, internal: null };
   }
-  return {
-    body: fallback,
-    internal: err instanceof Error ? err.message : "unknown error",
-  };
+  if (!(err instanceof Error)) {
+    return { body: fallback, internal: "unknown error" };
+  }
+  // A failed query's message is only the statement: why it failed is the cause.
+  const reason = err.cause instanceof Error ? `: ${err.cause.message}` : "";
+  return { body: fallback, internal: `${err.message}${reason}` };
 }

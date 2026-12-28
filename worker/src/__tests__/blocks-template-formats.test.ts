@@ -329,6 +329,15 @@ describe("a block-authored campaign sends through the campaign path", () => {
     return (await res.json()) as any;
   }
 
+  /** What a send does first: leave draft, then snapshot. */
+  async function freeze(id: string) {
+    await getDb()
+      .update(campaigns)
+      .set({ status: "preparing" })
+      .where(eq(campaigns.id, id));
+    return snapshotCampaign(getDb(), id, now());
+  }
+
   it("copies the template's compiled content into the campaign at creation", async () => {
     const campaign = await seedCampaignFromBlockTemplate();
 
@@ -341,7 +350,7 @@ describe("a block-authored campaign sends through the campaign path", () => {
   it("snapshots the campaign's own body and derives a text part from it", async () => {
     const campaign = await seedCampaignFromBlockTemplate();
 
-    expect(await snapshotCampaign(getDb(), campaign.id, now())).toBeNull();
+    expect(await freeze(campaign.id)).toBeNull();
 
     const [row] = await getDb()
       .select()
@@ -356,7 +365,7 @@ describe("a block-authored campaign sends through the campaign path", () => {
 
   it("leaves template variables in the snapshot for per-recipient interpolation", async () => {
     const campaign = await seedCampaignFromBlockTemplate();
-    await snapshotCampaign(getDb(), campaign.id, now());
+    await freeze(campaign.id);
 
     const [row] = await getDb()
       .select()
@@ -400,7 +409,7 @@ describe("a block-authored campaign sends through the campaign path", () => {
     });
     await getDb().delete(emailTemplates);
 
-    expect(await snapshotCampaign(getDb(), campaign.id, now())).toBeNull();
+    expect(await freeze(campaign.id)).toBeNull();
     const [row] = await getDb()
       .select()
       .from(campaigns)

@@ -1,4 +1,4 @@
-import type { GroupedItem, MailCategory } from "@/lib/api";
+import type { GroupedItem, GroupedPerson, MailCategory } from "@/lib/api";
 
 /** Row-level mail actions the list, rows, menus and conversation share. */
 export interface RowActions {
@@ -25,6 +25,15 @@ export interface RowActions {
    */
   moveToCategory: (items: GroupedItem[], category: MailCategory) => void;
   markRead: (items: GroupedItem[]) => void;
+  /**
+   * Mark only these messages read: the ones the open conversation shows.
+   * `opened`: the conversation was just opened, so Undo marks it unread.
+   */
+  markShown: (
+    item: GroupedPerson,
+    emailIds: string[],
+    opts?: { opened?: boolean },
+  ) => void;
   markUnread: (items: GroupedItem[]) => Promise<void>;
   snooze: (items: GroupedItem[], until: number) => void;
   /** Opens the snooze picker for these rows. */

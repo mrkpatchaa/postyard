@@ -1,8 +1,16 @@
-import { describe, it, expect, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
 import { createDb } from "../db/client";
-import { applyMigrations, cleanDb, getDb, withQueryBudget } from "./helpers";
+import {
+  applyMigrations,
+  authFetch,
+  cleanDb,
+  createTestUser,
+  getDb,
+  withQueryBudget,
+  withWriteBefore,
+} from "./helpers";
 import { asyncJobs } from "../db/async-jobs.schema";
 import { campaignLinks } from "../db/campaign-links.schema";
 import { campaignRecipients } from "../db/campaign-recipients.schema";
@@ -24,7 +32,7 @@ import {
   snapshotCampaign,
 } from "../lib/campaign-sender";
 import { htmlToText } from "../lib/html-to-text";
-import { attemptOutboxRow } from "../lib/outbox";
+import { attemptOutboxRow, processOutbox } from "../lib/outbox";
 import { verifyUnsubscribeToken } from "../lib/unsubscribe-token";
 import type {
   EmailSender,
@@ -419,6 +427,57 @@ describe("runCampaignFanOutPage", () => {
   });
 });
 
+describe("a cancel or a delete while a page runs", () => {
+  const cancel = () =>
+    getDb()
+      .update(campaigns)
+      .set({ status: "cancelled" })
+      .where(eq(campaigns.id, CAMPAIGN));
+  const remove = () => getDb().delete(campaigns);
+
+  it.each([
+    ["cancelled", "sending step", cancel, /^update "campaigns"/i],
+    ["deleted", "sending step", remove, /^update "campaigns"/i],
+    ["cancelled", "recipients", cancel, /^insert into "campaign_recipients"/i],
+    ["deleted", "recipients", remove, /^insert into "campaign_recipients"/i],
+  ])(
+    "adds nobody to a campaign %s before the %s",
+    async (_how, _step, other, statement) => {
+      await seed({ members: 2 });
+      await snapshotCampaign(getDb(), CAMPAIGN, now());
+      await withWriteBefore(statement, other, () =>
+        runCampaignFanOutPage(createDb(env), cfEnv(), CAMPAIGN, JOB),
+      );
+
+      expect(await getDb().select().from(campaignRecipients)).toHaveLength(0);
+      for (const campaign of await getDb().select().from(campaigns)) {
+        expect(campaign.status).toBe("cancelled");
+      }
+      const [job] = await getDb().select().from(asyncJobs);
+      expect(job).toMatchObject({ cursor: null, processedRows: 0 });
+    },
+  );
+
+  it.each([
+    ["cancelled", cancel],
+    ["deleted", remove],
+  ])("sends nothing more once it is %s", async (_how, other) => {
+    await seed({ members: 1 });
+    await snapshotCampaign(getDb(), CAMPAIGN, now());
+    await runCampaignFanOutPage(getDb(), cfEnv(), CAMPAIGN, JOB);
+    const [recipient] = await getDb().select().from(campaignRecipients);
+    await other();
+
+    const sender = fakeSender(OK);
+    expect(
+      await sendCampaignRecipient(getDb(), cfEnv(), sender, recipient.id),
+    ).toBe("skipped");
+    expect(sender.calls).toHaveLength(0);
+    const [left] = await getDb().select().from(campaignRecipients);
+    expect(left.status).toBe("queued");
+  });
+});
+
 describe("sendCampaignRecipient", () => {
   async function fanOut(members = 1) {
     await seed({ members });
@@ -598,6 +657,107 @@ describe("sendCampaignRecipient", () => {
     )[0];
     // Never "sent": that would hide that a subscriber did not get it.
     expect(c.status).toBe("completed_with_failures");
+  });
+});
+
+describe("a retry that waits in the outbox when its campaign is cancelled", () => {
+  const REASON = "This message's campaign was cancelled, so it is not sent.";
+  const cancel = () =>
+    getDb()
+      .update(campaigns)
+      .set({ status: "cancelled" })
+      .where(eq(campaigns.id, CAMPAIGN));
+
+  /** One recipient whose first attempt failed for now, and is due again. */
+  async function seedWaiting() {
+    await seed({ members: 1 });
+    await snapshotCampaign(getDb(), CAMPAIGN, now());
+    await runCampaignFanOutPage(getDb(), cfEnv(), CAMPAIGN, JOB);
+    const [recipient] = await getDb().select().from(campaignRecipients);
+    expect(
+      await sendCampaignRecipient(
+        getDb(),
+        cfEnv(),
+        fakeSender(TRANSIENT),
+        recipient.id,
+      ),
+    ).toBe("retrying");
+    await getDb().update(outboxEmails).set({ nextRetryAt: 0 });
+  }
+  const provider = () => vi.fn(async () => ({ messageId: "<p@example.com>" }));
+  const hourlyRun = (send: ReturnType<typeof provider>) =>
+    processOutbox({
+      ...cfEnv(),
+      DB: env.DB,
+      // Another provider's key would win over the binding.
+      RESEND_API_KEY: undefined,
+      EMAIL: { send },
+    } as never);
+  const state = async () => {
+    const [row] = await getDb().select().from(outboxEmails);
+    const [recipient] = await getDb().select().from(campaignRecipients);
+    return { row, recipient };
+  };
+
+  it("is not sent, and ends once with the reason", async () => {
+    await seedWaiting();
+    await cancel();
+    const send = provider();
+    await hourlyRun(send);
+
+    expect(send).not.toHaveBeenCalled();
+    const ended = await state();
+    expect(ended.row).toMatchObject({ status: "failed", lastError: REASON });
+    expect(ended.recipient).toMatchObject({
+      status: "permanent_failed",
+      lastError: REASON,
+    });
+    const { apiKey } = await createTestUser();
+    const detail = await authFetch(`/api/campaigns/${CAMPAIGN}`, { apiKey });
+    expect(await detail.json()).toMatchObject({
+      status: "cancelled",
+      stats: { targeted: 1, delivered: 0, permanentFailed: 1 },
+    });
+
+    // Retrying it by hand says why not, and a later run changes nothing.
+    const retry = await authFetch(`/api/outbox/${ended.row.id}/retry`, {
+      apiKey,
+      method: "POST",
+    });
+    expect(retry.status).toBe(409);
+    expect(await retry.json()).toEqual({ error: REASON });
+    await hourlyRun(send);
+    expect(send).not.toHaveBeenCalled();
+    expect(await state()).toEqual(ended);
+  });
+
+  it("is not sent when the cancel lands between the run's read and its claim", async () => {
+    await seedWaiting();
+    const send = provider();
+    await withWriteBefore(
+      /^update "outbox_emails" set "attempts"/i,
+      cancel,
+      () => hourlyRun(send),
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect((await state()).row).toMatchObject({
+      status: "pending",
+      attempts: 1,
+    });
+
+    await hourlyRun(send);
+    expect(send).not.toHaveBeenCalled();
+    const { row, recipient } = await state();
+    expect(row.status).toBe("failed");
+    expect(recipient.status).toBe("permanent_failed");
+  });
+
+  it("still goes out while the campaign is being sent", async () => {
+    await seedWaiting();
+    const send = provider();
+    await hourlyRun(send);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((await state()).row.status).toBe("bookkeeping_pending");
   });
 });
 
@@ -986,6 +1146,75 @@ describe("multi-page fan-out", () => {
     const recipients = await getDb().select().from(campaignRecipients);
     expect(recipients).toHaveLength(150);
     expect(new Set(recipients.map((r) => r.contactId)).size).toBe(150);
+  });
+
+  const markStalled = () =>
+    getDb()
+      .update(campaigns)
+      .set({ status: "stalled" })
+      .where(eq(campaigns.id, CAMPAIGN));
+
+  it("goes on from its cursor when a page arrives after the campaign was marked stalled", async () => {
+    await seedMany(150);
+    await snapshotCampaign(getDb(), CAMPAIGN, now());
+    await runCampaignFanOutPage(getDb(), cfEnv(), CAMPAIGN, JOB);
+    await markStalled();
+
+    await runCampaignFanOutPage(getDb(), cfEnv(), CAMPAIGN, JOB);
+
+    expect(await getDb().select().from(campaignRecipients)).toHaveLength(150);
+    expect((await job()).status).toBe("completed");
+    const [c] = await getDb().select().from(campaigns);
+    expect(c.status).toBe("sending");
+    expect(c.statsTargeted).toBe(150);
+  });
+
+  it("mails nobody twice when a stalled campaign replays a page it had sent", async () => {
+    await seedMany(150);
+    await snapshotCampaign(getDb(), CAMPAIGN, now());
+    await runCampaignFanOutPage(getDb(), cfEnv(), CAMPAIGN, JOB);
+    const [done, waiting] = await getDb().select().from(campaignRecipients);
+    const sender = fakeSender(OK);
+    await sendCampaignRecipient(getDb(), cfEnv(), sender, done.id);
+    // This one waits in the outbox for a retry.
+    await sendCampaignRecipient(
+      getDb(),
+      cfEnv(),
+      fakeSender(TRANSIENT),
+      waiting.id,
+    );
+    await markStalled();
+    // The page was sent, and its cursor never moved.
+    await getDb()
+      .update(asyncJobs)
+      .set({ cursor: null, processedRows: 0 })
+      .where(eq(asyncJobs.id, JOB));
+
+    await runToCompletion();
+    for (const { id } of [done, waiting])
+      expect(await sendCampaignRecipient(getDb(), cfEnv(), sender, id)).toBe(
+        "skipped",
+      );
+
+    const recipients = await getDb().select().from(campaignRecipients);
+    expect(recipients).toHaveLength(150);
+    expect(new Set(recipients.map((r) => r.contactId)).size).toBe(150);
+    expect(recipients.find((r) => r.id === waiting.id)?.status).toBe(
+      "retrying",
+    );
+    // The outbox still delivers the one it holds, once.
+    const [row] = await getDb().select().from(outboxEmails);
+    await getDb()
+      .update(outboxEmails)
+      .set({ nextRetryAt: now() - 1 });
+    expect(await attemptOutboxRow(getDb(), cfEnv(), sender, row.id)).toBe(
+      "sent",
+    );
+    await reconcileCampaignBookkeeping(getDb(), cfEnv());
+    expect(
+      await sendCampaignRecipient(getDb(), cfEnv(), sender, waiting.id),
+    ).toBe("skipped");
+    expect(sender.calls.map((c) => c.to)).toEqual([done.email, waiting.email]);
   });
 
   it("stops enumerating when the campaign is cancelled mid-run", async () => {

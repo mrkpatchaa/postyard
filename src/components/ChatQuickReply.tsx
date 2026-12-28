@@ -1,18 +1,37 @@
-import { beginSend, finishSend, sendKeyProblem } from "@/lib/send-key";
+import {
+  beginSend,
+  finishSend,
+  forgetSendKey,
+  resumeSend,
+  sendKeyProblem,
+} from "@/lib/send-key";
+import {
+  dropCopy,
+  dropSending,
+  hasSignedOut,
+  keepCopy,
+  mayHaveGone,
+  readCopy,
+  registerComposer,
+  type ChatTarget,
+  type CopyOwner,
+} from "@/lib/draft-copy";
+import {
+  keepAsDraft,
+  holdSlot,
+  keepInTab,
+  ownSlot,
+  type UnsentText,
+} from "@/lib/unsent-text";
+import type { DraftValues } from "@/lib/use-draft-autosave";
+import { useCopyOwner } from "@/lib/use-copy-owner";
 import { useState, useRef, useEffect } from "react";
 import { Maximize2 } from "lucide-react";
-import {
-  replyToEmail,
-  sendEmail,
-  fetchDraft,
-  deleteDraft,
-  saveDraft,
-  type CcEntry,
-} from "@/lib/api";
+import { replyToEmail, sendEmail, type CcEntry } from "@/lib/api";
 import { sendWithUndo } from "@/lib/undo-send";
 import { useCommonSettings } from "@/lib/default-layout-settings";
-import { showToast } from "@/lib/toast";
 import { dispatchEmailSent } from "@/lib/email-events";
+import { NO_SUBJECT, plainSubject, replySubject } from "@/lib/subject";
 import { serverErrorMessage } from "@/lib/error-message";
 import AttachmentPicker from "@/components/AttachmentPicker";
 import SendingPausedNotice from "@/components/SendingPausedNotice";
@@ -30,6 +49,13 @@ interface ChatQuickReplyProps {
   latestReceivedEmailId: string | null; // What we reply to; if null, send as new email
   /** Recipient address when no reply target exists; "" sends nothing. */
   personEmail: string;
+  /** Subject of the message it answers or, with no reply target, goes on from. */
+  subject?: string | null;
+  /**
+   * What names the conversation however its messages change; `personEmail` if
+   * unset. Unsent text is kept under it.
+   */
+  conversationKey?: string;
   /**
    * CC list to carry over from the original message — chat bubbles
    * default to "reply-all" semantics so group conversations stay
@@ -53,7 +79,17 @@ interface ChatQuickReplyProps {
    * that need the full editor (different sender identity, CC a
    * teammate, attachments, custom subject).
    */
-  onOpenCompose?: () => void;
+  onOpenCompose?: (text: MovedText) => void;
+}
+
+/** What the box hands to the full editor: from then on it is there only. */
+export interface MovedText {
+  values: DraftValues;
+  files: File[];
+  recipient: "reply_to" | "sender";
+  target: ChatTarget;
+  /** It may have been sent: it has a draft slot and a key already. */
+  text: UnsentText | null;
 }
 
 // Wrap user-entered plain text into the minimal HTML the existing reply route
@@ -76,35 +112,42 @@ function plainTextToHtml(text: string): string {
     .join("");
 }
 
-// Flatten a draft's HTML body to the plain text this textarea holds. Mirrors
-// the DOMParser approach used elsewhere for chat bubbles.
-function htmlToPlainText(html: string): string {
-  return (
-    new DOMParser().parseFromString(html, "text/html").body.textContent ?? ""
-  );
-}
+const withBody = (draft: DraftValues, bodyText: string): DraftValues => ({
+  ...draft,
+  bodyHtml: plainTextToHtml(bodyText),
+  bodyText,
+});
+
+/** How long after the last key the text is kept in the tab. */
+const KEEP_AFTER_MS = 300;
 
 /**
- * Messages whose send was undone or failed after their conversation closed,
- * by draft slot. The box takes its message back when that conversation opens
- * again in this tab. A reply's text is also saved as a server draft, which
- * survives a reload; attachments cannot be saved in a draft, so they are only
- * kept here.
+ * What each closed box held, by user and conversation. The box takes it back
+ * when that conversation opens again in this tab. The text is in the tab's
+ * storage too, which survives a reload; attachments cannot be.
  */
-const keptMessages = new Map<string, { text: string; files: File[] }>();
+const keptMessages = new Map<
+  string,
+  {
+    written: string;
+    files: File[];
+    target: ChatTarget | null;
+    /** Void once they sign out. */
+    owner: CopyOwner | null;
+  }
+>();
 
-function draftSlotOf(
-  replyId: string | null,
-  inboxAddress: string,
-  personEmail: string,
-): string {
-  return replyId ? `reply:${replyId}` : `quick:${inboxAddress}:${personEmail}`;
+function keptFor(key: string) {
+  const kept = keptMessages.get(key);
+  return kept && !hasSignedOut(kept.owner) ? kept : undefined;
 }
 
 export default function ChatQuickReply({
   inboxAddress,
   latestReceivedEmailId,
   personEmail,
+  subject,
+  conversationKey = personEmail,
   replyCc,
   replyRecipients = [],
   customer,
@@ -117,58 +160,199 @@ export default function ChatQuickReply({
   useEffect(() => {
     setReplyToSender(false);
   }, [latestReceivedEmailId]);
+  // A text that was sent and came back is still for what it was sent to, with
+  // its key, whatever came in meanwhile. Any other text is for the newest.
+  const [ownTarget, setOwnTarget] = useState<ChatTarget | null>(null);
+  const ownTargetRef = useRef(ownTarget);
+  function keepTarget(own: ChatTarget | null) {
+    ownTargetRef.current = own;
+    setOwnTarget(own);
+  }
+  const target: ChatTarget = ownTarget ?? {
+    emailId: latestReceivedEmailId,
+    to: personEmail,
+    cc: replyCc ?? [],
+    replyRecipients,
+    customer: customer ?? null,
+    subject: subject ?? null,
+    toSender: replyToSender,
+  };
+  const isEarlier =
+    !!target.emailId && target.emailId !== latestReceivedEmailId;
   const [error, setError] = useState<string | null>(null);
   const [files, setFiles] = useState<File[]>([]);
   const ref = useRef<HTMLTextAreaElement | null>(null);
-  // Which reply target we've already restored a saved draft for, so we fetch
-  // once per email and never clobber text the user is typing.
-  const restoredForRef = useRef<string | null>(null);
   const [{ undoSendSeconds }] = useCommonSettings();
-  const mountedRef = useRef(true);
+  // The text is kept in the tab under the conversation, not the message it
+  // answers: new mail changes that one while the box stays open.
+  const copyOwner = useCopyOwner();
+  const boxSlot = `box:${inboxAddress}:${conversationKey}`;
+  const keptKey = `${copyOwner?.userId ?? ""}:${boxSlot}`;
+  // One key per message typed here: every attempt sends it, a sent message
+  // forgets it.
+  const sendContext = `send:${boxSlot}`;
+  // The conversation on screen, null once the box is gone.
+  const shownRef = useRef<string | null>(keptKey);
   useEffect(() => {
-    mountedRef.current = true;
+    shownRef.current = keptKey;
     return () => {
-      mountedRef.current = false;
+      shownRef.current = null;
     };
-  }, []);
-
-  // A message kept after its conversation closed comes back first (so the
-  // saved draft below, which holds the same text, doesn't add it twice).
-  const draftSlot = draftSlotOf(
-    latestReceivedEmailId,
-    inboxAddress,
-    personEmail,
+  }, [keptKey]);
+  const textRef = useRef(text);
+  textRef.current = text;
+  // What came back and may have been sent: it has a draft slot of its own, with
+  // its key, and still answers what it answered. All else is kept in the box's.
+  const returnedRef = useRef<{ text: UnsentText; draft: DraftValues } | null>(
+    null,
   );
-  useEffect(() => {
-    const kept = keptMessages.get(draftSlot);
-    if (!kept) return;
-    keptMessages.delete(draftSlot);
-    setText((cur) => (cur.trim() ? `${kept.text}\n${cur}` : kept.text));
-    setFiles((cur) => [...kept.files, ...cur]);
-  }, [draftSlot]);
+  const followsReplyTo = target.replyRecipients.length > 0 && !target.toSender;
+  /** While it is in the box, no list shows it. */
+  const releaseRef = useRef<(() => void) | null>(null);
+  function setReturned(returned: typeof returnedRef.current) {
+    releaseRef.current?.();
+    returnedRef.current = returned;
+    releaseRef.current = returned && holdSlot(returned.text.slot);
+  }
+  /** The address a draft is saved with: it tells who a reply goes to. */
+  const draftTo = (of: ChatTarget) =>
+    of.replyRecipients.length > 0 && !of.toSender
+      ? of.replyRecipients[0].email
+      : (of.emailId && of.customer?.email) || of.to;
+  // Always names the person: new mail of somebody else can move the target
+  // while the user types, under the same subject. Person first, so that a long
+  // subject does not cut them off. Without a received message the "To: …" line
+  // names them.
+  const goesTo = target.emailId ? draftTo(target) : "";
+  const about = plainSubject(target.subject);
+  const replyingTo =
+    (isEarlier
+      ? `Replying to an earlier message from ${target.customer?.email ?? target.to}`
+      : `Replying to${goesTo && ` ${goesTo}`}`) + (about && `: ${about}`);
+  function chooseSender(toSender: boolean) {
+    if (!ownTarget) return setReplyToSender(toSender);
+    const own = { ...ownTarget, toSender };
+    keepTarget(own);
+    const returned = returnedRef.current;
+    if (returned) returned.draft = { ...returned.draft, to: draftTo(own) };
+  }
+  /** The message as a draft: a reply says which message it answers. */
+  const asDraft = (bodyText: string): DraftValues => ({
+    fromAddress: inboxAddress,
+    to: draftTo(target),
+    cc: target.cc,
+    subject: replySubject(target.subject),
+    bodyHtml: plainTextToHtml(bodyText),
+    bodyText,
+    ...(target.emailId ? { replyToEmailId: target.emailId } : {}),
+  });
+  const keepText = () => {
+    const value = textRef.current;
+    const returned = returnedRef.current;
+    if (returned && value.trim())
+      keepInTab(returned.text, withBody(returned.draft, value));
+    else if (value.trim())
+      keepCopy(
+        copyOwner,
+        boxSlot,
+        { bodyText: value },
+        undefined,
+        ownTargetRef.current ?? undefined,
+      );
+    else dropText();
+  };
+  /** The box is empty: the next message is another one. */
+  function dropText() {
+    const key = returnedRef.current?.text.key;
+    if (key) {
+      dropSending(copyOwner, key);
+      forgetSendKey(sendContext);
+    }
+    setReturned(null);
+    keepTarget(null);
+    dropCopy(copyOwner, boxSlot);
+  }
+  const keepTextRef = useRef(keepText);
+  keepTextRef.current = keepText;
+  const filesRef = useRef(files);
+  filesRef.current = files;
+  const show = (value: string, attached: File[]) => {
+    textRef.current = value;
+    filesRef.current = attached;
+    setText(value);
+    setFiles(attached);
+  };
 
-  // Surface a saved reply draft (e.g. one a WebMCP agent drafted, or a reply
-  // the user started in the full composer) so it's visible right here instead
-  // of only in the full editor.
   useEffect(() => {
-    const id = latestReceivedEmailId;
-    if (!id || restoredForRef.current === id) return;
-    restoredForRef.current = id;
-    let cancelled = false;
-    fetchDraft(`reply:${id}`)
-      .then((draft) => {
-        if (cancelled || !draft) return;
-        const restored =
-          draft.bodyText ?? htmlToPlainText(draft.bodyHtml ?? "");
-        if (!restored.trim()) return;
-        // Don't overwrite anything the user has already started typing.
-        setText((cur) => (cur.trim().length > 0 ? cur : restored));
-      })
-      .catch(() => {});
+    const timer = setTimeout(() => keepTextRef.current(), KEEP_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, [text, ownTarget]);
+
+  // Opening the conversation: what was kept of it comes back.
+  useEffect(() => {
+    const kept = keptFor(keptKey);
+    // Not during a sign-out: if that fails, it can still come back.
+    if (kept) keptMessages.delete(keptKey);
+    const copy = readCopy(copyOwner, boxSlot);
+    const stored = copy?.values.bodyText;
+    if (kept || stored) {
+      show(stored ?? kept?.written ?? "", kept?.files ?? []);
+      keepTarget((stored ? copy?.target : kept?.target) ?? null);
+    }
+    const keepNow = () => keepTextRef.current();
+    window.addEventListener("pagehide", keepNow);
+    const unregister = registerComposer({ keepNow });
     return () => {
-      cancelled = true;
+      unregister();
+      window.removeEventListener("pagehide", keepNow);
+      const written = textRef.current;
+      const returned = returnedRef.current;
+      if (returned && written.trim()) {
+        setReturned(null);
+        void keepAsDraft(
+          returned.text,
+          withBody(returned.draft, written),
+          filesRef.current,
+        );
+      } else {
+        // This render's: another conversation may be on its way in.
+        keepText();
+        if (written || filesRef.current.length > 0)
+          keptMessages.set(keptKey, {
+            written,
+            files: filesRef.current,
+            target: ownTargetRef.current,
+            owner: copyOwner,
+          });
+      }
+      forgetSendKey(sendContext);
+      setReturned(null);
+      keepTarget(null);
+      show("", []);
+      setError(null);
     };
-  }, [latestReceivedEmailId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [keptKey]);
+
+  /** Moves the message to the full editor. */
+  function moveToCompose() {
+    if (!onOpenCompose) return;
+    const moved: MovedText = {
+      values: text.trim() ? asDraft(text) : {},
+      files,
+      recipient: followsReplyTo ? "reply_to" : "sender",
+      target,
+      text: returnedRef.current?.text ?? null,
+    };
+    // Its key goes with it.
+    setReturned(null);
+    keepTarget(null);
+    forgetSendKey(sendContext);
+    dropCopy(copyOwner, boxSlot);
+    show("", []);
+    setError(null);
+    onOpenCompose(moved);
+  }
 
   const totalAttachmentBytes = files.reduce((s, f) => s + f.size, 0);
   const overCap = totalAttachmentBytes > ATTACHMENT_CAP_BYTES;
@@ -185,15 +369,14 @@ export default function ChatQuickReply({
 
   // The box clears as soon as a message is sent, so a new one can be
   // written (and sent) while the last is still in its undo window.
-  const hasRecipient = !!(latestReceivedEmailId || personEmail);
+  const hasRecipient = !!(target.emailId || target.to);
   const canSend = hasRecipient && text.trim().length > 0 && !overCap;
-  const followsReplyTo = replyRecipients.length > 0 && !replyToSender;
 
   const savedReplies = useSavedReplies({
     inbox: inboxAddress,
     customer: followsReplyTo
-      ? replyRecipients[0]
-      : (customer ?? { email: personEmail }),
+      ? target.replyRecipients[0]
+      : (target.customer ?? { email: target.to }),
   });
   const { attach, close: closeSavedReplies } = savedReplies;
   useEffect(() => {
@@ -206,27 +389,39 @@ export default function ChatQuickReply({
     if (!text) closeSavedReplies();
   }, [text, closeSavedReplies]);
 
-  // One key per message typed here: every attempt sends it, a sent message
-  // forgets it. A reply shares its key with the full reply composer for the
-  // same message, so retrying there after a lost answer is still recognised.
-  const sendContext = latestReceivedEmailId
-    ? `send:reply:${latestReceivedEmailId}`
-    : `send:quick:${inboxAddress}:${personEmail}`;
-
   function handleSend() {
     if (!canSend) return;
     setError(null);
     const sentText = text;
     const sentFiles = files;
-    const replyId = latestReceivedEmailId;
+    const sentTo = target;
+    const { emailId: replyId, cc } = target;
     const filesPayload =
       sentFiles.length > 0
         ? { files: sentFiles.map((file) => ({ file })) }
         : {};
     // Pressing Send freezes the message and claims its key; the pending
-    // send owns the key until it goes out or is undone.
+    // send owns the key until it goes out or is undone. From here on it is a
+    // text of its own, which Drafts lists when a reload cuts the send off.
     const context = sendContext;
+    const returned = returnedRef.current?.text;
+    if (returned?.key) resumeSend(context, returned.key);
+    else forgetSendKey(context);
     const idempotencyKey = beginSend(context);
+    const message: UnsentText = {
+      ...(returned ?? {
+        owner: copyOwner,
+        slot: ownSlot(),
+        known: [],
+      }),
+      key: idempotencyKey,
+    };
+    const draft = asDraft(sentText);
+    setReturned(null);
+    keepTarget(null);
+    keepInTab(message, draft, idempotencyKey);
+    dropCopy(copyOwner, boxSlot);
+    show("", []);
     const recipient = followsReplyTo ? "reply_to" : "sender";
     const send = async () => {
       if (replyId) {
@@ -238,7 +433,7 @@ export default function ChatQuickReply({
           bodyHtml: plainTextToHtml(sentText),
           bodyText: sentText,
           fromAddress: inboxAddress,
-          ...(replyCc && replyCc.length > 0 ? { cc: replyCc } : {}),
+          ...(cc.length > 0 ? { cc } : {}),
           ...filesPayload,
           // Always the target this box showed: with no hint on screen the
           // reply goes to the sender, never to a Reply-To the user didn't see.
@@ -247,10 +442,10 @@ export default function ChatQuickReply({
         });
       } else {
         await sendEmail({
-          to: personEmail,
-          ...(replyCc && replyCc.length > 0 ? { cc: replyCc } : {}),
+          to: sentTo.to,
+          ...(cc.length > 0 ? { cc } : {}),
           fromAddress: inboxAddress,
-          subject: "(no subject)",
+          subject: replySubject(sentTo.subject) || NO_SUBJECT,
           bodyHtml: plainTextToHtml(sentText),
           bodyText: sentText,
           ...filesPayload,
@@ -258,70 +453,47 @@ export default function ChatQuickReply({
         });
       }
     };
-    // Put the message back in the box (Undo, or a failed send). If the user
-    // has typed something new meanwhile, keep both.
-    const restore = () => {
-      setText((cur) => (cur.trim() ? `${sentText}\n${cur}` : sentText));
-      setFiles((cur) => [...sentFiles, ...cur]);
+    // The box can show another conversation by the time this one is over.
+    const onScreen = () => shownRef.current === keptKey;
+    // Undo, or a failed send: the message goes back in the box. It never
+    // shares the box: it is a draft when the user has typed something new, or
+    // closed the conversation. Returns whether it is in the box.
+    const comeBack = (outcome: "undone" | { failed: unknown }): boolean => {
+      const maybeSent = mayHaveGone(outcome, !!returned);
+      if (!maybeSent) {
+        dropSending(copyOwner, idempotencyKey);
+        delete message.key;
+      }
+      if (!onScreen() || textRef.current.trim() || filesRef.current.length) {
+        forgetSendKey(context);
+        void keepAsDraft(message, draft, sentFiles);
+        return false;
+      }
+      show(sentText, sentFiles);
+      setReturned(maybeSent ? { text: message, draft } : null);
+      keepTarget(sentTo);
+      keepTextRef.current();
+      return true;
     };
 
-    // The conversation closed before the message came back (Undo, or a
-    // failed send): keep it, attachments included, for when it reopens.
-    const slot = draftSlot;
-    const keepAfterClose = () => {
-      const prev = keptMessages.get(slot);
-      const kept = {
-        text: prev ? `${prev.text}\n${sentText}` : sentText,
-        files: [...(prev?.files ?? []), ...sentFiles],
-      };
-      keptMessages.set(slot, kept);
-      if (replyId)
-        saveDraft({
-          contextKey: `reply:${replyId}`,
-          fromAddress: inboxAddress,
-          bodyHtml: plainTextToHtml(kept.text),
-          bodyText: kept.text,
-          replyToEmailId: replyId,
-        }).catch(() => {});
-    };
-
-    // The box clears at once; the message waits out the undo window.
-    setText("");
-    setFiles([]);
     sendWithUndo({
       seconds: undoSendSeconds,
       label: "Sending…",
       send,
       onUndo: () => {
         finishSend(context, idempotencyKey, "undone");
-        if (mountedRef.current) {
-          restore();
+        if (comeBack("undone"))
           requestAnimationFrame(() => ref.current?.focus());
-        } else {
-          // The conversation was closed meanwhile: keep it as a draft.
-          keepAfterClose();
-          showToast({
-            kind: "info",
-            message: replyId ? "Reply not sent" : "Message not sent",
-            description: "It's saved as a draft on that conversation.",
-          });
-        }
       },
       onSent: () => {
         finishSend(context, idempotencyKey, "sent");
-        // The reply went out — discard any saved draft for it so it doesn't
-        // reappear in this box (or the Drafts filter) next time.
-        if (replyId) {
-          restoredForRef.current = replyId;
-          deleteDraft(`reply:${replyId}`).catch(() => {});
-        }
+        dropSending(copyOwner, idempotencyKey);
         dispatchEmailSent({
           fromAddress: inboxAddress,
-          to: personEmail,
+          to: sentTo.to,
           origin: "chat-quick-reply",
         });
-        if (!mountedRef.current) return;
-        onSent();
+        if (onScreen()) onSent();
       },
       onError: (e) => {
         // The message goes back to the box with the same key, so sending it
@@ -329,13 +501,7 @@ export default function ChatQuickReply({
         finishSend(context, idempotencyKey, "failed");
         const keyProblem = sendKeyProblem(e, context);
         console.error(e);
-        if (!mountedRef.current) {
-          keepAfterClose();
-          return replyId
-            ? "Your reply was kept as a draft on that conversation."
-            : "Your message was kept as a draft on that conversation.";
-        }
-        restore();
+        if (!comeBack({ failed: e })) return;
         // Prefer what the server said — a Gmail reply it refused was *not*
         // queued and has to be sent again, which the generic string hides.
         setError(
@@ -358,24 +524,33 @@ export default function ChatQuickReply({
       className="border-t border-border bg-card px-3 pt-3 sm:px-5"
       style={{ paddingBottom: "max(0.75rem, env(safe-area-inset-bottom))" }}
     >
-      {latestReceivedEmailId && replyRecipients.length > 0 && (
+      {(goesTo || about) && (
+        <p
+          data-testid="chat-replying-to"
+          className="mb-2 truncate text-xs text-text-tertiary"
+          title={replyingTo}
+        >
+          {replyingTo}
+        </p>
+      )}
+      {target.emailId && target.replyRecipients.length > 0 && (
         <ReplyToHint
-          recipients={replyRecipients}
-          toSender={replyToSender}
-          onToggle={setReplyToSender}
+          recipients={target.replyRecipients}
+          toSender={target.toSender}
+          onToggle={chooseSender}
           className="mb-2"
         />
       )}
-      {!latestReceivedEmailId && (
+      {!target.emailId && (
         <p
           data-testid="chat-recipients"
           className="mb-2 break-words text-xs text-text-tertiary"
         >
           {hasRecipient
-            ? `To: ${personEmail}`
+            ? `To: ${target.to}`
             : "There is nobody to write to here. Open in full compose to choose a recipient."}
-          {replyCc && replyCc.length > 0 && (
-            <> · Cc: {replyCc.map((c) => c.email).join(", ")}</>
+          {target.cc.length > 0 && (
+            <> · Cc: {target.cc.map((c) => c.email).join(", ")}</>
           )}
         </p>
       )}
@@ -403,9 +578,8 @@ export default function ChatQuickReply({
           onBlur={savedReplies.close}
           onKeyDown={handleKeyDown}
           rows={1}
-          placeholder={
-            latestReceivedEmailId ? "Type a reply…" : "Type a message…"
-          }
+          aria-label="Message"
+          placeholder={target.emailId ? "Type a reply…" : "Type a message…"}
           className="flex-1 resize-none border-0 bg-transparent px-2 py-1.5 text-sm text-text-primary outline-none placeholder:text-text-tertiary disabled:text-text-tertiary"
         />
         {savedReplies.menu}
@@ -419,7 +593,7 @@ export default function ChatQuickReply({
         {onOpenCompose && (
           <button
             type="button"
-            onClick={onOpenCompose}
+            onClick={moveToCompose}
             title="Open in full compose (change sender, add CC, attachments…)"
             aria-label="Open in full compose"
             className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary"
@@ -438,7 +612,9 @@ export default function ChatQuickReply({
       </div>
       <div className="mt-1.5 flex items-center justify-between">
         {error ? (
-          <span className="text-xs text-destructive">{error}</span>
+          <span role="alert" className="text-xs text-destructive">
+            {error}
+          </span>
         ) : (
           <span className="text-xs text-text-tertiary">
             Sending from <span className="font-medium">{inboxAddress}</span>
@@ -451,7 +627,7 @@ export default function ChatQuickReply({
                 {" · "}
                 <button
                   type="button"
-                  onClick={onOpenCompose}
+                  onClick={moveToCompose}
                   className="font-medium text-text-secondary underline-offset-2 hover:text-text-primary hover:underline"
                 >
                   open in compose

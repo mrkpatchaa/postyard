@@ -2,8 +2,11 @@ import type { ReactNode, RefObject } from "react";
 import { ArrowLeft, MailOpen, Paperclip, Search, Star } from "lucide-react";
 import type { InboxAssignee, Mailbox, MailMessage } from "@/lib/api";
 import type { SystemFolder } from "@/hooks/useMailMessages";
+import LoadError from "@/components/LoadError";
 import DeliveryBadge from "./DeliveryBadge";
+import { compactTime } from "./MailDraftList";
 import { FOLDER_COLOR_CLASSES, NEUTRAL_CHIP } from "./folder-colors";
+import { Button } from "@/components/ui/button";
 
 function counterparty(message: MailMessage): string {
   if (message.direction === "inbound") {
@@ -16,15 +19,6 @@ function bodySnippet(message: MailMessage): string {
   const text = (message.bodyText ?? "").replace(/\s+/g, " ").trim();
   if (!text) return "";
   return text.length > 120 ? `${text.slice(0, 120)}…` : text;
-}
-
-function compactTime(timestamp: number): string {
-  const date = new Date(timestamp * 1000);
-  const now = new Date();
-  if (date.toDateString() === now.toDateString()) {
-    return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  }
-  return date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
 function assigneeInitials(assignee: InboxAssignee | undefined): string {
@@ -51,6 +45,10 @@ function snoozedLabel(timestamp: number): string {
 
 /** Custom-folder chips shown on a row before "+N". */
 const MAX_FOLDER_CHIPS = 3;
+
+/** Around a checkbox: nothing with a mouse, a 44px area on a touch screen. */
+const TAP_BOX =
+  "contents pointer-coarse:-ml-3 pointer-coarse:flex pointer-coarse:size-11 pointer-coarse:shrink-0 pointer-coarse:items-center pointer-coarse:justify-center";
 
 interface MailMessageRowProps {
   message: MailMessage;
@@ -89,18 +87,11 @@ export function MailMessageRow({
 
   return (
     <div
-      role="button"
-      tabIndex={0}
       data-testid="mail-message-row"
-      data-message-ref={message.ref}
+      data-key={message.ref}
+      // The subject's button has no handler of its own: its press ends here.
       onClick={() => onSelect(message.ref)}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          onSelect(message.ref);
-        }
-      }}
-      className={`border-b border-border px-3 py-3 text-left transition-colors hover:bg-bg-subtle ${
+      className={`cursor-pointer border-b border-border px-3 py-3 text-left transition-colors hover:bg-bg-subtle pointer-coarse:pt-0 ${
         selected
           ? "bg-bg-muted"
           : active
@@ -109,14 +100,17 @@ export function MailMessageRow({
       }`}
     >
       <div className="flex items-center gap-2">
-        <input
-          type="checkbox"
-          aria-label="Select message"
-          checked={checked}
-          onChange={() => onToggleSelected(message.ref)}
-          onClick={(event) => event.stopPropagation()}
-          className="h-3.5 w-3.5 shrink-0 rounded border-border"
-        />
+        <label className={TAP_BOX} onClick={(event) => event.stopPropagation()}>
+          <input
+            type="checkbox"
+            aria-label={`Select message ${
+              message.direction === "inbound" ? "from" : "to"
+            } ${counterparty(message)}`}
+            checked={checked}
+            onChange={() => onToggleSelected(message.ref)}
+            className="h-3.5 w-3.5 shrink-0 rounded border-border"
+          />
+        </label>
         <span
           className={`min-w-0 flex-1 truncate text-xs text-text-primary ${
             unseen ? "font-bold" : "font-medium"
@@ -157,7 +151,7 @@ export function MailMessageRow({
             event.stopPropagation();
             onToggleStar(message);
           }}
-          className="rounded p-0.5 text-text-tertiary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
+          className="inline-flex shrink-0 items-center justify-center rounded p-0.5 pointer-coarse:size-11 text-text-tertiary hover:bg-bg-muted hover:text-text-primary disabled:opacity-50"
         >
           <Star
             className={`h-3.5 w-3.5 ${
@@ -169,13 +163,17 @@ export function MailMessageRow({
           {compactTime(message.occurredAt)}
         </span>
       </div>
-      <p
-        className={`mt-1 truncate text-sm text-text-primary ${
+      <button
+        type="button"
+        data-open-row
+        aria-current={selected ? "true" : undefined}
+        className={`mt-1 block w-full truncate rounded-sm pointer-coarse:mt-0 text-left text-sm text-text-primary ${
           unseen ? "font-semibold" : "font-normal"
         }`}
       >
+        {unseen && <span className="sr-only">Unread, </span>}
         {message.subject || "(no subject)"}
-      </p>
+      </button>
       {snippet && (
         <p className="mt-1 line-clamp-2 text-xs leading-4 text-text-tertiary">
           {snippet}
@@ -241,6 +239,8 @@ interface MailMessageListProps {
   showNewMessages: boolean;
   listScrollRef: RefObject<HTMLDivElement | null>;
   loading: boolean;
+  loadFailed: boolean;
+  onRetry: () => void;
   loadingMore: boolean;
   messages: MailMessage[];
   assignees?: InboxAssignee[];
@@ -272,6 +272,8 @@ export default function MailMessageList({
   showNewMessages,
   listScrollRef,
   loading,
+  loadFailed,
+  onRetry,
   loadingMore,
   messages,
   assignees = [],
@@ -294,25 +296,27 @@ export default function MailMessageList({
 }: MailMessageListProps) {
   return (
     <section
-      className={`${visible ? "flex" : "hidden"} w-full min-w-0 flex-col border-r border-border md:flex md:w-[390px] md:shrink-0`}
+      className={`${visible ? "flex" : "hidden"} w-full min-w-0 flex-col border-r border-border mail-wide:flex mail-wide:w-[390px] mail-wide:shrink-0`}
     >
       <div className="border-b border-border p-3">
         <div className="mb-2 flex items-center gap-2">
-          <input
-            type="checkbox"
-            aria-label="Select all loaded messages"
-            checked={
-              messages.length > 0 &&
-              messages.every((message) => selectedRefs.has(message.ref))
-            }
-            onChange={onToggleSelectAll}
-            disabled={messages.length === 0}
-            className="h-3.5 w-3.5 shrink-0 rounded border-border"
-          />
+          <label className={TAP_BOX}>
+            <input
+              type="checkbox"
+              aria-label="Select all loaded messages"
+              checked={
+                messages.length > 0 &&
+                messages.every((message) => selectedRefs.has(message.ref))
+              }
+              onChange={onToggleSelectAll}
+              disabled={messages.length === 0}
+              className="h-3.5 w-3.5 shrink-0 rounded border-border"
+            />
+          </label>
           <button
             type="button"
             onClick={onBackToFolders}
-            className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-xs text-text-secondary hover:bg-bg-muted md:hidden"
+            className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-xs text-text-secondary hover:bg-bg-muted pointer-coarse:min-h-11 mail-wide:hidden"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             Folders
@@ -321,7 +325,7 @@ export default function MailMessageList({
             {currentFolderLabel}
           </h1>
           {systemFolder === "sent" && (
-            <label className="flex shrink-0 items-center gap-1.5 text-[10px] text-text-secondary">
+            <label className="flex shrink-0 items-center gap-1.5 text-[10px] text-text-secondary pointer-coarse:min-h-11">
               <input
                 type="checkbox"
                 checked={showCampaignSends}
@@ -350,14 +354,15 @@ export default function MailMessageList({
 
       {showNewMessages && (
         <div className="border-b border-border bg-bg-subtle p-2">
-          <button
+          <Button
             type="button"
             data-testid="mail-new-messages"
             onClick={onRefreshNewMessages}
-            className="w-full rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background"
+            size="sm"
+            className="w-full"
           >
             New messages
-          </button>
+          </Button>
         </div>
       )}
 
@@ -366,17 +371,21 @@ export default function MailMessageList({
         onScroll={(event) => {
           if (event.currentTarget.scrollTop <= 4) onReachedTop();
         }}
-        className="min-h-0 flex-1 overflow-y-auto"
+        className="fab-room min-h-0 flex-1 overflow-y-auto"
       >
-        {loading ? (
+        {loading && messages.length === 0 ? (
           <p className="p-4 text-sm text-text-tertiary">Loading messages…</p>
+        ) : loadFailed ? (
+          <LoadError message="Couldn't load mail." onRetry={onRetry} />
         ) : messages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-8 text-center">
             <MailOpen className="h-6 w-6 text-text-tertiary" />
-            <p className="text-sm text-text-tertiary">No messages here.</p>
+            <p className="text-sm text-text-tertiary">
+              {query ? "No messages match your search." : "No messages here."}
+            </p>
           </div>
         ) : (
-          <>
+          <div aria-busy={loading} className={loading ? "opacity-50" : ""}>
             {messages.map((message) => (
               <MailMessageRow
                 key={message.ref}
@@ -396,7 +405,7 @@ export default function MailMessageList({
               <div className="p-3">
                 <button
                   type="button"
-                  disabled={loadingMore}
+                  disabled={loading || loadingMore}
                   data-testid="mail-load-more"
                   onClick={() => onLoadMore(nextCursor)}
                   className="w-full rounded-[6px] border border-border bg-card px-3 py-2 text-xs font-medium text-text-secondary transition-colors hover:bg-bg-subtle hover:text-text-primary disabled:opacity-50"
@@ -405,7 +414,7 @@ export default function MailMessageList({
                 </button>
               </div>
             )}
-          </>
+          </div>
         )}
       </div>
     </section>

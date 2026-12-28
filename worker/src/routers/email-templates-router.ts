@@ -1,16 +1,17 @@
 import { respondIdempotently } from "../lib/idempotent-send-route";
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
-import { eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import {
   assertInboxAllowed,
-  isInboxAllowed,
+  inboxFilter,
   jsonList,
 } from "../lib/inbox-permissions";
 import { emailTemplates } from "../db/email-templates.schema";
 import { json200Response, json201Response } from "../lib/helpers";
 import { analyzeTemplate, TemplateParseError } from "../lib/interpolate";
 import { sendTemplate } from "../lib/send-template";
+import { canEditTemplate, canUseTemplate } from "../lib/template-access";
 import type { Variables } from "../variables";
 import { bearerSecurity } from "../lib/openapi-auth";
 import {
@@ -58,6 +59,20 @@ function templateParseError(subject: string, bodyHtml: string): string | null {
     throw err;
   }
 }
+
+const GLOBAL_TEMPLATE_ERROR =
+  "Only an admin can change a template that has no inbox.";
+
+const SLUG_TAKEN_ERROR =
+  "Another template already uses this slug. Choose a different one.";
+
+const templateNotFoundResponse = {
+  404: {
+    description:
+      "Template not found: no template has this slug, or it belongs to an inbox the caller may not use.",
+    content: { "application/json": { schema: ErrorSchema } },
+  },
+};
 
 /**
  * `bodyJson` is typed loosely here on purpose. The authoritative shape is
@@ -110,6 +125,15 @@ const createTemplateRoute = createRoute({
         "Template has an unbalanced section or an unknown filter — see the parse diagnostic.",
       content: { "application/json": { schema: ErrorSchema } },
     },
+    403: {
+      description:
+        "The caller may not use `fromAddress`, or is a member and left it out: only an admin creates a template that has no inbox.",
+      content: { "application/json": { schema: ErrorSchema } },
+    },
+    409: {
+      description: "Another template already uses this slug.",
+      content: { "application/json": { schema: ErrorSchema } },
+    },
   },
 });
 
@@ -154,7 +178,17 @@ emailTemplatesRouter.openapi(createTemplateRoute, async (c) => {
     createdAt: now,
     updatedAt: now,
   };
-  await db.insert(emailTemplates).values(template);
+  // The unique index decides, so two saves at once cannot both pass.
+  const created = await db
+    .insert(emailTemplates)
+    .values(template)
+    .onConflictDoNothing({ target: emailTemplates.slug })
+    .returning({ id: emailTemplates.id });
+  if (created.length === 0) {
+    // Not whose it is: the other template may be in an inbox the caller may
+    // not open.
+    return c.json({ error: SLUG_TAKEN_ERROR }, 409);
+  }
   return c.json(template, 201);
 });
 
@@ -205,6 +239,7 @@ const getTemplateRoute = createRoute({
   },
   responses: {
     ...json200Response(EmailTemplateSchema, "Email template"),
+    ...templateNotFoundResponse,
   },
 });
 
@@ -216,14 +251,8 @@ emailTemplatesRouter.openapi(getTemplateRoute, async (c) => {
     .from(emailTemplates)
     .where(eq(emailTemplates.slug, slug))
     .limit(1);
-  if (rows.length === 0) {
+  if (rows.length === 0 || !canUseTemplate(c.get("allowedInboxes")!, rows[0])) {
     return c.json({ error: "Template not found" }, 404);
-  }
-  const allowed = c.get("allowedInboxes")!;
-  if (!allowed.isAdmin && rows[0].fromAddress !== null) {
-    if (!isInboxAllowed(allowed, rows[0].fromAddress)) {
-      return c.json({ error: "Template not found" }, 404);
-    }
   }
   return c.json(rows[0], 200);
 });
@@ -259,6 +288,12 @@ const updateTemplateRoute = createRoute({
         "Template has an unbalanced section or an unknown filter, or the body fields do not match the format — see the diagnostic.",
       content: { "application/json": { schema: ErrorSchema } },
     },
+    403: {
+      description:
+        "The caller is a member and the template has no inbox (only an admin changes it), or `fromAddress` is null or an inbox they may not use.",
+      content: { "application/json": { schema: ErrorSchema } },
+    },
+    ...templateNotFoundResponse,
     422: {
       description:
         "An HTML template cannot be converted to blocks. The reverse conversion is allowed and is one-way.",
@@ -278,11 +313,15 @@ emailTemplatesRouter.openapi(updateTemplateRoute, async (c) => {
     .from(emailTemplates)
     .where(eq(emailTemplates.slug, slug))
     .limit(1);
-  if (existing.length === 0) {
+  const allowed = c.get("allowedInboxes")!;
+  // Another inbox's template answers as one that does not exist.
+  if (existing.length === 0 || !canUseTemplate(allowed, existing[0])) {
     return c.json({ error: "Template not found" }, 404);
   }
+  if (!canEditTemplate(allowed, existing[0])) {
+    return c.json({ error: GLOBAL_TEMPLATE_ERROR }, 403);
+  }
 
-  const allowed = c.get("allowedInboxes")!;
   const canonicalFromAddress =
     updates.fromAddress === undefined
       ? undefined
@@ -291,6 +330,9 @@ emailTemplatesRouter.openapi(updateTemplateRoute, async (c) => {
         : updates.fromAddress.trim().toLowerCase();
   if (canonicalFromAddress !== undefined && canonicalFromAddress !== null) {
     assertInboxAllowed(allowed, canonicalFromAddress);
+  } else if (canonicalFromAddress === null && !allowed.isAdmin) {
+    // Members cannot make a template global.
+    return c.json({ error: "from_address is required for members" }, 403);
   }
 
   // Resolve the body against the row as it exists: this is where a format
@@ -318,7 +360,9 @@ emailTemplatesRouter.openapi(updateTemplateRoute, async (c) => {
     fromAddress: _from,
     ...rest
   } = updates;
-  await db
+  // The right is part of the statement too, in case an admin moves the
+  // template to another inbox at the same moment.
+  const updated = await db
     .update(emailTemplates)
     .set({
       ...rest,
@@ -330,13 +374,16 @@ emailTemplatesRouter.openapi(updateTemplateRoute, async (c) => {
       bodyJson: resolved.bodyJson,
       updatedAt: now,
     })
-    .where(eq(emailTemplates.slug, slug));
-
-  const updated = await db
-    .select()
-    .from(emailTemplates)
-    .where(eq(emailTemplates.slug, slug))
-    .limit(1);
+    .where(
+      and(
+        eq(emailTemplates.slug, slug),
+        inboxFilter(allowed, emailTemplates.fromAddress),
+      ),
+    )
+    .returning();
+  if (updated.length === 0) {
+    return c.json({ error: "Template not found" }, 404);
+  }
   return c.json(updated[0], 200);
 });
 
@@ -352,6 +399,12 @@ const deleteTemplateRoute = createRoute({
   },
   responses: {
     ...json200Response(z.object({ success: z.boolean() }), "Deletion result"),
+    403: {
+      description:
+        "The caller is a member and the template has no inbox: only an admin deletes it.",
+      content: { "application/json": { schema: ErrorSchema } },
+    },
+    ...templateNotFoundResponse,
   },
 });
 
@@ -364,11 +417,27 @@ emailTemplatesRouter.openapi(deleteTemplateRoute, async (c) => {
     .from(emailTemplates)
     .where(eq(emailTemplates.slug, slug))
     .limit(1);
-  if (existing.length === 0) {
+  const allowed = c.get("allowedInboxes")!;
+  // Another inbox's template answers as one that does not exist.
+  if (existing.length === 0 || !canUseTemplate(allowed, existing[0])) {
     return c.json({ error: "Template not found" }, 404);
   }
+  if (!canEditTemplate(allowed, existing[0])) {
+    return c.json({ error: GLOBAL_TEMPLATE_ERROR }, 403);
+  }
 
-  await db.delete(emailTemplates).where(eq(emailTemplates.slug, slug));
+  const deleted = await db
+    .delete(emailTemplates)
+    .where(
+      and(
+        eq(emailTemplates.slug, slug),
+        inboxFilter(allowed, emailTemplates.fromAddress),
+      ),
+    )
+    .returning({ id: emailTemplates.id });
+  if (deleted.length === 0) {
+    return c.json({ error: "Template not found" }, 404);
+  }
   return c.json({ success: true }, 200);
 });
 
@@ -410,6 +479,7 @@ const getTemplateVariablesRoute = createRoute({
       description: "Template has an unbalanced section",
       content: { "application/json": { schema: ErrorSchema } },
     },
+    ...templateNotFoundResponse,
   },
 });
 
@@ -423,7 +493,7 @@ emailTemplatesRouter.openapi(getTemplateVariablesRoute, async (c) => {
     .where(eq(emailTemplates.slug, slug))
     .limit(1);
 
-  if (rows.length === 0) {
+  if (rows.length === 0 || !canUseTemplate(c.get("allowedInboxes")!, rows[0])) {
     return c.json({ error: "Template not found" }, 404);
   }
 
@@ -501,10 +571,7 @@ const sendTemplateRoute = createRoute({
       },
     },
     ...inboxForbiddenResponse,
-    404: {
-      description: "Template slug not found",
-      content: { "application/json": { schema: ErrorSchema } },
-    },
+    ...templateNotFoundResponse,
     ...idempotencyConflictResponses,
     ...dailySendLimitResponses,
   },

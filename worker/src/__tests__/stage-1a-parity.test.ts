@@ -182,6 +182,7 @@ describe("Stage 1A parity fixtures", () => {
             "email": "support@postyard.test",
           },
         ],
+        "nextCursor": null,
       }
     `);
   });

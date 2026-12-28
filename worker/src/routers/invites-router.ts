@@ -3,7 +3,7 @@ import { runWithAudit } from "../lib/audit/context";
 import { AUDIT_ACTIONS } from "../lib/audit/events";
 import { recordAudit } from "../lib/audit/record";
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
-import { eq } from "drizzle-orm";
+import { and, eq, gt, isNull } from "drizzle-orm";
 import { users } from "../db/auth.schema";
 import { invitations } from "../db/invitations.schema";
 import { publicAuthFailure } from "../lib/public-error";
@@ -15,6 +15,54 @@ export const invitesRouter = new OpenAPIHono<{
   Bindings: CloudflareBindings;
   Variables: Variables;
 }>();
+
+/**
+ * An invitation is spent once `used_at` is set, whatever `used_by` says:
+ * `used_by` goes back to null when the account it made is deleted.
+ */
+function isSpent(invite: typeof invitations.$inferSelect): boolean {
+  return Boolean(invite.usedBy || invite.usedAt);
+}
+
+/**
+ * After a failed account creation, make the invitation usable again, but only
+ * when it is certain that no account was made. Never throws: the visitor's
+ * answer is about the account, not about this.
+ */
+async function releaseUnlessAccountMade(
+  db: Variables["db"],
+  inviteId: string,
+  email: string,
+  refused: boolean,
+): Promise<void> {
+  try {
+    // better-auth refuses (address taken, bad password) before it stores the
+    // user. Any other error can come after that, and then the invitation must
+    // stay spent or it would make a second account.
+    if (!refused) {
+      const existing = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.email, email.toLowerCase()))
+        .get();
+      if (existing) {
+        console.error(
+          `[invites] invitation ${inviteId} stays spent: user ${existing.id} exists`,
+        );
+        return;
+      }
+    }
+    await db
+      .update(invitations)
+      .set({ usedAt: null })
+      .where(and(eq(invitations.id, inviteId), isNull(invitations.usedBy)));
+  } catch (err) {
+    console.error(
+      `[invites] invitation ${inviteId} stays spent: could not release it:`,
+      err,
+    );
+  }
+}
 
 const InviteInfoSchema = z.object({
   valid: z.boolean(),
@@ -64,7 +112,7 @@ invitesRouter.openapi(validateInviteRoute, async (c) => {
     invite.expiresAt instanceof Date
       ? invite.expiresAt
       : new Date((invite.expiresAt as unknown as number) * 1000);
-  if (invite.usedBy || expiresAt < new Date()) {
+  if (isSpent(invite) || expiresAt < new Date()) {
     return c.json({ valid: false }, 200);
   }
 
@@ -115,7 +163,7 @@ invitesRouter.openapi(acceptInviteRoute, async (c) => {
     return c.json({ error: "Invitation has expired" }, 400);
   }
 
-  if (invite.usedBy) {
+  if (isSpent(invite)) {
     return c.json({ error: "Invitation has already been used" }, 400);
   }
 
@@ -124,6 +172,25 @@ invitesRouter.openapi(acceptInviteRoute, async (c) => {
   }
 
   const auth = createAuth(c.env);
+
+  // The checks above only choose the message. This statement decides: of
+  // several requests at once, one gets the row.
+  const now = new Date();
+  const [claimed] = await db
+    .update(invitations)
+    .set({ usedAt: now })
+    .where(
+      and(
+        eq(invitations.id, invite.id),
+        isNull(invitations.usedBy),
+        isNull(invitations.usedAt),
+        gt(invitations.expiresAt, now),
+      ),
+    )
+    .returning({ id: invitations.id });
+  if (!claimed) {
+    return c.json({ error: "Invitation has already been used" }, 400);
+  }
 
   let newUser;
   try {
@@ -141,13 +208,19 @@ invitesRouter.openapi(acceptInviteRoute, async (c) => {
     if (failure.internal !== null) {
       console.error(`[invites] account creation failed: ${failure.internal}`);
     }
+    await releaseUnlessAccountMade(
+      db,
+      invite.id,
+      email,
+      failure.internal === null,
+    );
     return c.json({ error: failure.body }, 400);
   }
 
   await db
     .update(invitations)
-    .set({ usedBy: newUser.user.id, usedAt: new Date() })
-    .where(eq(invitations.token, token));
+    .set({ usedBy: newUser.user.id })
+    .where(eq(invitations.id, invite.id));
   // This route is public; the person who just joined is the actor.
   await runWithAudit(
     userActor({ id: newUser.user.id, email, name }, c.req.raw),

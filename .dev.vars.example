@@ -7,7 +7,9 @@ BAVIMAIL_ALIAS_ID=
 # Postmark server API token.
 POSTMARK_API_KEY=
 
-RESEND_API_KEY=re_xxxx
+# Resend API key.
+RESEND_API_KEY=
+
 BETTER_AUTH_SECRET=generate-a-random-secret
 
 # Local-only: relaxes passkey enforcement so you can log in with
@@ -15,9 +17,11 @@ BETTER_AUTH_SECRET=generate-a-random-secret
 # credential. Set to "true" for local dev; omit / leave blank in prod.
 DISABLE_PASSKEY_GATE=true
 
-# Local-only: short-circuits real email sending (compose returns a
-# synthetic demo_... id). Required by `yarn test:e2e`; safe to leave
-# off for normal `yarn dev`. Never set in production.
+# Local-only: NO MAIL LEAVES while this is on. A send looks sent, with a
+# synthetic demo_... id. Only an inbox pointed at a connected Gmail or
+# Outlook mailbox still sends, through that mailbox. Required by
+# `yarn test:e2e`; remove it to send real mail from `yarn dev`. Never set
+# in production.
 DEMO_MODE=1
 
 # Secret used to sign one-click unsubscribe tokens (HMAC). Generate

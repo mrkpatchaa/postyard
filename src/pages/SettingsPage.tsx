@@ -9,7 +9,9 @@ import PageHeader, { PageContainer } from "@/components/PageHeader";
 import AppearanceSettings from "@/components/AppearanceSettings";
 import { useLocation } from "react-router-dom";
 import { Send } from "lucide-react";
+import LoadError from "@/components/LoadError";
 import { useCommonSettings } from "@/lib/default-layout-settings";
+import { usePreferences } from "@/lib/preferences";
 import { UNDO_SEND_CHOICES } from "@/lib/undo-send";
 import { useSession } from "@/lib/auth-client";
 import { useBranding } from "@/lib/branding";
@@ -54,6 +56,7 @@ export default function SettingsPage() {
         <SendingSection />
         <NotificationsSection />
         <DisplayPreferencesSection />
+        <KeyboardSection />
         <DataExports showImports={isAdmin} />
         {isAdmin && <SendingSettings />}
         {isAdmin && <InjectionGuardSettings />}
@@ -279,6 +282,103 @@ function NotificationsSection() {
   );
 }
 
+function Toggle({
+  on,
+  onToggle,
+  label,
+  testId,
+  describedBy,
+  disabled,
+}: {
+  on: boolean;
+  onToggle: () => void;
+  label: string;
+  testId: string;
+  describedBy?: string;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      disabled={disabled}
+      aria-checked={on}
+      aria-label={label}
+      aria-describedby={describedBy}
+      role="switch"
+      data-testid={testId}
+      className={`tap relative flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+        on ? "bg-text-primary" : "bg-bg-muted"
+      }`}
+    >
+      <span
+        className={`h-4 w-4 rounded-full bg-card shadow-card transition-transform ${
+          on ? "translate-x-4" : "translate-x-0"
+        }`}
+      />
+    </button>
+  );
+}
+
+/* -------------------------------- Keyboard shortcuts ------------------------------- */
+
+function KeyboardSection() {
+  const [{ singleLetterShortcuts }, setCommon] = useCommonSettings();
+  const { loaded, accountKnown, reload } = usePreferences();
+  // The choice that the account did not take.
+  const [notSaved, setNotSaved] = useState<boolean | null>(null);
+  async function choose(on: boolean) {
+    const saved = await setCommon({ singleLetterShortcuts: on });
+    setNotSaved(saved ? null : on);
+  }
+  return (
+    <section id="keyboard" className="scroll-mt-6 space-y-3">
+      <h2 className="text-base font-semibold text-text-primary">
+        Keyboard shortcuts
+      </h2>
+      <div className="rounded-2xl border border-border bg-card p-5 shadow-card">
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0">
+            <h3 className="text-sm font-medium text-text-primary">
+              Use single-letter shortcuts
+            </h3>
+            <p
+              id="single-letters-hint"
+              className="mt-1 text-xs text-text-secondary"
+            >
+              Turn this off if you use speech input.
+            </p>
+          </div>
+          <Toggle
+            on={accountKnown && singleLetterShortcuts}
+            onToggle={() => void choose(!singleLetterShortcuts)}
+            disabled={!accountKnown}
+            label="Use single-letter shortcuts"
+            testId="single-letters-toggle"
+            describedBy="single-letters-hint"
+          />
+        </div>
+        {loaded && !accountKnown && (
+          <LoadError
+            message="Your setting could not be loaded. The shortcuts are off until then."
+            onRetry={() => void reload()}
+            inline
+            className="px-0 pb-0"
+          />
+        )}
+        {notSaved !== null && (
+          <LoadError
+            message="Your choice was not saved to your account."
+            onRetry={() => void choose(notSaved)}
+            inline
+            className="px-0 pb-0"
+          />
+        )}
+      </div>
+    </section>
+  );
+}
+
 /* ------------------------------ 2. Display preferences ----------------------------- */
 
 function DisplayPreferencesSection() {
@@ -340,22 +440,12 @@ function DisplayPreferencesSection() {
               clean.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={toggle}
-            aria-checked={hideSignatures}
-            role="switch"
-            data-testid="hide-signatures-toggle"
-            className={`flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors ${
-              hideSignatures ? "bg-text-primary" : "bg-bg-muted"
-            }`}
-          >
-            <span
-              className={`h-4 w-4 rounded-full bg-card shadow-card transition-transform ${
-                hideSignatures ? "translate-x-4" : "translate-x-0"
-              }`}
-            />
-          </button>
+          <Toggle
+            on={hideSignatures}
+            onToggle={toggle}
+            label="Hide signatures in chat"
+            testId="hide-signatures-toggle"
+          />
         </div>
       </div>
     </section>
@@ -432,8 +522,8 @@ function AppBrandingSection() {
 
       <div className="rounded-2xl bg-card p-5 border border-border shadow-card">
         <p className="text-xs text-text-secondary">
-          The app name appears in the top-nav wordmark, the login screen, and
-          invitation emails. Defaults to <code>Postyard</code>.
+          The app name appears in the top-nav wordmark, the login screen and the
+          invitation page. Defaults to <code>Postyard</code>.
         </p>
         <div className="mt-4 space-y-2">
           <label

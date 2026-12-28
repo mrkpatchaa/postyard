@@ -26,8 +26,10 @@ import {
   CATEGORIES,
   CATEGORY_LABELS,
   formatListDate,
+  rowLabel,
   type GmailFolder,
 } from "./lib";
+import { canArchiveRow, SENT_ONLY_HINT } from "@/lib/archive-rows";
 import { canMoveToTab, inInboxView, type RowActions } from "./actions";
 import { GmMenu, GmMenuItem, LabelChip, SnoozeMenu } from "./ui";
 
@@ -60,11 +62,13 @@ interface ToolbarProps {
 function IconBtn({
   label,
   children,
+  title = label,
   onClick,
   disabled,
   testId,
 }: {
   label: string;
+  title?: string;
   children: ReactNode;
   onClick?: () => void;
   disabled?: boolean;
@@ -75,9 +79,10 @@ function IconBtn({
       type="button"
       className="gm-icon-btn"
       aria-label={label}
-      title={label}
+      title={title}
       onClick={onClick}
       disabled={disabled}
+      data-off={title === label ? undefined : ""}
       data-testid={testId}
     >
       {children}
@@ -112,6 +117,8 @@ export function ListToolbar({
   // In Trash, Delete means delete forever: admins only.
   const showDelete = !inTrash || act.canDeleteForever;
   const canMoveTab = canMoveToTab(selected);
+  // Off when only sent mail is selected ("Select all N" may hold more).
+  const archiveOff = !allMode && n > 0 && !selected.some(canArchiveRow);
 
   return (
     <div
@@ -120,7 +127,7 @@ export function ListToolbar({
       aria-label="Mail actions"
     >
       <div className="flex items-center rounded-[4px] hover:bg-[var(--chrome-hover)]">
-        <label className="flex h-10 w-8 cursor-pointer items-center justify-end">
+        <label className="flex h-10 w-8 cursor-pointer pointer-coarse:size-11 items-center justify-end">
           <input
             type="checkbox"
             className="gm-check"
@@ -204,7 +211,9 @@ export function ListToolbar({
           ) : (
             <IconBtn
               label="Archive"
+              title={archiveOff ? SENT_ONLY_HINT : undefined}
               onClick={() => act.archive(selected)}
+              disabled={archiveOff}
               testId="gmail-bulk-archive"
             >
               <Archive size={20} />
@@ -248,7 +257,9 @@ export function ListToolbar({
                 type="button"
                 className="gm-icon-btn"
                 aria-label="Snooze"
-                title="Snooze"
+                title={archiveOff ? SENT_ONLY_HINT : "Snooze"}
+                disabled={archiveOff}
+                data-off={archiveOff ? "" : undefined}
               >
                 <Clock size={20} />
               </button>
@@ -325,6 +336,7 @@ export function ListToolbar({
             <GmMenuItem
               icon={<Archive size={20} />}
               onSelect={() => act.archive(selected)}
+              disabled={archiveOff}
             >
               Archive
             </GmMenuItem>
@@ -353,6 +365,8 @@ interface RowProps {
   folder: GmailFolder;
   selected: boolean;
   focused: boolean;
+  /** Tab stops here: the row last used, or the first one. */
+  tabStop: boolean;
   showLabels: boolean;
   identities: Stats["senderIdentities"];
   act: RowActions;
@@ -375,6 +389,7 @@ export const MailRow = memo(function MailRow({
   folder,
   selected,
   focused,
+  tabStop,
   showLabels,
   identities,
   act,
@@ -391,11 +406,13 @@ export const MailRow = memo(function MailRow({
   const title = itemTitle(item);
   const inView = inInboxView(item);
   const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+  // One row is a stop of Tab, and its controls after it.
+  const tabIndex = tabStop ? 0 : -1;
 
   return (
     <div
-      role="row"
-      tabIndex={focused ? 0 : -1}
+      role="listitem"
+      tabIndex={tabIndex}
       className="gm-row"
       data-unread={unread ? "true" : undefined}
       data-selected={selected ? "true" : undefined}
@@ -403,14 +420,14 @@ export const MailRow = memo(function MailRow({
       data-dragging={dragging ? "true" : undefined}
       data-testid="gmail-row"
       data-key={itemKey(item)}
-      aria-selected={selected}
-      aria-label={`${unread ? "Unread, " : ""}${title}, ${item.latestSubject ?? "no subject"}, ${formatListDate(item.lastEmailAt)}`}
+      aria-label={rowLabel(item)}
       draggable
       onDragStart={(e) => onDragStart(e, item)}
       onDragEnd={onDragEnd}
       onClick={() => onOpen(item)}
       onContextMenu={(e) => onContextMenu(e, item)}
-      onFocus={() => onFocus(item)}
+      // Not for a control in it: the row used last stays the stop of Tab.
+      onFocus={(e) => e.target === e.currentTarget && onFocus(item)}
       onKeyDown={(e) => {
         if (e.target !== e.currentTarget) return;
         if (e.key === "Enter") {
@@ -427,11 +444,12 @@ export const MailRow = memo(function MailRow({
         <GripVertical size={14} />
       </span>
       <label
-        className="flex h-10 w-8 flex-none cursor-pointer items-center justify-center"
+        className="flex h-10 w-8 flex-none pointer-coarse:size-11 cursor-pointer items-center justify-center"
         onClick={stop}
       >
         <input
           type="checkbox"
+          tabIndex={tabIndex}
           className="gm-check"
           checked={selected}
           aria-label={`Select ${title}`}
@@ -444,6 +462,7 @@ export const MailRow = memo(function MailRow({
       </label>
       <button
         type="button"
+        tabIndex={tabIndex}
         className="gm-icon-btn gm-xs flex-none"
         aria-label={item.starred ? "Starred" : "Not starred"}
         title={item.starred ? "Starred" : "Not starred"}
@@ -462,10 +481,11 @@ export const MailRow = memo(function MailRow({
       </button>
       <button
         type="button"
+        tabIndex={tabIndex}
         className={cn(
           "gm-icon-btn gm-xs flex-none",
           !item.pinned &&
-            "opacity-0 hover:opacity-100 focus-visible:opacity-100",
+            "opacity-0 hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100",
         )}
         aria-label={item.pinned ? "Pinned" : "Pin"}
         title={item.pinned ? "Pinned — click to unpin" : "Pin to top"}
@@ -484,7 +504,7 @@ export const MailRow = memo(function MailRow({
       <div
         className={cn(
           "flex min-w-0 flex-none items-baseline gap-1 pl-1 pr-4",
-          narrow ? "w-[140px]" : "w-[188px]",
+          narrow ? "w-[140px]" : "w-[188px] pointer-coarse:w-[140px]",
         )}
       >
         <span className="truncate">
@@ -500,7 +520,7 @@ export const MailRow = memo(function MailRow({
         )}
       </div>
 
-      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 pointer-coarse:overflow-hidden">
         {showLabels &&
           labelsOf(item)
             .slice(0, 2)
@@ -556,6 +576,7 @@ export const MailRow = memo(function MailRow({
         {item.trashedAt ? (
           <button
             type="button"
+            tabIndex={tabIndex}
             className="gm-icon-btn gm-sm"
             aria-label="Restore"
             title="Restore"
@@ -564,9 +585,10 @@ export const MailRow = memo(function MailRow({
           >
             <ArchiveRestore size={18} />
           </button>
-        ) : inView ? (
+        ) : inView && !canArchiveRow(item) ? null : inView ? (
           <button
             type="button"
+            tabIndex={tabIndex}
             className="gm-icon-btn gm-sm"
             aria-label="Archive"
             title="Archive"
@@ -578,6 +600,7 @@ export const MailRow = memo(function MailRow({
         ) : (
           <button
             type="button"
+            tabIndex={tabIndex}
             className="gm-icon-btn gm-sm"
             aria-label="Move to inbox"
             title="Move to inbox"
@@ -589,6 +612,7 @@ export const MailRow = memo(function MailRow({
         {(!item.trashedAt || act.canDeleteForever) && (
           <button
             type="button"
+            tabIndex={tabIndex}
             className="gm-icon-btn gm-sm"
             aria-label={item.trashedAt ? "Delete forever" : "Delete"}
             title={
@@ -608,6 +632,7 @@ export const MailRow = memo(function MailRow({
         {unread ? (
           <button
             type="button"
+            tabIndex={tabIndex}
             className="gm-icon-btn gm-sm"
             aria-label="Mark as read"
             title="Mark as read"
@@ -618,6 +643,7 @@ export const MailRow = memo(function MailRow({
         ) : (
           <button
             type="button"
+            tabIndex={tabIndex}
             className="gm-icon-btn gm-sm"
             aria-label="Mark as unread"
             title="Mark as unread"
@@ -626,21 +652,24 @@ export const MailRow = memo(function MailRow({
             <Mail size={18} />
           </button>
         )}
-        <SnoozeMenu
-          align="end"
-          trigger={
-            <button
-              type="button"
-              className="gm-icon-btn gm-sm"
-              aria-label="Snooze"
-              title="Snooze"
-            >
-              <Clock size={18} />
-            </button>
-          }
-          onSnooze={(until) => act.snooze([item], until)}
-          onPick={() => act.pickSnooze([item])}
-        />
+        {canArchiveRow(item) && (
+          <SnoozeMenu
+            align="end"
+            trigger={
+              <button
+                type="button"
+                tabIndex={tabIndex}
+                className="gm-icon-btn gm-sm"
+                aria-label="Snooze"
+                title="Snooze"
+              >
+                <Clock size={18} />
+              </button>
+            }
+            onSnooze={(until) => act.snooze([item], until)}
+            onPick={() => act.pickSnooze([item])}
+          />
+        )}
       </div>
     </div>
   );

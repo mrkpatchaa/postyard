@@ -14,6 +14,7 @@ import { onExportReady } from "@/lib/export-events";
 import { formatBytes } from "@/lib/format-bytes";
 import DataImports from "@/components/DataImports";
 import DataBackups from "@/components/DataBackups";
+import { Button } from "@/components/ui/button";
 
 export { formatBytes };
 
@@ -254,14 +255,14 @@ export default function DataExports({
               </label>
             </div>
             <div className="mt-4">
-              <button
+              <Button
                 type="button"
                 onClick={onStart}
                 disabled={busy || !inbox}
-                className="rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background hover:bg-text-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
+                size="sm"
               >
                 {busy ? "Starting…" : "Export"}
-              </button>
+              </Button>
             </div>
           </>
         )}

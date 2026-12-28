@@ -90,27 +90,6 @@ export function useCommonSettings() {
   );
 }
 
-/* ── Recent searches ───────────────────────────────────────────────── */
-
-const RECENT_KEY = "saasmail.gmail.recentSearches";
-
-export function readRecentSearches(): string[] {
-  try {
-    const v = JSON.parse(window.localStorage.getItem(RECENT_KEY) ?? "[]");
-    return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-export function writeRecentSearches(list: string[]) {
-  try {
-    window.localStorage.setItem(RECENT_KEY, JSON.stringify(list));
-  } catch {
-    /* ignore */
-  }
-}
-
 /* ── Media queries ─────────────────────────────────────────────────── */
 
 export function useMediaQuery(query: string): boolean {

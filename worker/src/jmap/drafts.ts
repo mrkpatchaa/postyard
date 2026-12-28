@@ -2,7 +2,7 @@ import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { jmapDrafts } from "../db/jmap-drafts.schema";
 import { jmapMessageContent } from "../db/jmap-message-content.schema";
-import { escapeLike } from "../lib/helpers";
+import { containsText } from "../lib/helpers";
 import {
   inboxScopeSql,
   isInboxAllowed,
@@ -216,11 +216,6 @@ export type DraftExclusion = {
   mailboxId?: string;
 };
 
-function likePattern(value: string | undefined): string | null {
-  const trimmed = value?.trim();
-  return trimmed ? `%${escapeLike(trimmed)}%` : null;
-}
-
 /**
  * `DraftFilter.exclude`, in a fixed number of bound parameters however many
  * mailboxes it names (D1 takes at most 100 per statement): one JSON list of
@@ -263,9 +258,9 @@ export function draftWhereSql(
   userId: string,
   filter: DraftFilter,
 ): SQL {
-  const textPattern = likePattern(filter.text);
-  const subjectPattern = likePattern(filter.subject);
-  const bodyPattern = likePattern(filter.body);
+  const text = filter.text?.trim();
+  const subject = filter.subject?.trim();
+  const body = filter.body?.trim();
   return sql`d.user_id = ${userId}
     ${inboxScopeSql(allowed, sql`d.inbox`)}
     ${filter.inbox === undefined ? sql`` : sql`AND d.inbox = ${filter.inbox.toLowerCase()}`}
@@ -276,25 +271,21 @@ export function draftWhereSql(
         : sql`AND EXISTS (SELECT 1 FROM json_each(d.folder_ids) jf WHERE jf.value = ${filter.mailboxId})`
     }
     ${
-      textPattern === null
+      !text
         ? sql``
-        : sql`AND (c.subject LIKE ${textPattern} ESCAPE '\\' OR EXISTS (SELECT 1 FROM json_each(c.body_values_json) bv WHERE bv.value LIKE ${textPattern} ESCAPE '\\'))`
+        : sql`AND (${containsText(sql`c.subject`, text)} OR EXISTS (SELECT 1 FROM json_each(c.body_values_json) bv WHERE ${containsText(sql`bv.value`, text)}))`
     }
+    ${!subject ? sql`` : sql`AND ${containsText(sql`c.subject`, subject)}`}
     ${
-      subjectPattern === null
+      !body
         ? sql``
-        : sql`AND c.subject LIKE ${subjectPattern} ESCAPE '\\'`
-    }
-    ${
-      bodyPattern === null
-        ? sql``
-        : sql`AND EXISTS (SELECT 1 FROM json_each(c.body_values_json) bv WHERE bv.key IN (SELECT tb.value FROM json_each(c.text_body_json) tb) AND bv.value LIKE ${bodyPattern} ESCAPE '\\')`
+        : sql`AND EXISTS (SELECT 1 FROM json_each(c.body_values_json) bv WHERE bv.key IN (SELECT tb.value FROM json_each(c.text_body_json) tb) AND ${containsText(sql`bv.value`, body)})`
     }
     ${draftExclusionSql(filter.exclude)}
     ${
       filter.from === undefined
         ? sql``
-        : sql`AND lower(json_extract(c.from_json, '$[0].email')) LIKE ${`%${escapeLike(filter.from.toLowerCase())}%`} ESCAPE '\\'`
+        : sql`AND ${containsText(sql`json_extract(c.from_json, '$[0].email')`, filter.from.toLowerCase())}`
     }
     ${filter.after === undefined ? sql`` : sql`AND d.received_at >= ${filter.after}`}
     ${filter.before === undefined ? sql`` : sql`AND d.received_at <= ${filter.before}`}

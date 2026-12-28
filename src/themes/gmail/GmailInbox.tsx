@@ -25,7 +25,26 @@ import {
 import { itemKey, itemTitle } from "@/hooks/useMailList";
 import { usePullToRefresh } from "@/hooks/usePullToRefresh";
 import { useSession } from "@/lib/auth-client";
+import UnsentDrafts from "@/components/UnsentDrafts";
+import { useUnsentDrafts } from "@/hooks/useUnsentDrafts";
+import {
+  archivableRows,
+  canArchiveRow,
+  fetchHasReceived,
+} from "@/lib/archive-rows";
+import { createRowClickGuard } from "@/lib/row-click-guard";
+import { useAnnounceResults, useAnnounceSelected } from "@/lib/announce";
 import { useBranding } from "@/lib/branding";
+import { useSingleLetterShortcuts } from "@/lib/default-layout-settings";
+import {
+  focusRow,
+  focusedRowKey,
+  isSingleKey,
+  keepRowFocus,
+  keyTargets,
+  mailKeysOff,
+  pressesControl,
+} from "@/lib/shortcuts";
 import { usePreferences } from "@/lib/preferences";
 import { showToast } from "@/lib/toast";
 import type { ComposePrefill } from "@/pages/ComposeModal";
@@ -37,7 +56,6 @@ import {
   FOLDER_LABELS,
   folderQuery,
   isSearch,
-  isTypingTarget,
   labelName,
   openParam,
   parseListState,
@@ -113,10 +131,18 @@ function dedupe(list: GroupedItem[]): GroupedItem[] {
   return out;
 }
 
-async function latestReceivedId(item: GroupedItem): Promise<string | null> {
+async function latestReceivedId(
+  item: GroupedItem,
+  inTrash: boolean,
+): Promise<string | null> {
   const emails: Email[] =
     item.type === "person"
-      ? (await fetchPersonEmails(item.id, { limit: 50 })).emails
+      ? (
+          await fetchPersonEmails(item.id, {
+            limit: 50,
+            trashed: inTrash || !!item.trashedAt,
+          })
+        ).emails
       : (await fetchConversationEmails(item.id)).emails;
   const received = emails
     .filter((e) => e.type === "received")
@@ -128,7 +154,7 @@ const ACTIONS: InlineMode[] = ["reply", "replyAll", "forward"];
 
 export default function GmailInbox() {
   const { onCompose } = useOutletContext<{
-    onCompose: (prefill?: ComposePrefill) => void;
+    onCompose: (prefill?: ComposePrefill, contextKey?: string) => void;
   }>();
   const shell = useGmailShell();
   const {
@@ -181,6 +207,9 @@ export default function GmailInbox() {
     subject: state.subject || undefined,
   });
   const queryKey = JSON.stringify([fq, state, inboxType]);
+  // Drafts lists the new messages that were not sent above its rows.
+  const showUnsent = state.folder === "drafts" && !searching;
+  const unsent = useUnsentDrafts(showUnsent, state.label ?? undefined);
 
   const pane = isMobile ? "none" : view.readingPane;
   const density = prefs.density === "compact" ? "compact" : view.density;
@@ -260,13 +289,20 @@ export default function GmailInbox() {
     [inboxType],
   );
 
+  // The one order of the list: for drawing, the focus, the arrows and "older".
   const displayed = useMemo(() => {
     const base = isMobile ? dedupe([...earlier, ...list.items]) : list.items;
-    if (!priority) return base;
-    const top = priority.items.filter(isPriority);
+    const top = priority?.items.filter(isPriority) ?? [];
     const topKeys = new Set(top.map(itemKey));
-    return [...top, ...base.filter((it) => !topKeys.has(itemKey(it)))];
-  }, [isMobile, earlier, list.items, priority, isPriority]);
+    const rows = [...top, ...base.filter((it) => !topKeys.has(itemKey(it)))];
+    // The phone draws no sections.
+    if (isMobile || inboxType === "default") return rows;
+    return rows.sort(
+      (a, b) =>
+        Number(isPriority(b)) - Number(isPriority(a)) ||
+        b.lastEmailAt - a.lastEmailAt,
+    );
+  }, [isMobile, inboxType, earlier, list.items, priority, isPriority]);
 
   /* ── open conversation (URL) ── */
   const openRef =
@@ -307,6 +343,11 @@ export default function GmailInbox() {
             hasAttachment: 0,
             latestSubject: p.latestSubject ?? null,
           });
+          void fetchHasReceived(p.id).then((hasReceived) =>
+            setFallback((f) =>
+              f?.type === "person" && f.id === p.id ? { ...f, hasReceived } : f,
+            ),
+          );
         } else {
           const c = await fetchConversationEmails(openRef.id);
           if (cancelled) return;
@@ -328,6 +369,7 @@ export default function GmailInbox() {
             totalCount: c.emails.length,
             hasAttachment: 0,
             latestSubject: last?.subject ?? null,
+            hasReceived: c.emails.some((e) => e.type === "received"),
           });
         }
       } catch {
@@ -358,6 +400,17 @@ export default function GmailInbox() {
     [params.toString()],
   );
 
+  // The conversation just opened by hand: the focus goes to its subject.
+  const [subjectFocus, setSubjectFocus] = useState<string | null>(null);
+  useEffect(() => {
+    if (!subjectFocus || !openItem || subjectFocus !== itemKey(openItem))
+      return;
+    setSubjectFocus(null);
+    document
+      .querySelector<HTMLElement>('[data-testid="gmail-conversation-subject"]')
+      ?.focus({ preventScroll: true });
+  }, [subjectFocus, openItem]);
+
   /* ── selection & keyboard cursor ── */
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   // "Select all N conversations": refs for every matching row (server).
@@ -374,6 +427,12 @@ export default function GmailInbox() {
   }, [queryKey, list.page]);
   const pageSelected = displayed.filter((it) => selectedKeys.has(itemKey(it)));
   const selected = pageSelected;
+  useAnnounceSelected(allRefs?.length ?? selected.length);
+  useAnnounceResults(
+    searching ? queryKey : "",
+    list.loading || !!list.error,
+    list.total,
+  );
   const focusedIndex = Math.max(
     0,
     displayed.findIndex((it) => itemKey(it) === focusedKey),
@@ -381,8 +440,17 @@ export default function GmailInbox() {
   const focused = displayed[focusedIndex] ?? null;
 
   const open = useCallback(
-    (item: GroupedItem, opts?: { replace?: boolean; action?: InlineMode }) => {
+    (
+      item: GroupedItem,
+      opts?: {
+        replace?: boolean;
+        action?: InlineMode;
+        /** Leave the focus on the row. */
+        stay?: boolean;
+      },
+    ) => {
       setFocusedKey(itemKey(item));
+      setSubjectFocus(opts?.stay || opts?.action ? null : itemKey(item));
       navigate(listUrl({ open: openParam(item), do: opts?.action }), {
         replace: opts?.replace,
       });
@@ -403,16 +471,7 @@ export default function GmailInbox() {
     const k = lastOpen.current;
     if (!k || isMobile) return;
     lastOpen.current = null;
-    requestAnimationFrame(() => {
-      const el = document.querySelector<HTMLElement>(
-        `[data-key="${CSS.escape(k)}"]`,
-      );
-      if (el) {
-        setFocusedKey(k);
-        el.focus({ preventScroll: true });
-        el.scrollIntoView({ block: "nearest" });
-      }
-    });
+    requestAnimationFrame(() => focusRow(k));
   }, [openKey, isMobile]);
 
   const toggleSelect = useCallback(
@@ -484,6 +543,7 @@ export default function GmailInbox() {
   const [searchOpen, setSearchOpen] = useState(false);
 
   /* ── actions ── */
+  const [clickGuard] = useState(createRowClickGuard);
   const patchLocal = (targets: GroupedItem[], patch: Patch | "remove") => {
     const keys = new Set(targets.map(itemKey));
     setPriority((p) =>
@@ -514,6 +574,7 @@ export default function GmailInbox() {
         : f,
     );
     if (patch === "remove") {
+      if (displayed.some((it) => keys.has(itemKey(it)))) clickGuard.arm();
       setSelectedKeys((prev) => {
         const next = new Set(prev);
         keys.forEach((k) => next.delete(k));
@@ -541,7 +602,9 @@ export default function GmailInbox() {
         ? CATEGORY_LABELS[activeTab]
         : FOLDER_LABELS[state.folder];
 
-  const doArchive = (its: GroupedItem[], verb?: string) => {
+  const doArchive = (rows: GroupedItem[], verb?: string) => {
+    const its = archivableRows(rows);
+    if (!its.length) return;
     void list.actions.archive(its, verb);
     patchLocal(
       its,
@@ -646,14 +709,23 @@ export default function GmailInbox() {
       patchLocal(unread, { unreadCount: 0 });
       list.setUndo(() => void act.markUnread(unread));
     },
+    markShown: (item, emailIds, opts) => {
+      void list.actions.markShown(item, emailIds).then((unreadCount) => {
+        if (unreadCount !== null) patchLocal([item], { unreadCount });
+      });
+      if (opts?.opened) list.setUndo(() => void act.markUnread([item]));
+    },
     markUnread: async (its) => {
       try {
-        const ids = await Promise.all(its.map(latestReceivedId));
+        const ids = await Promise.all(
+          its.map((it) => latestReceivedId(it, state.folder === "trash")),
+        );
         await Promise.all(
           ids
             .filter((x): x is string => !!x)
             .map((id) => markEmailRead(id, false)),
         );
+        list.readStateChanged(its);
         patchLocal(its, { unreadCount: 1 });
         list.setUndo(() => {
           void list.actions.markRead(its, { quiet: true });
@@ -681,7 +753,9 @@ export default function GmailInbox() {
         });
       }
     },
-    snooze: (its, until) => {
+    snooze: (rows, until) => {
+      const its = archivableRows(rows);
+      if (!its.length) return;
       void list.actions.snooze(its, until);
       patchLocal(
         its,
@@ -689,7 +763,10 @@ export default function GmailInbox() {
       );
       leaveIfOpen(its);
     },
-    pickSnooze: (its, after) => setPick({ items: its, presets: true, after }),
+    pickSnooze: (rows, after) => {
+      const its = archivableRows(rows);
+      if (its.length) setPick({ items: its, presets: true, after });
+    },
     star: (its, value) => {
       const v = value ?? !its.every((t) => t.starred);
       void list.actions.toggleStar(its, v);
@@ -785,7 +862,12 @@ export default function GmailInbox() {
           const ids = await Promise.all(
             refs
               .slice(i, i + 8)
-              .map((r) => latestReceivedId(r as unknown as GroupedItem)),
+              .map((r) =>
+                latestReceivedId(
+                  r as unknown as GroupedItem,
+                  state.folder === "trash",
+                ),
+              ),
           );
           await Promise.all(
             ids
@@ -797,6 +879,7 @@ export default function GmailInbox() {
           kind: "info",
           message: `${refs.length} conversations marked as unread`,
         });
+        list.readStateChanged(refs);
         clearSelection();
         list.refresh();
       } catch (e) {
@@ -890,7 +973,6 @@ export default function GmailInbox() {
   const mobileSearchRef = useRef<HTMLInputElement>(null);
   const keyState = useRef({
     displayed,
-    focused,
     focusedIndex,
     openItem,
     openIndex,
@@ -900,7 +982,6 @@ export default function GmailInbox() {
   });
   keyState.current = {
     displayed,
-    focused,
     focusedIndex,
     openItem,
     openIndex,
@@ -908,17 +989,12 @@ export default function GmailInbox() {
     pane,
     kbdNav,
   };
+  const singleLetters = useSingleLetterShortcuts();
   const prefixRef = useRef<{ p: ShortcutPrefix; t: number } | null>(null);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || isTypingTarget(e.target)) return;
-      if (
-        document.querySelector(
-          '[role="dialog"][data-state="open"], [role="menu"], [data-testid="gmail-quick-settings"], [data-testid="gmail-drawer"], [data-testid="gmail-m-search-screen"], [data-testid="reply-composer"]:focus-within',
-        )
-      )
-        return;
+      if (mailKeysOff(e) || pressesControl(e)) return;
       const s = keyState.current;
       const a = actRef.current;
       if (e.key === "Escape") {
@@ -928,6 +1004,10 @@ export default function GmailInbox() {
         }
         return;
       }
+      if (isSingleKey(e) && !singleLetters.current) return;
+      const onRow = focusedRowKey();
+      // The arrows walk the list. In an open conversation they scroll.
+      if (e.key.startsWith("Arrow") && s.openItem && !onRow) return;
       const pending =
         prefixRef.current && Date.now() - prefixRef.current.t < 1500
           ? prefixRef.current.p
@@ -941,33 +1021,38 @@ export default function GmailInbox() {
       }
       const cmd = res.cmd;
       if (!cmd) return;
-      const targets = s.openItem
-        ? [s.openItem]
-        : s.selected.length
-          ? s.selected
-          : s.focused
-            ? [s.focused]
-            : [];
+      const { one: target, all: targets } = keyTargets(
+        s.displayed,
+        itemKey,
+        s.openItem,
+        s.selected,
+      );
+      const onOpen =
+        !!target && !!s.openItem && itemKey(target) === itemKey(s.openItem);
       const moveFocus = (delta: number) => {
+        // From the row in focus, else from the one used last.
+        const at = s.displayed.findIndex((it) => itemKey(it) === onRow);
         const base =
-          s.kbdNav || s.pane !== "none" ? s.focusedIndex : delta > 0 ? -1 : 1;
+          at >= 0
+            ? at
+            : s.kbdNav || s.pane !== "none"
+              ? s.focusedIndex
+              : delta > 0
+                ? -1
+                : 1;
         const i = Math.min(s.displayed.length - 1, Math.max(0, base + delta));
         const it = s.displayed[i];
         if (!it) return;
         setKbdNav(true);
         setFocusedKey(itemKey(it));
-        if (s.pane !== "none") open(it, { replace: true });
-        requestAnimationFrame(() => {
-          const el = document.querySelector<HTMLElement>(
-            `[data-key="${CSS.escape(itemKey(it))}"]`,
-          );
-          el?.scrollIntoView({ block: "nearest" });
-          el?.focus({ preventScroll: true });
-        });
+        if (s.pane !== "none") open(it, { replace: true, stay: true });
+        requestAnimationFrame(() => focusRow(itemKey(it)));
       };
       const go = (search: Partial<ListState>) =>
         navigate(`/${buildListSearch(search)}`);
       let handled = true;
+      if (["archive", "archiveOlder", "archiveNewer", "delete"].includes(cmd))
+        keepRowFocus(s.displayed.map(itemKey), targets.map(itemKey));
       switch (cmd) {
         case "compose":
           onCompose();
@@ -1027,14 +1112,14 @@ export default function GmailInbox() {
           else moveFocus(-1);
           break;
         case "open":
-          if (s.focused && (!s.openItem || s.pane !== "none")) open(s.focused);
+          if (target && onRow) open(target);
           else handled = false;
           break;
         case "back":
           if (s.openItem) back();
           break;
         case "select":
-          if (s.focused) toggleSelect(s.focused);
+          if (target) toggleSelect(target);
           break;
         case "archive":
           if (targets.length) a.archive(targets);
@@ -1043,8 +1128,10 @@ export default function GmailInbox() {
         case "archiveNewer": {
           if (!targets.length) break;
           const delta = cmd === "archiveOlder" ? 1 : -1;
-          const next = s.openItem ? s.displayed[s.openIndex + delta] : null;
+          const next = onOpen ? s.displayed[s.openIndex + delta] : null;
           a.archive(targets);
+          // Nothing was archived: stay where we are.
+          if (!targets.some(canArchiveRow)) break;
           if (next) window.setTimeout(() => open(next, { replace: true }), 0);
           break;
         }
@@ -1059,22 +1146,19 @@ export default function GmailInbox() {
           break;
         case "markUnread":
           if (targets.length)
-            void a.markUnread(targets).then(() => s.openItem && back());
+            void a.markUnread(targets).then(() => onOpen && back());
           break;
         case "snooze":
-          if (targets.length) setPick({ items: targets, presets: true });
+          if (targets.length) a.pickSnooze(targets);
           break;
         case "undo":
           list.undoLast();
           break;
         case "moreActions": {
           if (!targets.length) break;
-          const el = s.focused
-            ? document.querySelector<HTMLElement>(
-                `[data-key="${CSS.escape(itemKey(s.focused))}"]`,
-              )
-            : null;
-          const r = el?.getBoundingClientRect();
+          const r = document.activeElement
+            ?.closest("[data-key]")
+            ?.getBoundingClientRect();
           setMenu({
             x: r ? r.left + 240 : window.innerWidth / 2,
             y: r ? r.bottom : 120,
@@ -1089,13 +1173,13 @@ export default function GmailInbox() {
         case "collapseAll":
         case "nextMessage":
         case "prevMessage":
-          if (s.openItem && convHandle.current) convHandle.current[cmd]();
-          else if (
-            !s.openItem &&
-            s.focused &&
+          if (
+            target &&
+            !onOpen &&
             (cmd === "reply" || cmd === "replyAll" || cmd === "forward")
           )
-            a.respond(s.focused, cmd);
+            a.respond(target, cmd);
+          else if (s.openItem && convHandle.current) convHandle.current[cmd]();
           else handled = false;
           break;
       }
@@ -1128,24 +1212,17 @@ export default function GmailInbox() {
       : showTabs
         ? CATEGORY_LABELS[activeTab]
         : FOLDER_LABELS[state.folder];
+  const pageName =
+    state.folder === "inbox" && !searching && !state.label
+      ? "Inbox"
+      : folderName;
+  const heading = <h1 className="sr-only">{pageName}</h1>;
   useEffect(() => {
     const who = session?.user?.email ? ` - ${session.user.email}` : "";
     const count =
       state.folder === "inbox" && unreadTotal > 0 ? ` (${unreadTotal})` : "";
-    const base =
-      state.folder === "inbox" && !searching && !state.label
-        ? "Inbox"
-        : folderName;
-    document.title = `${base}${count}${who} - ${brandName}`;
-  }, [
-    folderName,
-    unreadTotal,
-    session?.user?.email,
-    brandName,
-    state.folder,
-    searching,
-    state.label,
-  ]);
+    document.title = `${pageName}${count}${who} - ${brandName}`;
+  }, [pageName, unreadTotal, session?.user?.email, brandName, state.folder]);
 
   /* ── mobile: scroll, pull, infinite ── */
   const [fabExtended, setFabExtended] = useState(true);
@@ -1285,39 +1362,43 @@ export default function GmailInbox() {
     setMenu({ x: e.clientX, y: e.clientY, items });
   };
 
-  const renderRows = (rows: GroupedItem[], narrow: boolean) =>
-    rows.map((it) => (
-      <MailRow
-        key={itemKey(it)}
-        item={it}
-        folder={state.folder}
-        selected={selectedKeys.has(itemKey(it)) || !!allRefs}
-        focused={
-          (kbdNav && focused ? itemKey(focused) === itemKey(it) : false) ||
-          (pane !== "none" && openKey === itemKey(it))
-        }
-        dragging={draggingKeys.has(itemKey(it))}
-        showLabels={showLabels}
-        identities={identities}
-        act={act}
-        onOpen={open}
-        onToggleSelect={toggleSelect}
-        onFocus={(x) => setFocusedKey(itemKey(x))}
-        onContextMenu={onContextMenu}
-        onDragStart={onRowDragStart}
-        onDragEnd={onRowDragEnd}
-        narrow={narrow}
-      />
-    ));
+  const renderRows = (
+    rows: GroupedItem[],
+    narrow: boolean,
+    label = folderName,
+  ) => (
+    <div role="list" aria-label={label}>
+      {rows.map((it) => (
+        <MailRow
+          key={itemKey(it)}
+          item={it}
+          folder={state.folder}
+          selected={selectedKeys.has(itemKey(it)) || !!allRefs}
+          focused={
+            (kbdNav && focused ? itemKey(focused) === itemKey(it) : false) ||
+            (pane !== "none" && openKey === itemKey(it))
+          }
+          tabStop={!!focused && itemKey(focused) === itemKey(it)}
+          dragging={draggingKeys.has(itemKey(it))}
+          showLabels={showLabels}
+          identities={identities}
+          act={act}
+          onOpen={open}
+          onToggleSelect={toggleSelect}
+          onFocus={(x) => setFocusedKey(itemKey(x))}
+          onContextMenu={onContextMenu}
+          onDragStart={onRowDragStart}
+          onDragEnd={onRowDragEnd}
+          narrow={narrow}
+        />
+      ))}
+    </div>
+  );
 
   const sectioned = (rows: GroupedItem[], narrow: boolean) => {
     if (inboxType === "default") return renderRows(rows, narrow);
-    const isFirst = (it: GroupedItem) =>
-      inboxType === "unread" ? it.unreadCount > 0 : it.starred;
-    const byDate = (a: GroupedItem, b: GroupedItem) =>
-      b.lastEmailAt - a.lastEmailAt;
-    const first = rows.filter(isFirst).sort(byDate);
-    const rest = rows.filter((r) => !isFirst(r)).sort(byDate);
+    const first = rows.filter(isPriority);
+    const rest = rows.filter((r) => !isPriority(r));
     return (
       <>
         <div className="gm-section-head">
@@ -1331,7 +1412,11 @@ export default function GmailInbox() {
           )}
         </div>
         {first.length ? (
-          renderRows(first, narrow)
+          renderRows(
+            first,
+            narrow,
+            inboxType === "unread" ? "Unread" : "Starred",
+          )
         ) : (
           <p className="px-4 py-3 text-sm text-text-secondary">
             {inboxType === "unread"
@@ -1340,14 +1425,22 @@ export default function GmailInbox() {
           </p>
         )}
         <div className="gm-section-head">Everything else</div>
-        {renderRows(rest, narrow)}
+        {rest.length > 0 && renderRows(rest, narrow, "Everything else")}
       </>
     );
   };
 
+  const unsentDrafts = (
+    <UnsentDrafts
+      unsent={unsent}
+      onOpen={(draft) => onCompose(undefined, draft.contextKey)}
+    />
+  );
+
   const listBody = (narrow: boolean) => {
     if (list.error && list.items.length === 0) return errorBox;
     if (initialLoading) return isMobile ? <MobileSkeleton /> : <SkeletonRows />;
+    if (displayed.length === 0 && showUnsent && !unsent.empty) return null;
     if (displayed.length === 0)
       return <EmptyState state={state} onCompose={() => onCompose()} />;
     if (isMobile)
@@ -1361,10 +1454,11 @@ export default function GmailInbox() {
           onToggleSelect={(it) => toggleSelect(it)}
           swipeLeft={view.swipeLeft}
           swipeRight={view.swipeRight}
+          onClickCapture={clickGuard.onClickCapture}
         />
       );
     return (
-      <div role="grid" aria-label={folderName} aria-rowcount={displayed.length}>
+      <div onClickCapture={clickGuard.onClickCapture}>
         {sectioned(displayed, narrow)}
       </div>
     );
@@ -1390,6 +1484,7 @@ export default function GmailInbox() {
       <Conversation
         key={itemKey(openItem)}
         item={openItem}
+        inTrash={state.folder === "trash"}
         stats={stats}
         act={act}
         onBack={back}
@@ -1405,6 +1500,7 @@ export default function GmailInbox() {
         pane={inPane}
         handleRef={convHandle}
         onChanged={list.refresh}
+        onMarkedUnread={() => list.readStateChanged([openItem])}
         focusMessageId={
           location.hash.startsWith("#m=") ? location.hash.slice(3) : null
         }
@@ -1423,6 +1519,7 @@ export default function GmailInbox() {
           className="gm-m-screen flex min-h-0 flex-1 flex-col"
           data-thread-open
         >
+          {heading}
           {offlineBanner}
           {conversation(true, false) ?? (
             <div className="flex flex-1 items-center justify-center">
@@ -1439,6 +1536,7 @@ export default function GmailInbox() {
         className="gm-m-screen relative flex min-h-0 flex-1 flex-col"
         data-testid="gmail-mobile-list"
       >
+        {heading}
         <div className="flex-none pt-[calc(8px+env(safe-area-inset-top))]">
           {selected.length > 0 ? (
             <MobileSelectionBar
@@ -1503,6 +1601,7 @@ export default function GmailInbox() {
                 }
               />
             )}
+            {unsentDrafts}
             {listBody(false)}
             <div ref={sentinelRef} className="h-px" />
             {loadingMore && (
@@ -1640,6 +1739,7 @@ export default function GmailInbox() {
         )}
         data-density={density}
       >
+        {unsentDrafts}
         {listBody(narrow)}
         {displayed.length > 0 && (
           <p className="py-6 text-center text-xs text-text-tertiary">
@@ -1680,6 +1780,7 @@ export default function GmailInbox() {
       )}
       data-testid="gmail-inbox"
     >
+      {heading}
       {pane === "right" ? (
         <>
           <div className="flex min-h-0 w-[46%] min-w-[380px] flex-none flex-col border-r border-border">

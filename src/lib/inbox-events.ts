@@ -14,6 +14,21 @@ export function dispatchInboxRefresh(): void {
   window.dispatchEvent(new CustomEvent(INBOX_REFRESH_EVENT));
 }
 
+const DRAFTS_CHANGED_EVENT = "postyard:drafts-changed";
+
+/** A composer closed and its draft was saved, or a draft was deleted. */
+export function dispatchDraftsChanged(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(DRAFTS_CHANGED_EVENT));
+}
+
+export function onDraftsChanged(handler: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const listener = () => handler();
+  window.addEventListener(DRAFTS_CHANGED_EVENT, listener);
+  return () => window.removeEventListener(DRAFTS_CHANGED_EVENT, listener);
+}
+
 export function onInboxRefresh(handler: () => void): () => void {
   if (typeof window === "undefined") return () => {};
   const listener = () => handler();

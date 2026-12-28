@@ -41,7 +41,12 @@ function FieldRow({
   );
 }
 
-function ButtonView({ node, updateAttributes, selected }: NodeViewProps) {
+function ButtonView({
+  node,
+  updateAttributes,
+  selected,
+  editor,
+}: NodeViewProps) {
   const { label, href, full, align } = node.attrs as {
     label: string;
     href: string;
@@ -52,7 +57,7 @@ function ButtonView({ node, updateAttributes, selected }: NodeViewProps) {
   return (
     <NodeViewWrapper
       className={`my-3 rounded-[6px] border p-2 transition-colors ${
-        selected ? "border-violet/60 bg-violet/5" : "border-transparent"
+        selected ? "border-accent/60 bg-accent/5" : "border-transparent"
       }`}
       data-drag-handle
     >
@@ -69,7 +74,7 @@ function ButtonView({ node, updateAttributes, selected }: NodeViewProps) {
         </span>
       </div>
 
-      {selected && (
+      {selected && editor.isEditable && (
         <div
           className="mt-2 space-y-1.5"
           contentEditable={false}
@@ -139,7 +144,12 @@ export const EmailButton = Node.create({
   addNodeView: () => ReactNodeViewRenderer(ButtonView),
 });
 
-function ImageView({ node, updateAttributes, selected }: NodeViewProps) {
+function ImageView({
+  node,
+  updateAttributes,
+  selected,
+  editor,
+}: NodeViewProps) {
   const { src, alt, caption, href, align } = node.attrs as Record<
     string,
     string | null
@@ -148,7 +158,7 @@ function ImageView({ node, updateAttributes, selected }: NodeViewProps) {
   return (
     <NodeViewWrapper
       className={`my-3 rounded-[6px] border p-2 transition-colors ${
-        selected ? "border-violet/60 bg-violet/5" : "border-transparent"
+        selected ? "border-accent/60 bg-accent/5" : "border-transparent"
       }`}
       data-drag-handle
     >
@@ -173,7 +183,7 @@ function ImageView({ node, updateAttributes, selected }: NodeViewProps) {
         )}
       </div>
 
-      {selected && (
+      {selected && editor.isEditable && (
         <div
           className="mt-2 space-y-1.5"
           contentEditable={false}

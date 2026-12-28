@@ -16,6 +16,9 @@ test.describe.serial("automations", () => {
 
     await page.getByLabel("Rule name").fill(name);
     await page.getByLabel("Scope").selectOption("automations-ui@e2e.test");
+    await page.getByLabel("Action 1 type").selectOption("archive");
+    // No condition: Save asks first.
+    page.once("dialog", (dialog) => dialog.accept());
     await page.getByTestId("automation-save").click();
 
     const row = page
@@ -68,6 +71,7 @@ test.describe.serial("automations", () => {
     await page.getByLabel("Scope").selectOption("automations-ui@e2e.test");
     await page.getByLabel("Action 1 type").selectOption("ai_file");
     await expect(page.getByTestId("ai-file-folders")).toContainText(folder);
+    page.once("dialog", (confirm) => confirm.accept());
     await page.getByTestId("automation-save").click();
     const row = page
       .getByTestId("automation-rule-row")
@@ -109,6 +113,7 @@ test.describe.serial("automations", () => {
       page.getByText(/this message would be rejected/),
     ).toBeVisible();
 
+    page.once("dialog", (dialog) => dialog.accept());
     await page.getByTestId("automation-save").click();
     const row = page
       .getByTestId("automation-rule-row")

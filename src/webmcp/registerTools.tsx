@@ -33,11 +33,6 @@ import { createActionTools } from "./tools/actions";
 import { withActivity } from "./activity";
 import { WebMcpActivityFeed } from "./WebMcpActivityFeed";
 
-// 17 read tools + 9 action tools. Pinned by
-// src/webmcp/__tests__/registerTools.test.tsx so this can't silently drift
-// from the tool factories it's built from.
-export const WEBMCP_TOOL_COUNT = 26;
-
 /**
  * Registers every WebMCP read + action tool with the runtime for the
  * lifetime this component is mounted. Wires the real api/auth/bridge deps

@@ -10,7 +10,7 @@ Every email from a given person — marketing campaigns, transactional notificat
 
 ## Multi-inbox with team permissions
 
-Run multiple inbound addresses from a single deployment. Admins configure display names per inbox (`support@`, `sales@`, etc.) and assign members to specific inboxes. Members only see email, templates, and sequences scoped to the inboxes they're allowed to access.
+Run multiple inbound addresses from a single deployment. Admins configure display names per inbox (`support@`, `sales@`, etc.) and assign members to specific inboxes. Members only see email, [templates](templates.md), and [sequences](sequences.md) scoped to the inboxes they're allowed to access.
 
 ## Thread or chat, per inbox
 
@@ -169,6 +169,39 @@ one, give it a sender identity or assign members. Also:
   server that rejects them does.
 - Each refusal writes one audit row (kept 180 days by default), so a
   dictionary attack shows up there in volume.
+
+## Blocking senders
+
+The **Blocklist** page (`/blocklist`) holds block rules, each for one address or
+a whole domain. A rule has no inbox of its own: it acts on every inbox.
+
+- New mail from a blocked sender is dropped before it is stored, in every inbox.
+  The sender is not told.
+- Their one-to-one conversation is hidden from the inbox and from its search,
+  in whatever capitals the address is stored.
+  Removing the rule shows it again; mail dropped in the meantime is lost.
+- Still shown: group conversations they take part in, and their messages in
+  lists of single messages, search there included.
+- Mail already received from them is marked as read. Somebody who had starred an
+  unread message of theirs keeps it as unread, until they open it.
+- When marking the mail as read fails, the rule is in force all the same: the
+  page lists it and says so, and blocking the same sender again finishes it.
+  Blocking several senders at once names the ones that failed.
+- **Delete blocked mail** permanently deletes, in every inbox, the contacts whose
+  address or domain is blocked, all mail received from them (in a group thread,
+  their messages only), the mail your team sent to them, and messages still
+  scheduled to them. It cannot be undone. It leaves mail to a blocked address
+  that has no contact (a template sent to a new address, for example), and mail
+  that has the blocked address only in Cc. A rule for one address also leaves an
+  older contact that was stored with capitals (`Bob@Example.com`): it stays
+  hidden, with its mail. A rule for the domain does delete it. The page then says
+  how many contacts, received and sent messages were deleted.
+
+So only an admin can add or remove a rule or delete blocked mail, from **Block
+sender** on a conversation, the Blocklist page or the API (`403` for a member
+or a member's API key). Members can read the list. They can still mark mail as
+junk in their own inboxes: that files the marked mail and does not stop later
+mail from the sender. Rule changes are in the [audit log](audit-log.md).
 
 ## Learning spam filter
 

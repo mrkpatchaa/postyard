@@ -4,11 +4,11 @@
 
 POST to an external URL whenever a **new inbound message** is received — useful for help-desk automation (post to a team chat, trigger triage, draft a reply via n8n / Make / etc.). The same endpoint can also receive **delivery events** about mail sent from Postyard: accepted, bounced, complained or failed (see [Delivery events](#delivery-events)).
 
-- **Config:** Admins set a destination URL (and optional signing secret) on the **API keys** page. Global, every event retried (see [Headers, retries and dedupe](#headers-retries-and-dedupe)), **disabled by default** (no URL = nothing fires). Any URL scheme is accepted, including `http://` for local automation.
+- **Config:** Admins set a destination URL (and optional signing secret) on the **API keys** page. Global, every event retried (see [Headers, retries and dedupe](#headers-retries-and-dedupe)), **disabled by default** (no URL = nothing fires). The URL is a full `https://` address; `http://` is accepted only for `localhost` and `127.0.0.1`. It cannot carry a user name or a password (`https://user:password@…`): use the signing secret, or a token in the path or the query. An address saved before this rule keeps working until the webhook is saved again.
 - **Event:** one `message.received` per received message per inbox (deduped by `Message-ID` within an inbox: a message addressed to two of your inboxes produces one event for each).
 - **Events list:** one checkbox per event under the URL. `message.received` is ticked by default, and a config saved before the list existed sends `message.received` only. Untick it to stop it.
 - **Security:** when a secret is set, each request includes `X-Postyard-Signature: sha256=<hmac>`, an HMAC-SHA256 of the raw request body. Verify it before trusting the payload.
-- **Headers:** every request carries `X-Postyard-Event` (and `X-Postyard-Signature`, `X-Postyard-Delivery` as described here). Each is also sent under its old name, `X-SaaSMail-Event`, `X-SaaSMail-Signature` and `X-SaaSMail-Delivery`, with the same value: see [Deprecated header names](#deprecated-header-names).
+- **Headers:** every request carries `X-Postyard-Event` (and `X-Postyard-Signature`, `X-Postyard-Delivery` as described here). Each is also sent under its old name, `X-SaaSMail-Event`, `X-SaaSMail-Signature` and `X-SaaSMail-Delivery`, with the same value: see [Deprecated header names](#deprecated-header-names). The `User-Agent` is `Postyard-Webhook/1`.
 
 ## Payload
 

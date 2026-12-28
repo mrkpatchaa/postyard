@@ -97,7 +97,7 @@ Never run `npx saasmail upgrade` on a Postyard install: saasmail's migrations cl
 
 ## API surface
 
-Backend routes are Hono + Zod OpenAPI under `worker/src/routers/`. Spec is served at `/doc` (JSON) and `/swagger-ui` (not `/openapi.json` / `/api/doc`). When changing request/response shapes, update the zod-openapi schemas so `/doc` stays accurate.
+Backend routes are Hono + Zod OpenAPI under `worker/src/routers/`. Spec is served at `/doc` (JSON; not `/openapi.json` / `/api/doc`). When changing request/response shapes, update the zod-openapi schemas so `/doc` stays accurate.
 
 ### Message reads
 
@@ -141,3 +141,4 @@ WebMCP tools live in `src/webmcp/` (runtime + hook + `tools/`), registered in `D
 - Holding Gmail/Outlook sends in the outbox: refuse them instead, because outbox rows store no transport and a later drain could send through another provider.
 - Gating the native agent's reads or suggested-reply history on the prompt-injection check: show the stored verdict and the untrusted-mail notice, and let the check block only unattended work (AI filing, the current message of a suggested reply), because the agent has no send tool, a person reviews every draft, and screening history costs one model call per old message.
 - Writing a webhook or other side-effect row in the same D1 write as a send's own bookkeeping: record it after the send's writes, in a call that never throws, because a failed shared write would leave the outbox row in place and send the mail again.
+- Removing a row from an unread-only list as soon as it is read: patch its count and leave it until the next reload, because the open conversation would close while it is being read.

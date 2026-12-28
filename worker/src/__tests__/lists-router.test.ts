@@ -5,6 +5,7 @@ import {
   authFetch,
   cleanDb,
   createTestUser,
+  fillList,
   getDb,
 } from "./helpers";
 import { inboxPermissions } from "../db/inbox-permissions.schema";
@@ -15,6 +16,11 @@ import { people } from "../db/people.schema";
 import { asyncJobs } from "../db/async-jobs.schema";
 import { env } from "cloudflare:workers";
 import { sourceKey } from "../lib/list-import";
+import {
+  activeMemberCount,
+  addListMember,
+  MAX_LIST_MEMBERS,
+} from "../lib/list-members";
 import { campaigns } from "../db/campaigns.schema";
 
 beforeAll(applyMigrations);
@@ -438,6 +444,76 @@ describe("list members", () => {
       })
     ).json<any>();
     expect(unsubscribed.items).toHaveLength(1);
+  });
+});
+
+describe("the member limit", () => {
+  function add(apiKey: string, listId: string, email: string) {
+    return authFetch(`/api/lists/${listId}/members`, {
+      apiKey,
+      method: "POST",
+      body: JSON.stringify({ email }),
+    });
+  }
+
+  it("refuses to subscribe a former member again on a full list", async () => {
+    const apiKey = await adminKey();
+    const { body: list } = await createList(apiKey);
+    const former = await (
+      await add(apiKey, list.id, "former@example.com")
+    ).json<any>();
+    await authFetch(`/api/lists/${list.id}/members/${former.id}`, {
+      apiKey,
+      method: "DELETE",
+    });
+    await fillList(list.id, MAX_LIST_MEMBERS);
+
+    const res = await add(apiKey, list.id, "former@example.com");
+
+    expect(res.status).toBe(422);
+    expect(await res.json()).toEqual({
+      error: "List has reached the 10000 member limit",
+    });
+    expect(await activeMemberCount(getDb(), list.id)).toBe(MAX_LIST_MEMBERS);
+  });
+
+  it("gives the last place to one of two addresses added at once", async () => {
+    const apiKey = await adminKey();
+    const { body: list } = await createList(apiKey);
+    await fillList(list.id, MAX_LIST_MEMBERS - 1);
+
+    const results = await Promise.all(
+      ["one@example.com", "two@example.com"].map((email) =>
+        addListMember(getDb(), {
+          listId: list.id,
+          listName: list.name,
+          email,
+          name: null,
+          resubscribe: true,
+        }),
+      ),
+    );
+
+    expect(results.map((r) => r.error).sort()).toEqual(["full", null]);
+    expect(await activeMemberCount(getDb(), list.id)).toBe(MAX_LIST_MEMBERS);
+  });
+
+  it("creates no contact for a refused address, and accepts a subscribed one", async () => {
+    const apiKey = await adminKey();
+    const { body: list } = await createList(apiKey);
+    await fillList(list.id, MAX_LIST_MEMBERS);
+
+    expect((await add(apiKey, list.id, "new@example.com")).status).toBe(422);
+    expect(
+      await getDb()
+        .select()
+        .from(contacts)
+        .where(eq(contacts.email, "new@example.com")),
+    ).toHaveLength(0);
+
+    const again = await add(apiKey, list.id, "fill1@example.com");
+    expect(again.status).toBe(201);
+    expect((await again.json<any>()).status).toBe("subscribed");
   });
 });
 

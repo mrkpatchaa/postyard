@@ -93,7 +93,11 @@ describe("ChatInboxSection: a conversation where nothing was received", () => {
   });
   const toThree = [
     // Scheduled for later: it has not gone out.
-    sent("3", { toAddress: "eve@example.com", status: "scheduled" }),
+    sent("3", {
+      toAddress: "eve@example.com",
+      subject: "Reminder",
+      status: "scheduled",
+    }),
     sent("2", {
       toAddress: "bob@example.com",
       cc: [{ email: "help@acme.dev" }, { email: "carol@example.com" }],
@@ -109,6 +113,15 @@ describe("ChatInboxSection: a conversation where nothing was received", () => {
     to: "bob@example.com",
     cc: [{ email: "dan@example.com" }, { email: "carol@example.com" }],
   };
+
+  it("shows and goes on from the subject of that message", async () => {
+    open(toThree);
+    expect(screen.getByTestId("chat-replying-to").textContent).toBe(
+      "Replying to: Quote",
+    );
+    await typeAndSend();
+    expect(vi.mocked(sendEmail).mock.calls[0][0].subject).toBe("Re: Quote");
+  });
 
   it("shows and writes to the people of the last message that went out", async () => {
     open(toThree);

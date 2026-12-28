@@ -59,6 +59,29 @@ webhooksRouter.openapi(getRoute, async (c) => {
   return c.json(configResponse(cfg), 200);
 });
 
+const URL_ERROR = "Enter a full address that starts with https://.";
+const URL_LOGIN_ERROR =
+  "Enter the address without a user name or a password in it.";
+
+/**
+ * Why an address is refused, or null. It is a full https:// address, or
+ * http:// for something that runs beside the Worker. `fetch` refuses one that
+ * carries a user name or a password.
+ */
+function webhookUrlError(value: string): string | null {
+  // `new URL` alone also takes `https:host`.
+  if (!/^https?:\/\//i.test(value) || !URL.canParse(value)) return URL_ERROR;
+  const { protocol, hostname, username, password } = new URL(value);
+  if (
+    protocol !== "https:" &&
+    hostname !== "localhost" &&
+    hostname !== "127.0.0.1"
+  ) {
+    return URL_ERROR;
+  }
+  return username || password ? URL_LOGIN_ERROR : null;
+}
+
 // PUT /api/webhook — set/replace/clear config
 const PutBody = z.object({
   url: z.string(),
@@ -70,7 +93,7 @@ const putRoute = createRoute({
   path: "/",
   tags: ["Webhook"],
   description:
-    "Set the global outbound webhook. Blank `url` disables it. Omit `secret` to keep the existing one; pass null or '' to clear it. Omit `events` to keep the current list; an empty list sends nothing. Saving lifts a pause. Admin only.",
+    "Set the global outbound webhook. `url` is a full `https://` address (`http://` only for `localhost` and `127.0.0.1`) without a user name or a password; a blank one disables the webhook. Omit `secret` to keep the existing one; pass null or '' to clear it. Omit `events` to keep the current list; an empty list sends nothing. Saving lifts a pause. Admin only.",
   request: {
     body: { content: { "application/json": { schema: PutBody } } },
   },
@@ -93,6 +116,8 @@ webhooksRouter.openapi(putRoute, async (c) => {
     await setWebhookConfig(db, null, user?.id ?? null);
     return c.json(configResponse(null), 200);
   }
+  const urlError = webhookUrlError(url);
+  if (urlError) return c.json({ error: urlError }, 400);
 
   // secret omitted → keep existing; null/'' → clear; else → set
   let secret: string | null;

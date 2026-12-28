@@ -137,4 +137,32 @@ describe("sendWithUndo", () => {
     expect(remove).toHaveBeenCalledWith("beforeunload", expect.any(Function));
     remove.mockRestore();
   });
+
+  // Chromium refuses the request after pagehide, Firefox before it.
+  it.each([
+    ["after pagehide", ["beforeunload", "pagehide", "refuse"]],
+    ["before pagehide", ["beforeunload", "refuse", "pagehide"]],
+  ])(
+    "a send refused %s fails only if the page comes back",
+    async (_, steps) => {
+      let refuse = (_: Error) => {};
+      const onError = vi.fn();
+      sendWithUndo({
+        seconds: 0,
+        send: () => new Promise((_, reject) => (refuse = reject)),
+        onUndo: () => {},
+        onError,
+      });
+      for (const step of steps) {
+        if (step === "refuse") refuse(new Error("Failed to fetch"));
+        else window.dispatchEvent(new Event(step));
+        await vi.advanceTimersByTimeAsync(300);
+      }
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(onError).not.toHaveBeenCalled();
+      window.dispatchEvent(new Event("pageshow"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onError).toHaveBeenCalledTimes(1);
+    },
+  );
 });

@@ -5,7 +5,16 @@ import { jmapSubmissions } from "../db/jmap-submissions.schema";
 import { outboxEmails } from "../db/outbox-emails.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import { createEmailSender } from "../lib/email-sender";
-import { attemptOutboxRow, resolveSequenceStep } from "../lib/outbox";
+import {
+  attemptOutboxRow,
+  CAMPAIGN_STOPPED_MESSAGE,
+  failSequenceStep,
+  outboxRowMaySend,
+} from "../lib/outbox";
+import {
+  sequenceMailMaySend,
+  sequenceMailStopped,
+} from "../lib/sequence-delivery";
 import {
   assertInboxAllowed,
   inboxFilter,
@@ -397,7 +406,7 @@ const retryRoute = createRoute({
   path: "/{id}/retry",
   tags: ["Outbox"],
   description:
-    "Immediately re-attempt a send. Retrying a terminally failed row resets its attempt budget.",
+    "Immediately re-attempt a send. Retrying a terminally failed row resets its attempt budget. The mail of a cancelled campaign, and a step of a completed or cancelled sequence enrollment, is not sent again.",
   request: { params: z.object({ id: z.string() }) },
   responses: {
     ...json200Response(
@@ -417,7 +426,8 @@ const retryRoute = createRoute({
       content: { "application/json": { schema: ErrorSchema } },
     },
     409: {
-      description: "The provider already accepted this message",
+      description:
+        "The provider already accepted this message, its campaign was cancelled, or its sequence enrollment is completed or cancelled",
       content: { "application/json": { schema: ErrorSchema } },
     },
   },
@@ -458,6 +468,8 @@ outboxRouter.openapi(retryRoute, async (c) => {
     .where(
       and(
         eq(outboxEmails.id, id),
+        outboxRowMaySend,
+        sequenceMailMaySend,
         // The status guard also covers a row that became held since the read.
         row.status === "failed"
           ? eq(outboxEmails.status, "failed")
@@ -469,6 +481,13 @@ outboxRouter.openapi(retryRoute, async (c) => {
     )
     .returning({ id: outboxEmails.id });
   if (reset.length === 0) {
+    const [stopped] = await db
+      .select({ id: outboxEmails.id })
+      .from(outboxEmails)
+      .where(and(eq(outboxEmails.id, id), sql`NOT ${outboxRowMaySend}`));
+    if (stopped) return c.json({ error: CAMPAIGN_STOPPED_MESSAGE }, 409);
+    const stoppedStep = await sequenceMailStopped(db, id);
+    if (stoppedStep) return c.json({ error: stoppedStep }, 409);
     return c.json({ outcome: "pending" as const }, 200);
   }
 
@@ -485,6 +504,11 @@ outboxRouter.openapi(retryRoute, async (c) => {
       status: outcome,
       retried: true,
     });
+  }
+  if (outcome === null) {
+    // It ended while this retry was prepared.
+    const stopped = await sequenceMailStopped(db, id);
+    if (stopped) return c.json({ error: stopped }, 409);
   }
   // null = a concurrent processor claimed it first; report it as pending.
   return c.json({ outcome: outcome ?? ("pending" as const) }, 200);
@@ -565,7 +589,7 @@ outboxRouter.openapi(cancelRoute, async (c) => {
     .set({ status: "failed" })
     .where(eq(sentEmails.id, row.sentEmailId));
   if (row.sequenceEmailId) {
-    await resolveSequenceStep(db, row.sequenceEmailId, "failed", null);
+    await failSequenceStep(db, row.sequenceEmailId);
   }
   return c.json({ deleted: true as const }, 200);
 });

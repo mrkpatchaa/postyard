@@ -55,6 +55,31 @@ function patchMessageState(
   return { ...message, state: { ...message.state, ...patch } };
 }
 
+type MailboxStateChange = Pick<
+  Parameters<typeof setMessageState>[0],
+  "archived" | "spam" | "trashed"
+>;
+
+/** Says what was done to a message, with Undo, as the inbox list does. */
+function showDone(
+  ref: string,
+  done: { message: string; undo: MailboxStateChange },
+) {
+  showToast({
+    kind: "success",
+    message: done.message,
+    action: {
+      label: "Undo",
+      onClick: (dismiss) => {
+        dismiss();
+        setMessageState({ refs: [ref], ...done.undo })
+          .then(dispatchMailRefresh)
+          .catch(() => showToast({ kind: "error", message: "Couldn't undo" }));
+      },
+    },
+  });
+}
+
 export function useMailMessages({
   inbox,
   allowedInboxes,
@@ -67,6 +92,7 @@ export function useMailMessages({
   const [messages, setMessages] = useState<MailMessage[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [showCampaignSends, setShowCampaignSends] = useState(false);
   const [showNewMessages, setShowNewMessages] = useState(false);
@@ -77,6 +103,9 @@ export function useMailMessages({
   // Only the newest list request may write the list: switching folders fires
   // a new load, and the old one must not land on top of it.
   const loadSeqRef = useRef(0);
+  // The folder `messages` belongs to: its rows stay while it loads again (a
+  // new search, a refresh), and go when another one opens.
+  const rowsOfRef = useRef("");
   // The view an action started in. An action that finishes after the user
   // moved on must not edit the new view's list as if it were the old one, and
   // the new view has to reload: it may have been fetched before the server
@@ -92,6 +121,11 @@ export function useMailMessages({
     viewKeyRef.current = viewKey;
   }, [viewKey]);
 
+  // Another search is another list: show its top.
+  useEffect(() => {
+    if (listScrollRef.current) listScrollRef.current.scrollTop = 0;
+  }, [query]);
+
   const loadMessages = useCallback(
     async (cursor: string | null, append: boolean) => {
       if (!inbox || !allowedInboxes.includes(inbox)) return;
@@ -101,13 +135,25 @@ export function useMailMessages({
           setMessages([]);
           setNextCursor(null);
           setLoading(false);
+          setLoadFailed(false);
           setShowNewMessages(false);
         }
         return;
       }
 
       if (append) setLoadingMore(true);
-      else setLoading(true);
+      else {
+        setLoading(true);
+        setLoadFailed(false);
+        // A page that is still loading belongs to the list being replaced.
+        setLoadingMore(false);
+        const folder = [inbox, mailboxId ?? "", systemFolder ?? ""].join("|");
+        if (rowsOfRef.current !== folder) {
+          rowsOfRef.current = folder;
+          setMessages([]);
+          setNextCursor(null);
+        }
+      }
       const seq = append ? loadSeqRef.current : ++loadSeqRef.current;
       const isCurrent = () => seq === loadSeqRef.current;
 
@@ -162,6 +208,8 @@ export function useMailMessages({
         if (!append) {
           setMessages([]);
           setNextCursor(null);
+          setLoadFailed(true);
+          return;
         }
         showToast({
           kind: "error",
@@ -224,7 +272,12 @@ export function useMailMessages({
     message: MailMessage,
     update: (current: MailMessage) => MailMessage,
     request: () => Promise<unknown>,
-    options?: { removeAfterSuccess?: boolean; errorMessage?: string },
+    options?: {
+      removeAfterSuccess?: boolean;
+      errorMessage?: string;
+      /** What a toast says when it is done, and the change that undoes it. */
+      done?: { message: string; undo: MailboxStateChange };
+    },
   ) {
     optimisticUpdate(message.ref, update);
     setActionBusyRef(message.ref);
@@ -239,6 +292,7 @@ export function useMailMessages({
         );
         if (selectedRef === message.ref) onClearSelected();
       }
+      if (options?.done) showDone(message.ref, options.done);
     } catch (error) {
       await loadMessages(null, false);
       showToast({
@@ -490,6 +544,10 @@ export function useMailMessages({
         errorMessage: archived
           ? "Couldn’t archive message"
           : "Couldn’t unarchive message",
+        done: {
+          message: archived ? "Message archived" : "Moved to inbox",
+          undo: { archived: !archived },
+        },
       },
     );
   }
@@ -510,6 +568,10 @@ export function useMailMessages({
         errorMessage: spam
           ? "Couldn’t mark message as spam"
           : "Couldn’t remove message from spam",
+        done: {
+          message: spam ? "Marked as spam" : "Removed from spam",
+          undo: { spam: !spam },
+        },
       },
     );
   }
@@ -531,6 +593,10 @@ export function useMailMessages({
         errorMessage: trashed
           ? "Couldn’t move message to trash"
           : "Couldn’t restore message",
+        done: {
+          message: trashed ? "Moved to Trash" : "Restored from Trash",
+          undo: { trashed: !trashed },
+        },
       },
     );
   }
@@ -707,6 +773,7 @@ export function useMailMessages({
     selectedMessage,
     nextCursor,
     loading,
+    loadFailed,
     loadingMore,
     showCampaignSends,
     setShowCampaignSends,

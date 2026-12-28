@@ -1,8 +1,9 @@
 import { SENDING_PAUSED_MESSAGE, isSendingPaused } from "./sending-controls";
 import { notifySendAccepted } from "./send-idempotency";
 import { nanoid } from "nanoid";
-import { and, eq, lte, min, sql } from "drizzle-orm";
+import { and, eq, inArray, lte, min, ne, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
+import { campaignRecipients } from "../db/campaign-recipients.schema";
 import { outboxEmails } from "../db/outbox-emails.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import { sequenceEmails } from "../db/sequence-emails.schema";
@@ -24,6 +25,15 @@ import { isDemoMode } from "./is-dev";
 import { completeEnrollmentIfDone } from "./enrollment-completion";
 import { recordSendWebhook } from "./webhook-delivery";
 import { queryBudgetLeft } from "./query-budget";
+import { recordOlderRetries } from "./sequence-older-steps";
+import {
+  finishAcceptedSequenceMail,
+  recordSequenceTry,
+  senderUnlessStopped,
+  sequenceMailMaySend,
+  sequenceMailStopped,
+  settleStoppedSequenceMail,
+} from "./sequence-delivery";
 
 /**
  * Total provider attempts before a transient failure becomes terminal.
@@ -46,11 +56,11 @@ const OUTBOX_BATCH_LIMIT = 200;
  * The D1 queries one attempt can take: the claim, the frozen JMAP content or
  * the sender's name and the files, the suppression check, the pause, the
  * copies' ids, the outcome on two rows and the webhook. A sequence step adds
- * its own update and the check that ends the enrollment, and marketing mail
+ * its enrollment (twice), its thread and its own writes, and marketing mail
  * looks up every Cc.
  */
 const ATTEMPT_QUERIES = 12;
-const SEQUENCE_STEP_QUERIES = 4;
+const SEQUENCE_STEP_QUERIES = 5;
 
 function attemptQueries(row: {
   sequenceEmailId: string | null;
@@ -67,6 +77,19 @@ function attemptQueries(row: {
 }
 
 export type OutboxOutcome = "sent" | "suppressed" | "retrying" | "failed";
+
+/** Kept on a row, and answered to a manual retry, once its campaign stopped. */
+export const CAMPAIGN_STOPPED_MESSAGE =
+  "This message's campaign was cancelled, so it is not sent.";
+
+/**
+ * Whether an outbox row may still be sent: any mail that is not a campaign's,
+ * and a campaign's while that campaign exists and is not cancelled. Goes in the
+ * same statement as the claim, so a cancel cannot land in between.
+ */
+export const outboxRowMaySend = sql`(${outboxEmails.campaignRecipientId} IS NULL OR EXISTS (
+  SELECT 1 FROM campaign_recipients r JOIN campaigns c ON c.id = r.campaign_id
+  WHERE r.id = ${outboxEmails.campaignRecipientId} AND c.status <> 'cancelled'))`;
 
 /** Subsystem that must confirm its bookkeeping before an accepted row goes. */
 export type BookkeepingOwner = "campaign" | "jmap";
@@ -102,8 +125,6 @@ export interface OutboxSendParams {
    * provider idempotency key the same. Otherwise a fresh id.
    */
   outboxId?: string;
-  /** Set for sequence-step sends. */
-  sequenceEmailId?: string | null;
   /**
    * Set for campaign sends. Its presence changes what happens on provider
    * success: the row is held as `bookkeeping_pending` instead of deleted, so a
@@ -174,7 +195,6 @@ export async function sendViaOutbox(
     env,
     sender,
     sentEmailId,
-    sequenceEmailId,
     campaignRecipientId,
     bookkeepingOwner,
     fromAddress: rawFromAddress,
@@ -214,7 +234,6 @@ export async function sendViaOutbox(
   await db.insert(outboxEmails).values({
     id: outboxId,
     sentEmailId,
-    sequenceEmailId: sequenceEmailId ?? null,
     campaignRecipientId: campaignRecipientId ?? null,
     bookkeepingOwner: owner,
     fromAddress,
@@ -369,12 +388,62 @@ export async function sendViaOutbox(
 }
 
 /**
+ * End the waiting mail of cancelled campaigns: the row becomes `failed` and its
+ * recipient `permanent_failed`, both with the reason. A row that an attempt
+ * holds is not due, so it is left to that attempt, and to the next call when
+ * the attempt puts it back.
+ */
+export async function settleStoppedCampaignMail(db: Db): Promise<void> {
+  const now = Math.floor(Date.now() / 1000);
+  await db.batch([
+    db
+      .update(outboxEmails)
+      .set({
+        status: "failed",
+        lastError: CAMPAIGN_STOPPED_MESSAGE,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(outboxEmails.status, "pending"),
+          lte(outboxEmails.nextRetryAt, now),
+          sql`NOT ${outboxRowMaySend}`,
+        ),
+      ),
+    // Also the recipient of a last attempt that was under way at the cancel
+    // and failed by itself.
+    db
+      .update(campaignRecipients)
+      .set({
+        status: "permanent_failed",
+        lastError: sql`(SELECT o.last_error FROM outbox_emails o
+          WHERE o.campaign_recipient_id = ${campaignRecipients.id} AND o.status = 'failed')`,
+        processedAt: now,
+      })
+      .where(
+        and(
+          sql`${campaignRecipients.id} IN (SELECT o.campaign_recipient_id
+            FROM outbox_emails o WHERE o.status = 'failed')`,
+          inArray(campaignRecipients.status, ["processing", "retrying"]),
+          sql`EXISTS (SELECT 1 FROM campaigns c
+            WHERE c.id = ${campaignRecipients.campaignId} AND c.status = 'cancelled')`,
+        ),
+      ),
+  ]);
+}
+
+/**
  * Cron entry point: re-attempt every due pending outbox row. Called from the
  * `scheduled()` handler after sequence dispatch, once an hour.
  */
 export async function processOutbox(env: CloudflareBindings): Promise<void> {
   if (isDemoMode(env)) return;
   const db = createDb(env) as unknown as Db;
+  // Before the pause: these send nothing.
+  await settleStoppedCampaignMail(db);
+  await finishAcceptedSequenceMail(db);
+  await recordOlderRetries(db);
+  await settleStoppedSequenceMail(db);
   // Held mail waits for the resume, which drains it through the queue.
   if (await isSendingPaused(db)) return;
   const sender = createEmailSender(env);
@@ -437,6 +506,10 @@ export async function drainHeldOutbox(
 ): Promise<number | null> {
   const db = createDb(env) as unknown as Db;
   if (await isSendingPaused(db)) return null;
+  await recordOlderRetries(db);
+  // Or they would stay due, and this would be called again for them at once.
+  await settleStoppedCampaignMail(db);
+  await settleStoppedSequenceMail(db);
   const held = and(
     eq(outboxEmails.status, "pending"),
     eq(outboxEmails.lastError, SENDING_PAUSED_MESSAGE),
@@ -468,7 +541,10 @@ export async function drainHeldOutbox(
 /**
  * Claim and re-attempt a single outbox row. Returns the resolution, or
  * null when the row couldn't be claimed (already resolved, status
- * `failed`, or not due — e.g. a concurrent processor got there first).
+ * `failed`, not due — e.g. a concurrent processor got there first — or its
+ * campaign was cancelled or its enrollment stopped: `settleStoppedCampaignMail`
+ * and `settleStoppedSequenceMail` end such a row), or when the enrollment
+ * stopped during the attempt, which ends the row.
  *
  * The claim is a conditional UPDATE that bumps `attempts` and pushes
  * `next_retry_at` an hour out; a concurrent claimant fails the
@@ -494,6 +570,8 @@ export async function attemptOutboxRow(
         eq(outboxEmails.id, id),
         eq(outboxEmails.status, "pending"),
         lte(outboxEmails.nextRetryAt, now),
+        outboxRowMaySend,
+        sequenceMailMaySend,
       ),
     )
     .returning();
@@ -520,10 +598,18 @@ export async function attemptOutboxRow(
     ? frozen.attachments
     : await loadOutboxAttachments(db, env, row.sentEmailId);
 
+  // An answer may have come in since the claim: asked again at the last moment.
+  let stopped = false;
   const input: Parameters<typeof sendWithSuppressionCheck>[0] = {
     db,
     env,
-    sender,
+    sender: row.sequenceEmailId
+      ? senderUnlessStopped(sender, async () => {
+          const reason = await sequenceMailStopped(db, row.id);
+          stopped = reason !== null;
+          return reason;
+        })
+      : sender,
     from,
     to: frozen ? frozen.to : row.toAddress,
     ...(frozen && frozen.toName ? { toName: frozen.toName } : {}),
@@ -569,6 +655,10 @@ export async function attemptOutboxRow(
       ])
     ).length > 0;
   const send = hardBounced ? null : await sendWithSuppressionCheck(input);
+  if (stopped) {
+    await settleStoppedSequenceMail(db, row.id);
+    return null;
+  }
   if (send) await recordCopyMessageIds(db, row.sentEmailId, send);
   const webhook = (event: "message.sent" | "message.failed", reason?: string) =>
     recordSendWebhook(env, db, {
@@ -586,6 +676,28 @@ export async function attemptOutboxRow(
       provider: sender.provider,
     });
 
+  // A sequence step's rows are all written together, for its first try too.
+  if (row.sequenceEmailId) {
+    const error = send?.result?.error;
+    const outcome: OutboxOutcome =
+      send === null || send.delivered.length === 0
+        ? "suppressed"
+        : !error
+          ? "sent"
+          : error.paused ||
+              (error.transient && row.attempts < MAX_OUTBOX_ATTEMPTS)
+            ? "retrying"
+            : "failed";
+    const recorded = await recordSequenceTry(db, row, outcome, send);
+    if (outcome === "sent") await webhook("message.sent");
+    else if (outcome === "failed") {
+      await webhook("message.failed", error?.message);
+    } else if (outcome === "suppressed" && recorded) {
+      await webhook("message.failed", "suppressed");
+    }
+    return outcome;
+  }
+
   const after = Math.floor(Date.now() / 1000);
 
   if (send === null || send.delivered.length === 0) {
@@ -593,16 +705,12 @@ export async function attemptOutboxRow(
     // a previous attempt and this one. Terminal — delete the outbox row and don't retry.
     // sent_emails is set to "failed" (not "suppressed") because a transport was already
     // attempted on the initial inline call; "failed" is the only terminal sent-status
-    // that doesn't render the message as delivered. The step-level "suppressed" below
-    // preserves the precise reason for sequence reporting.
+    // that doesn't render the message as delivered.
     await db.delete(outboxEmails).where(eq(outboxEmails.id, row.id));
     await db
       .update(sentEmails)
       .set({ status: "failed" })
       .where(eq(sentEmails.id, row.sentEmailId));
-    if (row.sequenceEmailId) {
-      await resolveSequenceStep(db, row.sequenceEmailId, "suppressed", null);
-    }
     await webhook("message.failed", "suppressed");
     return "suppressed";
   }
@@ -623,14 +731,6 @@ export async function attemptOutboxRow(
           : {}),
       })
       .where(eq(sentEmails.id, row.sentEmailId));
-    if (row.sequenceEmailId) {
-      await resolveSequenceStep(
-        db,
-        row.sequenceEmailId,
-        "sent",
-        row.sentEmailId,
-      );
-    }
     if (bookkeepingOwnerOf(row)) {
       // Same reasoning as the inline path: a retry that finally succeeds still
       // owes its owner the bookkeeping, so hand the row over rather than
@@ -675,12 +775,6 @@ export async function attemptOutboxRow(
       .update(sentEmails)
       .set({ status: "retrying" })
       .where(eq(sentEmails.id, row.sentEmailId));
-    if (row.sequenceEmailId) {
-      await db
-        .update(sequenceEmails)
-        .set({ status: "retrying" })
-        .where(eq(sequenceEmails.id, row.sequenceEmailId));
-    }
     return "retrying";
   }
 
@@ -697,37 +791,27 @@ export async function attemptOutboxRow(
     .update(sentEmails)
     .set({ status: "failed" })
     .where(eq(sentEmails.id, row.sentEmailId));
-  if (row.sequenceEmailId) {
-    await resolveSequenceStep(db, row.sequenceEmailId, "failed", null);
-  }
   await webhook("message.failed", result.error.message);
   return "failed";
 }
 
-/** Flip a sequence step to its terminal status and re-check the enrollment. */
-export async function resolveSequenceStep(
+/** End a step whose send was cancelled in the Outbox, and its enrollment if last. */
+export async function failSequenceStep(
   db: Db,
   sequenceEmailId: string,
-  status: "sent" | "failed" | "suppressed",
-  sentEmailId: string | null,
 ): Promise<void> {
-  const now = Math.floor(Date.now() / 1000);
-  await db
+  const [step] = await db
     .update(sequenceEmails)
-    .set({
-      status,
-      ...(status === "sent" ? { sentAt: now, sentEmailId } : {}),
-    })
-    .where(eq(sequenceEmails.id, sequenceEmailId));
-
-  const rows = await db
-    .select({ enrollmentId: sequenceEmails.enrollmentId })
-    .from(sequenceEmails)
-    .where(eq(sequenceEmails.id, sequenceEmailId))
-    .limit(1);
-  if (rows[0]) {
-    await completeEnrollmentIfDone(db, rows[0].enrollmentId);
-  }
+    .set({ status: "failed" })
+    .where(
+      and(
+        eq(sequenceEmails.id, sequenceEmailId),
+        // One that a reply cancelled stays so.
+        ne(sequenceEmails.status, "cancelled"),
+      ),
+    )
+    .returning({ enrollmentId: sequenceEmails.enrollmentId });
+  if (step) await completeEnrollmentIfDone(db, step.enrollmentId);
 }
 
 /** Reload persisted attachments (R2 bytes) for a retry attempt. */

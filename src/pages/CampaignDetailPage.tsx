@@ -1,22 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { AlertTriangle, ChevronLeft } from "lucide-react";
 import {
+  ApiError,
   cancelCampaign,
   deleteCampaign,
   fetchCampaign,
   fetchCampaignLinks,
   fetchCampaignPreview,
   fetchCampaignTimeseries,
+  fetchList,
   retryCampaign,
   scheduleCampaign,
   sendCampaign,
   testSendCampaign,
   updateCampaign,
+  type Campaign,
   type CampaignDetail,
   type CampaignLinkStat,
   type CampaignTimeseriesPoint,
 } from "@/lib/api";
+import { useSession } from "@/lib/auth-client";
+import { serverErrorMessage } from "@/lib/error-message";
+import { useUnsavedGuard } from "@/hooks/useUnsavedGuard";
 import { PageContainer } from "@/components/PageHeader";
 import BlockEditor from "@/components/blocks/BlockEditor";
 import HtmlCodeEditor from "@/components/HtmlCodeEditor";
@@ -27,6 +34,7 @@ import {
   CampaignTimeseriesChart,
 } from "@/components/CampaignStatsCard";
 import { STATUS_STYLE, statusLabel } from "./CampaignsPage";
+import { Button } from "@/components/ui/button";
 
 /**
  * Statuses that mean "this needs a human to look at it".
@@ -39,13 +47,55 @@ const BANNERS: Partial<Record<CampaignDetail["status"], string>> = {
   overdue:
     "This campaign was scheduled more than 24 hours ago and did not fire. It was held rather than sent, so nothing went out on a schedule everyone had forgotten. Send it now if it is still relevant.",
   stalled:
-    "This campaign stopped part-way and has not moved in 24 hours. Retry re-attempts only the recoverable recipients — nobody who already received it will get it twice.",
+    "This campaign stopped part-way and has not moved in 24 hours. Retry goes on with the rest of the list and re-attempts the recoverable recipients — nobody who already received it will get it twice.",
   completed_with_failures:
     "The campaign finished, but some recipients were permanently rejected. Retry re-attempts only the recoverable ones.",
 };
 
+/** The server's reason; a network failure's own message explains nothing. */
+function reasonFrom(e: unknown): string | null {
+  return e instanceof ApiError ? serverErrorMessage(e) : null;
+}
+
+/**
+ * The editor's fields as one comparable value. The HTML editor turns CRLF into
+ * LF as soon as it opens, which is not an edit.
+ */
+function snapshot(
+  subject: string,
+  bodyJson: BlockDocument | null,
+  bodyHtml: string,
+): string {
+  return JSON.stringify({
+    subject,
+    bodyJson,
+    bodyHtml: bodyHtml.replace(/\r\n?/g, "\n"),
+  });
+}
+
+/**
+ * A campaign's text and its list as the server gave them, to compare with a
+ * later answer.
+ */
+function serverText(c: Campaign): string {
+  return JSON.stringify([
+    c.listId,
+    c.subject,
+    c.format,
+    c.bodyJson,
+    c.bodyHtml,
+  ]);
+}
+
 export default function CampaignDetailPage() {
   const { id = "" } = useParams();
+  // Keyed, so another campaign starts from a clean page: neither the text nor
+  // an answer still on its way can end up in the wrong one.
+  return <CampaignView key={id} id={id} />;
+}
+
+function CampaignView({ id }: { id: string }) {
+  const { data: session } = useSession();
   const navigate = useNavigate();
   const [campaign, setCampaign] = useState<CampaignDetail | null>(null);
 
@@ -72,94 +122,294 @@ export default function CampaignDetailPage() {
     previewRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   }, [preview]);
   const [loading, setLoading] = useState(true);
+  // The first load failed for another reason than "not there" or "not yours".
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [scheduleAt, setScheduleAt] = useState("");
 
-  const load = useCallback(async () => {
+  const [listName, setListName] = useState<string | null>(null);
+  // The address field of a test send; null while it is closed.
+  const [testTo, setTestTo] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // What was last loaded or saved, to tell when there are unsaved edits.
+  const [saved, setSaved] = useState("");
+  const onScreen = snapshot(draftSubject, draftJson, draftHtml);
+  const dirty = campaign?.status === "draft" && onScreen !== saved;
+  const { release } = useUnsavedGuard(dirty);
+  const working = busy || savingBody;
+
+  // The server's text this page's editor is based on. A refresh leaves it
+  // alone, so a text saved elsewhere still reads as different.
+  const knownText = useRef("");
+
+  // True while a request that takes the campaign out of draft is under way:
+  // the editor goes away with the answer, and what is typed then with it.
+  const [frozen, setFrozen] = useState(false);
+
+  // For code that runs after an await, when the render it started in is old.
+  const onScreenRef = useRef(onScreen);
+  onScreenRef.current = onScreen;
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  /** Refresh the campaign and its numbers. Never touches the editor's fields. */
+  const refresh = useCallback(async () => {
     const [c, t, l] = await Promise.all([
       fetchCampaign(id),
       fetchCampaignTimeseries(id).catch(() => ({ data: [] })),
       fetchCampaignLinks(id).catch(() => ({ data: [] })),
     ]);
     setCampaign(c);
-    setDraftSubject(c.subject);
-    setDraftJson(c.bodyJson ?? null);
-    setDraftHtml(c.bodyHtml ?? "");
     setSeries(t.data);
     setLinks(l.data);
+    return c;
   }, [id]);
 
-  const saveBody = useCallback(async () => {
-    if (!campaign) return;
+  /**
+   * False, with a message, when a draft was changed elsewhere since the server
+   * last gave this page its text. The server would send that text, and saving
+   * over it is for the person to decide. Only a draft can be changed.
+   */
+  async function unchangedElsewhere(): Promise<boolean> {
+    if (campaign?.status !== "draft") return true;
+    if (serverText(await fetchCampaign(id)) === knownText.current) return true;
+    setError(
+      "This campaign was changed somewhere else since you opened it. Reload the page to see that text, or press Save to keep the text on this screen.",
+    );
+    return false;
+  }
+
+  /** Save the text on the screen. Answers whether it worked. */
+  async function saveBody(): Promise<boolean> {
+    if (!campaign) return false;
     setSavingBody(true);
+    setError(null);
     setBodyError("");
     setBodySaved(false);
     try {
       // A block campaign never sends `bodyHtml` — the server compiles it, and
       // the API refuses a client-supplied one so the two cannot drift.
-      await updateCampaign(campaign.id, {
+      const updated = await updateCampaign(campaign.id, {
         subject: draftSubject,
         ...(campaign.format === "block"
           ? { format: "block" as const, bodyJson: draftJson ?? undefined }
           : { bodyHtml: draftHtml }),
       });
-      await load();
+      knownText.current = serverText(updated);
+      setCampaign((prev) => prev && { ...prev, ...updated });
+      // What was sent is what is saved. The fields stay as they are: they may
+      // hold text typed since, which is then still unsaved.
+      setSaved(onScreen);
       setBodySaved(true);
-    } catch {
-      setBodyError("Could not save. Check the content and try again.");
+      return true;
+    } catch (e) {
+      setBodyError(
+        reasonFrom(e) ?? "Could not save. Check the content and try again.",
+      );
+      return false;
     } finally {
       setSavingBody(false);
     }
-  }, [campaign, draftSubject, draftJson, draftHtml, load]);
+  }
 
   /** Turn a blank campaign into a block campaign. Only offered while empty. */
-  const useBlocks = useCallback(async () => {
+  async function useBlocks() {
     if (!campaign) return;
+    setSavingBody(true);
+    setError(null);
     setBodyError("");
     try {
-      await updateCampaign(campaign.id, {
+      if (!(await unchangedElsewhere())) return;
+      const updated = await updateCampaign(campaign.id, {
         format: "block",
         bodyJson: { version: 1, blocks: [] } as BlockDocument,
       });
-      await load();
-    } catch {
-      setBodyError("Could not switch to blocks.");
+      knownText.current = serverText(updated);
+      setCampaign((prev) => prev && { ...prev, ...updated });
+      // The body only: a subject typed before this click is still unsaved.
+      const json = updated.bodyJson ?? null;
+      const html = updated.bodyHtml ?? "";
+      setDraftJson(json);
+      setDraftHtml(html);
+      setSaved(snapshot(updated.subject, json, html));
+    } catch (e) {
+      setBodyError(reasonFrom(e) ?? "Could not switch to blocks.");
+    } finally {
+      setSavingBody(false);
     }
-  }, [campaign, load]);
+  }
 
   useEffect(() => {
-    load()
-      .catch(() => setCampaign(null))
-      .finally(() => setLoading(false));
-  }, [load]);
+    let stale = false;
+    refresh()
+      .then((c) => {
+        if (stale) return;
+        knownText.current = serverText(c);
+        const json = c.bodyJson ?? null;
+        const html = c.bodyHtml ?? "";
+        setDraftSubject(c.subject);
+        setDraftJson(json);
+        setDraftHtml(html);
+        setSaved(snapshot(c.subject, json, html));
+        setLoading(false);
+      })
+      .catch((e) => {
+        if (stale) return;
+        setCampaign(null);
+        setLoadFailed(
+          !(e instanceof ApiError && (e.status === 404 || e.status === 403)),
+        );
+        setLoading(false);
+      });
+    return () => {
+      stale = true;
+    };
+  }, [refresh, attempt]);
+
+  // Only a name in the header: the page works without it.
+  const listId = campaign?.listId;
+  useEffect(() => {
+    if (!listId) return;
+    let stale = false;
+    fetchList(listId)
+      .then((list) => {
+        if (!stale) setListName(list.name);
+      })
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, [listId]);
 
   // A campaign in flight changes underneath the page; anything terminal does
-  // not, so polling stops rather than running forever on a finished send.
+  // not, so polling stops rather than running forever on a finished send. A
+  // stalled one can go on by itself.
   useEffect(() => {
     if (!campaign) return;
-    if (!["preparing", "sending"].includes(campaign.status)) return;
-    const timer = setInterval(() => void load().catch(() => {}), 30_000);
+    if (!["preparing", "sending", "stalled"].includes(campaign.status)) return;
+    const timer = setInterval(() => void refresh().catch(() => {}), 30_000);
     return () => clearInterval(timer);
-  }, [campaign, load]);
+  }, [campaign, refresh]);
 
-  async function act(fn: () => Promise<unknown>, failure: string) {
+  /**
+   * Run one action, then refresh the page. `fn` answers `false` when it stopped
+   * without doing anything. With `saveFirst`, unsaved text of a draft is saved
+   * before it, and a save that fails ends it there, with the save's own error.
+   * So does a text that was changed elsewhere.
+   */
+  async function act(
+    fn: () => Promise<unknown>,
+    failure: string,
+    { saveFirst = false } = {},
+  ) {
     setBusy(true);
     setError(null);
+    setBodyError("");
+    setNotice(null);
     try {
-      await fn();
-      await load();
-    } catch {
-      setError(failure);
+      try {
+        if (saveFirst) {
+          if (!(await unchangedElsewhere())) return;
+          if (dirty && !(await saveBody())) return;
+        }
+        if ((await fn()) === false) return;
+      } catch (e) {
+        setError(reasonFrom(e) ?? failure);
+        return;
+      }
+      // The action itself worked, so this must not read as its failure.
+      await refresh().catch(() =>
+        setError("Done, but this page could not refresh. Reload it."),
+      );
     } finally {
       setBusy(false);
+      setFrozen(false);
     }
+  }
+
+  /** Close the editor at once, right before the campaign leaves draft. */
+  function freeze() {
+    flushSync(() => setFrozen(true));
+  }
+
+  /**
+   * False, with a message, when the text changed after the save. Going on would
+   * send the older text, and a campaign that leaves draft drops the newer one.
+   */
+  function textIsSaved(): boolean {
+    if (onScreenRef.current === onScreen) return true;
+    setError(
+      "The text changed after you pressed the button, so nothing was sent or scheduled. Press it again.",
+    );
+    return false;
+  }
+
+  async function sendNow() {
+    if (!campaign) return false;
+    let list: { name: string; count: number };
+    try {
+      const { name, memberCounts } = await fetchList(campaign.listId);
+      if (!memberCounts) throw new Error("no member counts");
+      // `subscribed` is exactly who a send goes to.
+      list = { name, count: memberCounts.subscribed };
+    } catch (e) {
+      setError(
+        reasonFrom(e) ?? "Could not load the list, so nothing was sent.",
+      );
+      return false;
+    }
+    if (!mounted.current || !textIsSaved()) return false;
+    const subject =
+      campaign.status === "draft" ? draftSubject : campaign.subject;
+    const people =
+      list.count === 1
+        ? "1 person"
+        : `${list.count.toLocaleString("en-US")} people`;
+    if (
+      !confirm(
+        `Send "${subject}" to ${people} in "${list.name}"? This cannot be undone once it starts.`,
+      )
+    ) {
+      return false;
+    }
+    freeze();
+    // The question can stay open for minutes: look again before the send.
+    if (!(await unchangedElsewhere())) return false;
+    return sendCampaign(id);
   }
 
   if (loading) {
     return (
       <PageContainer>
         <p className="text-sm font-light text-text-tertiary">Loading…</p>
+      </PageContainer>
+    );
+  }
+
+  if (!campaign && loadFailed) {
+    return (
+      <PageContainer>
+        <p role="alert" className="text-sm text-text-secondary">
+          This campaign could not be loaded.
+        </p>
+        <button
+          type="button"
+          onClick={() => {
+            setLoading(true);
+            setAttempt((n) => n + 1);
+          }}
+          className="mt-3 rounded-[6px] px-3 py-2 text-xs font-medium text-text-secondary ring-1 ring-border hover:bg-bg-muted"
+        >
+          Try again
+        </button>
       </PageContainer>
     );
   }
@@ -182,6 +432,7 @@ export default function CampaignDetailPage() {
     "overdue",
     "preparing",
     "sending",
+    "stalled",
   ].includes(campaign.status);
   const canRetry = ["stalled", "completed_with_failures"].includes(
     campaign.status,
@@ -199,20 +450,21 @@ export default function CampaignDetailPage() {
       </Link>
 
       <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-semibold tracking-tight text-text-primary">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="min-w-0 wrap-anywhere text-xl font-semibold tracking-tight text-text-primary">
               {campaign.name}
             </h1>
             <span
               data-testid="campaign-status"
-              className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-medium ${STATUS_STYLE[campaign.status]}`}
+              className={`pt-chip shrink-0 ${STATUS_STYLE[campaign.status]}`}
             >
               {statusLabel(campaign.status)}
             </span>
           </div>
-          <p className="mt-1 text-sm font-light text-text-tertiary">
+          <p className="mt-1 wrap-anywhere text-sm font-light text-text-tertiary">
             {campaign.subject}
+            {listName ? ` · to ${listName}` : ""}
             {campaign.templateSlug ? ` · from ${campaign.templateSlug}` : ""}
           </p>
         </div>
@@ -220,84 +472,97 @@ export default function CampaignDetailPage() {
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             onClick={() =>
-              act(async () => {
-                const p = await fetchCampaignPreview(id);
-                setPreview(p.html);
-              }, "Could not render a preview.")
+              act(
+                async () => {
+                  const p = await fetchCampaignPreview(id);
+                  setPreview(p.html);
+                },
+                "Could not render a preview.",
+                { saveFirst: true },
+              )
             }
-            disabled={busy}
-            className="rounded-[6px] px-3 py-2 text-xs font-medium text-text-secondary ring-1 ring-border hover:bg-bg-muted disabled:opacity-50"
+            disabled={working}
+            className="pointer-coarse:min-h-11 rounded-[6px] px-3 py-2 text-xs font-medium text-text-secondary ring-1 ring-border hover:bg-bg-muted disabled:opacity-50"
           >
             Preview
           </button>
           {canSend && (
             <button
-              onClick={() =>
-                act(async () => {
-                  // Not sent (sending paused, the address suppressed, or the
-                  // provider refused it) is a failure here too.
-                  const { sent } = await testSendCampaign(id);
-                  if (!sent) throw new Error("not sent");
-                }, "The test copy was not sent. Outbound sending may be paused, or your address is suppressed.")
-              }
-              disabled={busy}
-              className="rounded-[6px] px-3 py-2 text-xs font-medium text-text-secondary ring-1 ring-border hover:bg-bg-muted disabled:opacity-50"
+              onClick={() => {
+                setNotice(null);
+                setTestTo((open) => open ?? session?.user?.email ?? "");
+              }}
+              disabled={working}
+              className="pointer-coarse:min-h-11 rounded-[6px] px-3 py-2 text-xs font-medium text-text-secondary ring-1 ring-border hover:bg-bg-muted disabled:opacity-50"
             >
               Test send
             </button>
           )}
           {canSend && (
-            <button
+            <Button
               data-testid="campaign-send"
+              onClick={() =>
+                act(sendNow, "Could not start the send.", { saveFirst: true })
+              }
+              disabled={working}
+              size="sm"
+            >
+              Send now
+            </Button>
+          )}
+          {canRetry && (
+            <Button
+              onClick={() =>
+                act(async () => {
+                  setNotice((await retryCampaign(id)).message);
+                }, "Could not retry the campaign.")
+              }
+              disabled={working}
+              size="sm"
+            >
+              Retry failures
+            </Button>
+          )}
+          {canCancel && (
+            <button
               onClick={() => {
                 if (
+                  dirty &&
                   !confirm(
-                    `Send "${campaign.name}" to every subscribed member of its list? This cannot be undone once it starts.`,
+                    "Cancel this campaign? The text you have not saved will be lost.",
                   )
                 ) {
                   return;
                 }
-                void act(() => sendCampaign(id), "Could not start the send.");
+                void act(() => {
+                  freeze();
+                  return cancelCampaign(id);
+                }, "Could not cancel the campaign.");
               }}
-              disabled={busy}
-              className="rounded-[6px] bg-text-primary px-3 py-2 text-xs font-medium text-background disabled:opacity-50"
+              disabled={working}
+              className="pointer-coarse:min-h-11 rounded-[6px] px-3 py-2 text-xs font-medium text-text-secondary ring-1 ring-border hover:bg-bg-muted disabled:opacity-50"
             >
-              Send now
+              Cancel campaign
             </button>
           )}
-          {canRetry && (
-            <button
-              onClick={() =>
-                act(() => retryCampaign(id), "Could not retry the campaign.")
-              }
-              disabled={busy}
-              className="rounded-[6px] bg-text-primary px-3 py-2 text-xs font-medium text-background disabled:opacity-50"
-            >
-              Retry failures
-            </button>
-          )}
-          {canCancel && (
-            <button
-              onClick={() =>
-                act(() => cancelCampaign(id), "Could not cancel the campaign.")
-              }
-              disabled={busy}
-              className="rounded-[6px] px-3 py-2 text-xs font-medium text-text-secondary ring-1 ring-border hover:bg-bg-muted disabled:opacity-50"
-            >
-              Cancel
-            </button>
-          )}
-          {isDraft && (
+          {campaign.canDelete && (
             <button
               onClick={() => {
-                if (!confirm("Delete this draft?")) return;
+                if (
+                  !confirm(
+                    isDraft ? "Delete this draft?" : "Delete this campaign?",
+                  )
+                ) {
+                  return;
+                }
                 void act(async () => {
                   await deleteCampaign(id);
+                  release();
                   navigate("/campaigns");
                 }, "Could not delete the campaign.");
               }}
-              disabled={busy}
-              className="rounded-[6px] px-3 py-2 text-xs font-medium text-red-600 ring-1 ring-border hover:bg-red-500/5 disabled:opacity-50"
+              disabled={working}
+              className="pointer-coarse:min-h-11 rounded-[6px] px-3 py-2 text-xs font-medium text-destructive ring-1 ring-border hover:bg-destructive-subtle disabled:opacity-50"
             >
               Delete
             </button>
@@ -305,14 +570,65 @@ export default function CampaignDetailPage() {
         </div>
       </div>
 
+      {canSend && testTo !== null && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const to = testTo.trim();
+            void act(
+              async () => {
+                if (!textIsSaved()) return false;
+                // Not sent (sending paused, the address suppressed, or the
+                // provider refused it) is a failure here too.
+                const { sent } = await testSendCampaign(id, to);
+                if (!sent) throw new Error("not sent");
+                setNotice(`Test sent to ${to}.`);
+                setTestTo(null);
+              },
+              "The test copy was not sent. Outbound sending may be paused, or your address is suppressed.",
+              { saveFirst: true },
+            );
+          }}
+          className="mb-4 flex flex-wrap items-center justify-end gap-1.5"
+        >
+          <input
+            type="email"
+            required
+            aria-label="Send the test to"
+            value={testTo}
+            onChange={(e) => setTestTo(e.target.value)}
+            className="w-64 max-w-full rounded-[6px] border border-border bg-card px-3 py-2 text-sm"
+          />
+          <Button type="submit" disabled={working} size="sm">
+            Send test
+          </Button>
+          <button
+            type="button"
+            onClick={() => setTestTo(null)}
+            className="pointer-coarse:min-h-11 rounded-[6px] px-3 py-2 text-xs font-medium text-text-secondary ring-1 ring-border hover:bg-bg-muted"
+          >
+            Close
+          </button>
+        </form>
+      )}
+
       {banner && (
-        <div className="mb-4 flex items-start gap-2 rounded-[8px] bg-amber-500/10 p-3 text-xs text-amber-800">
+        <div className="mb-4 flex items-start gap-2 rounded-[8px] bg-warning-bg p-3 text-xs text-warning-text">
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
           <p>{banner}</p>
         </div>
       )}
 
-      {error && <p className="mb-4 text-xs text-red-600">{error}</p>}
+      {error && (
+        <p role="alert" className="mb-4 text-xs text-destructive">
+          {error}
+        </p>
+      )}
+      {notice && (
+        <p role="status" className="mb-4 text-xs text-text-secondary">
+          {notice}
+        </p>
+      )}
 
       {(isDraft || campaign.status === "scheduled") && (
         <div className="mb-5 flex flex-wrap items-end gap-2 rounded-[8px] bg-card p-3 ring-1 ring-border">
@@ -322,21 +638,26 @@ export default function CampaignDetailPage() {
             </span>
             <input
               type="datetime-local"
+              aria-describedby="schedule-hint"
               value={scheduleAt}
               onChange={(e) => setScheduleAt(e.target.value)}
               className="rounded-[6px] border border-border bg-card px-3 py-2 text-sm"
             />
           </label>
           <button
-            disabled={busy || scheduleAt === ""}
+            disabled={working || scheduleAt === ""}
             onClick={() =>
               act(
-                () =>
-                  scheduleCampaign(
+                async () => {
+                  if (!textIsSaved()) return false;
+                  freeze();
+                  return scheduleCampaign(
                     id,
                     Math.floor(new Date(scheduleAt).getTime() / 1000),
-                  ),
+                  );
+                },
                 "Could not schedule. A time in the past is refused — a mistyped date should not send a list.",
+                { saveFirst: true },
               )
             }
             className="rounded-[6px] px-3 py-2 text-xs font-medium text-text-secondary ring-1 ring-border hover:bg-bg-muted disabled:opacity-50"
@@ -349,11 +670,21 @@ export default function CampaignDetailPage() {
               {new Date(campaign.scheduledAt * 1000).toLocaleString()}
             </p>
           )}
+          <p
+            id="schedule-hint"
+            className="basis-full text-xs text-text-tertiary"
+          >
+            Goes out at the next full hour after this time. Times are in your
+            time zone ({Intl.DateTimeFormat().resolvedOptions().timeZone}).
+          </p>
         </div>
       )}
 
       {isDraft && (
-        <section className="mb-5 overflow-hidden rounded-[8px] bg-card ring-1 ring-border">
+        <section
+          inert={frozen}
+          className="mb-5 overflow-hidden rounded-[8px] bg-card ring-1 ring-border"
+        >
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3">
             <div className="min-w-0">
               <h2 className="text-sm font-semibold text-text-primary">
@@ -364,24 +695,31 @@ export default function CampaignDetailPage() {
               </p>
             </div>
             <div className="flex items-center gap-2">
-              {bodySaved && !savingBody && (
-                <span className="text-[11px] text-text-tertiary">Saved</span>
+              {dirty ? (
+                <span className="text-[11px] text-text-tertiary">
+                  Unsaved changes
+                </span>
+              ) : (
+                bodySaved &&
+                !savingBody && (
+                  <span className="text-[11px] text-text-tertiary">Saved</span>
+                )
               )}
-              <button
+              <Button
                 type="button"
                 onClick={() => void saveBody()}
-                disabled={savingBody}
-                className="rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background disabled:opacity-60"
+                disabled={working}
+                size="sm"
               >
                 {savingBody ? "Saving…" : "Save"}
-              </button>
+              </Button>
             </div>
           </div>
 
           {bodyError && (
             <p
               role="alert"
-              className="border-b border-border bg-red-500/5 px-5 py-2 text-xs text-red-600 dark:text-red-400"
+              className="border-b border-border bg-destructive-subtle px-5 py-2 text-xs text-destructive"
             >
               {bodyError}
             </p>
@@ -413,17 +751,18 @@ export default function CampaignDetailPage() {
                 How do you want to write this campaign?
               </p>
               <div className="flex items-center justify-center gap-2">
-                <button
+                <Button
                   type="button"
                   onClick={() => void useBlocks()}
-                  className="rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background"
+                  disabled={working}
+                  size="sm"
                 >
                   Use blocks
-                </button>
+                </Button>
                 <button
                   type="button"
                   onClick={() => setDraftHtml("<p></p>")}
-                  className="rounded-[6px] border border-border px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-muted"
+                  className="pointer-coarse:min-h-11 rounded-[6px] border border-border px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-muted"
                 >
                   Write HTML
                 </button>

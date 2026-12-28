@@ -12,18 +12,15 @@ import TiptapEditor from "@/components/TiptapEditor";
 import { replyCustomer } from "@/components/saved-replies/customer";
 import SavedRepliesButton from "@/components/saved-replies/SavedRepliesButton";
 import { useSavedReplies } from "@/components/saved-replies/useSavedReplies";
-import CcInput from "@/components/CcInput";
-import {
-  replyToEmail,
-  saveDraft,
-  sendEmail,
-  type CcEntry,
-  type Email,
-} from "@/lib/api";
+import CcInput, { ccProblem, useCc } from "@/components/CcInput";
+import { replyToEmail, sendEmail, type CcEntry, type Email } from "@/lib/api";
 import { dispatchEmailSent } from "@/lib/email-events";
 import { sanitizeEmailHtml } from "@/lib/sanitize-html";
+import MailHtml from "@/components/MailHtml";
 import { useDraftAutosave } from "@/lib/use-draft-autosave";
-import { holdDraft } from "@/lib/draft-hold";
+import { useCopyOwner } from "@/lib/use-copy-owner";
+import { dropSending, hasSignedOut } from "@/lib/draft-copy";
+import { keepAsDraft, returnText, type UnsentText } from "@/lib/unsent-text";
 import { sendWithUndo } from "@/lib/undo-send";
 import { showToast } from "@/lib/toast";
 import {
@@ -36,6 +33,17 @@ import { cn } from "@/lib/utils";
 import { Avatar } from "./ui";
 
 export type InlineMode = "reply" | "replyAll" | "forward";
+
+/** What the box holds, for when it opens again after Undo or a failed send. */
+export interface InlineContent {
+  fromAddress: string;
+  to: string;
+  cc: CcEntry[];
+  showCc: boolean;
+  bodyHtml: string;
+  bodyText: string;
+  text?: UnsentText;
+}
 
 interface Identity {
   email: string;
@@ -70,10 +78,16 @@ export function InlineComposer({
   onSent,
   onPopOut,
   onReopen,
+  initial,
   undoSeconds,
 }: {
-  /** Reopen this box (after Undo, or if the send failed). */
-  onReopen: () => void;
+  /**
+   * Reopen this box with its content (after Undo, or if the send failed).
+   * Answers false when its conversation is no longer on screen.
+   */
+  onReopen: (content: InlineContent) => boolean | void;
+  /** Content to open with, in place of the saved draft. */
+  initial?: InlineContent;
   /** Undo Send delay (account setting). */
   undoSeconds: number;
   mode: InlineMode;
@@ -107,19 +121,27 @@ export function InlineComposer({
     (target.type === "received" ? target.recipient : target.fromAddress) ??
     fromChoices[0] ??
     "";
-  const [fromAddress, setFromAddress] = useState(defaultFrom);
-  const [to, setTo] = useState(isForward ? "" : party.email);
+  const [fromAddress, setFromAddress] = useState(
+    initial?.fromAddress ?? defaultFrom,
+  );
+  const [to, setTo] = useState(initial?.to ?? (isForward ? "" : party.email));
   // Reply all copies the original Cc, minus our own inboxes.
   const replyAllCc = useMemo(
     () => (target.cc ?? []).filter((c) => !ours.has(c.email.toLowerCase())),
     [target.cc, ours],
   );
-  const [cc, setCc] = useState<CcEntry[]>(() =>
-    mode === "replyAll" ? replyAllCc : [],
+  const [cc, setCc, ccInput] = useCc(
+    () => initial?.cc ?? (mode === "replyAll" ? replyAllCc : []),
   );
-  const [showCc, setShowCc] = useState(mode === "replyAll" && cc.length > 0);
-  const [bodyHtml, setBodyHtml] = useState(isForward ? forwardHtml : "");
-  const [bodyText, setBodyText] = useState("");
+  const [showCc, setShowCc] = useState(
+    initial?.showCc ?? (mode === "replyAll" && cc.length > 0),
+  );
+  const [bodyHtml, setBodyHtml] = useState(
+    initial?.bodyHtml ?? (isForward ? forwardHtml : ""),
+  );
+  const [bodyText, setBodyText] = useState(initial?.bodyText ?? "");
+  // `initial` can go while the box stays open (the reply type changes).
+  const [restore] = useState(!initial);
   const [error, setError] = useState("");
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -160,15 +182,27 @@ export function InlineComposer({
   });
 
   const empty = !bodyHtml || bodyHtml === "<p></p>";
-  const { clear, holdForSend } = useDraftAutosave({
-    contextKey: isForward ? `forward:${target.id}` : `reply:${target.id}`,
+  const copyOwner = useCopyOwner();
+  const contextKey = isForward ? `forward:${target.id}` : `reply:${target.id}`;
+  const draftValues = isForward
+    ? { fromAddress, to, cc, subject: `Fwd: ${subject}`, bodyHtml, bodyText }
+    : {
+        fromAddress,
+        to: party.email,
+        cc,
+        bodyHtml,
+        bodyText,
+        replyToEmailId: target.id,
+      };
+  const { discard, holdForSend } = useDraftAutosave({
+    contextKey,
     enabled: true,
     isEmpty: isForward ? bodyHtml === forwardHtml || empty : empty,
-    restore: true,
-    values: isForward
-      ? { fromAddress, to, cc, subject: `Fwd: ${subject}`, bodyHtml, bodyText }
-      : { fromAddress, cc, bodyHtml, bodyText, replyToEmailId: target.id },
-    onRestore: (d) => {
+    restore,
+    text: initial?.text,
+    values: draftValues,
+    onRestore: (d, notice) => {
+      if (notice) setError(notice);
       if (d.bodyHtml) setBodyHtml(d.bodyHtml);
       if (d.bodyText) setBodyText(d.bodyText);
       if (d.cc?.length) {
@@ -176,7 +210,7 @@ export function InlineComposer({
         setShowCc(true);
       }
       if (d.fromAddress) setFromAddress(d.fromAddress);
-      if (d.toAddress) setTo(d.toAddress);
+      if (isForward && d.toAddress) setTo(d.toAddress);
     },
   });
 
@@ -185,7 +219,6 @@ export function InlineComposer({
     return id?.signatureHtml ? sanitizeEmailHtml(id.signatureHtml) : null;
   }, [identities, fromAddress]);
 
-  const contextKey = isForward ? `forward:${target.id}` : `reply:${target.id}`;
   const sendContext = `send:${contextKey}`;
   useEffect(() => () => forgetSendKey(sendContext), [sendContext]);
 
@@ -209,40 +242,52 @@ export function InlineComposer({
       setError("Write a reply first");
       return;
     }
-    // Keep the draft until the real send succeeds, so Undo (or a failed
-    // send) reopens the box with everything in it. This save replaces the
-    // close-flush, and the draft goes once sent unless a newer one took
-    // the slot.
-    const saved = holdForSend();
-    const kept = saveDraft({
-      contextKey,
-      fromAddress,
-      cc,
-      bodyHtml,
-      bodyText,
-      ...(isForward
-        ? { to, subject: `Fwd: ${subject}` }
-        : { replyToEmailId: target.id }),
-    }).catch(() => null);
-    const hold = holdDraft(contextKey, {
-      after: Promise.all([saved, kept]),
-      restorable: true,
-    });
+    const wrongCc = showCc && ccProblem(cc);
+    if (wrongCc) return setError(wrongCc);
+    // What the box opens with again on Undo or on failure.
+    const content = { fromAddress, to, cc, showCc, bodyHtml, bodyText };
     const payloadCc = showCc && cc.length ? cc : undefined;
     const text = bodyText.trim() ? { bodyText } : {};
     const idempotencyKey = beginSend(sendContext);
+    /** A forward is one request per recipient. */
+    const keyFor = (r: string) => `${idempotencyKey}:${encodeURIComponent(r)}`;
+    // The draft is kept until the real send succeeds. This save replaces the
+    // close-flush, and the draft goes once sent unless a newer one took the
+    // slot.
+    const hold = holdForSend(idempotencyKey, {
+      save: true,
+      ...(isForward ? { lastKey: keyFor(recipients.at(-1)!) } : {}),
+    });
+    const comeBack = (outcome: "undone" | { failed: unknown }) => {
+      hold.release();
+      const text = returnText(
+        copyOwner,
+        idempotencyKey,
+        contextKey,
+        draftValues,
+        outcome,
+      );
+      if (onReopen({ ...content, text }) !== false) return;
+      forgetSendKey(sendContext);
+      void keepAsDraft(text, draftValues);
+    };
     onClose();
     sendWithUndo({
       seconds: undoSeconds,
       label: isForward ? "Forwarding…" : "Sending…",
       send: async () => {
+        const draft = await hold.draft();
         if (isForward) {
           const reached = forwarded.get(idempotencyKey) ?? new Set<string>();
           forwarded.set(idempotencyKey, reached);
           for (const r of recipients) {
             if (reached.has(r)) continue;
+            if (hasSignedOut(copyOwner))
+              throw new Error("You signed out before it was sent to everyone.");
             await sendEmail({
-              idempotencyKey: `${idempotencyKey}:${encodeURIComponent(r)}`,
+              idempotencyKey: keyFor(r),
+              // It is a draft until everyone was sent to.
+              ...(r === recipients.at(-1) ? { draft } : {}),
               to: r,
               fromAddress,
               cc: payloadCc,
@@ -260,17 +305,18 @@ export function InlineComposer({
             ...(payloadCc ? { cc: payloadCc } : {}),
             recipient: "sender",
             idempotencyKey,
+            draft,
           });
         }
       },
       onUndo: () => {
         finishSend(sendContext, idempotencyKey, "undone");
         forwarded.delete(idempotencyKey);
-        hold.release();
-        void kept.then(() => onReopen());
+        comeBack("undone");
       },
       onSent: () => {
         finishSend(sendContext, idempotencyKey, "sent");
+        dropSending(copyOwner, idempotencyKey);
         forwarded.delete(idempotencyKey);
         void hold.deleteIfUnchanged();
         dispatchEmailSent({
@@ -291,8 +337,7 @@ export function InlineComposer({
             message: "Message not sent",
             description: problem,
           });
-        hold.release();
-        void kept.then(() => onReopen());
+        comeBack({ failed: e });
       },
     });
   };
@@ -305,6 +350,7 @@ export function InlineComposer({
       ref={wrapRef}
       className="flex scroll-mb-6 gap-3"
       data-testid="gmail-inline-composer"
+      data-inline-reply
       onKeyDown={(e) => {
         if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
           e.preventDefault();
@@ -381,8 +427,7 @@ export function InlineComposer({
             <span className="text-text-secondary">Cc</span>
             <div className="min-w-0 flex-1">
               <CcInput
-                value={cc}
-                onChange={setCc}
+                {...ccInput}
                 internalDomains={internalDomains}
                 placeholder="Add people"
               />
@@ -421,9 +466,10 @@ export function InlineComposer({
           />
         </div>
         {signature && (
-          <div
+          <MailHtml
+            look="gmail"
             className="gm-msg-body px-4 pb-2 text-sm text-text-secondary"
-            dangerouslySetInnerHTML={{ __html: `-- <br/>${signature}` }}
+            html={`-- <br/>${signature}`}
           />
         )}
         {error && (
@@ -456,10 +502,7 @@ export function InlineComposer({
             className="gm-icon-btn gm-sm"
             aria-label="Discard draft"
             title="Discard draft"
-            onClick={() => {
-              clear();
-              onClose();
-            }}
+            onClick={() => discard({ close: onClose, problem: setError })}
           >
             <Trash2 size={18} />
           </button>

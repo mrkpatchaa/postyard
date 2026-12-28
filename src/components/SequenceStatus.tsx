@@ -33,6 +33,9 @@ export default function SequenceStatus({
     (e) => e.status === "sent" || e.status === "suppressed",
   ).length;
   const total = info.scheduledEmails.length;
+  const unconfirmed = info.scheduledEmails.filter(
+    (e) => e.status === "unconfirmed",
+  ).length;
   const nextPending = info.scheduledEmails.find(
     (e) => e.status === "pending" || e.status === "queued",
   );
@@ -55,14 +58,18 @@ export default function SequenceStatus({
       <span className="pt-sdot info" aria-hidden />
       <span className="min-w-0 truncate">
         <span className="font-medium text-text-primary">
-          {info.sequenceName}
+          {/* No name or steps: a sequence the user may not see, only cancel. */}
+          {info.sequenceName ?? "In a sequence"}
         </span>
-        <span className="tabular text-text-secondary">
-          {" "}
-          · {sent}/{total} sent
-          {nextPending &&
-            ` · next ${new Date(nextPending.scheduledAt * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`}
-        </span>
+        {total > 0 && (
+          <span className="tabular text-text-secondary">
+            {" "}
+            · {sent}/{total} sent
+            {unconfirmed > 0 && ` · ${unconfirmed} not certain`}
+            {nextPending &&
+              ` · next ${new Date(nextPending.scheduledAt * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`}
+          </span>
+        )}
       </span>
       <button
         onClick={handleCancel}

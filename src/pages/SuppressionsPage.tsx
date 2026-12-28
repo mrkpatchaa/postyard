@@ -15,8 +15,9 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import PageHeader, { PageContainer } from "@/components/PageHeader";
+import LoadError from "@/components/LoadError";
 import { SectionHeader } from "@/components/PageForm";
-import { cn } from "@/lib/utils";
+import { appendById, cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -64,6 +65,10 @@ export default function SuppressionsPage() {
   const [items, setItems] = useState<Suppression[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // Whether `items` is an answer: an empty list may be a failed load.
+  const [loaded, setLoaded] = useState(false);
+  // The last reload failed: the rows on screen may be old.
+  const [loadFailed, setLoadFailed] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -83,8 +88,10 @@ export default function SuppressionsPage() {
       const res = await fetchSuppressions();
       setItems(res.items);
       setNextCursor(res.nextCursor);
+      setLoaded(true);
+      setLoadFailed(false);
     } catch {
-      setError("Failed to load suppressions.");
+      setLoadFailed(true);
     } finally {
       setLoading(false);
     }
@@ -96,7 +103,7 @@ export default function SuppressionsPage() {
     setError(null);
     try {
       const res = await fetchSuppressions(nextCursor);
-      setItems((prev) => [...prev, ...res.items]);
+      setItems((prev) => appendById(prev, res.items));
       setNextCursor(res.nextCursor);
     } catch {
       setError("Failed to load more.");
@@ -134,6 +141,7 @@ export default function SuppressionsPage() {
     setAddError(null);
     try {
       const created = await createSuppression(email);
+      if (!loaded) void loadInitial();
       setItems((prev) => {
         // Idempotent on the server — if it's already in the list, refresh it
         // in place; otherwise prepend.
@@ -192,15 +200,30 @@ export default function SuppressionsPage() {
           <div className="border-b border-border px-5 py-4">
             <SectionHeader
               icon={Ban}
-              title={`Suppressed addresses (${items.length}${
-                nextCursor ? "+" : ""
-              })`}
+              title={
+                loaded
+                  ? `Suppressed addresses (${items.length}${
+                      nextCursor ? "+" : ""
+                    })`
+                  : "Suppressed addresses"
+              }
               subtitle="Outbound /api/send and sequence emails skip these recipients."
             />
           </div>
 
+          {loaded && loadFailed && (
+            <LoadError
+              message="The suppressions could not be loaded again."
+              onRetry={loadInitial}
+              inline
+              className="border-b border-border"
+            />
+          )}
           {error && (
-            <div className="border-b border-border bg-destructive-subtle px-5 py-2 text-xs font-medium text-destructive">
+            <div
+              role="alert"
+              className="border-b border-border bg-destructive-subtle px-5 py-2 text-xs font-medium text-destructive"
+            >
               {error}
             </div>
           )}
@@ -211,7 +234,12 @@ export default function SuppressionsPage() {
                 <span key={i} className="pt-skel block h-4 w-full" />
               ))}
             </div>
-          ) : items.length === 0 ? (
+          ) : !loaded ? (
+            <LoadError
+              message="The suppressions could not be loaded."
+              onRetry={loadInitial}
+            />
+          ) : items.length === 0 && !nextCursor ? (
             <EmptyState
               icon={Ban}
               title="No suppressions yet"
@@ -322,6 +350,7 @@ export default function SuppressionsPage() {
               </label>
               <input
                 id="suppression-email"
+                aria-describedby={addError ? "suppression-error" : undefined}
                 type="email"
                 autoFocus
                 required
@@ -337,7 +366,13 @@ export default function SuppressionsPage() {
             </div>
 
             {addError && (
-              <p className="text-xs font-medium text-destructive">{addError}</p>
+              <p
+                id="suppression-error"
+                role="alert"
+                className="text-xs font-medium text-destructive"
+              >
+                {addError}
+              </p>
             )}
 
             <div className="flex justify-end gap-2 pt-1">

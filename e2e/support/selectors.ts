@@ -56,6 +56,7 @@ export const TEST_IDS = {
   // Reply
   replySendButton: "reply-send-button",
   replyComposer: "reply-composer",
+  replyTemplatePreview: "reply-template-preview",
 
   // Mailbox
   mailMessageRow: "mail-message-row",

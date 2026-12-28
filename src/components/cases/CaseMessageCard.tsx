@@ -18,7 +18,7 @@ import {
   type Attachment,
   type MailMessage,
 } from "@/lib/api";
-import { sanitizeEmailHtml } from "@/lib/sanitize-html";
+import MailHtml from "@/components/MailHtml";
 import { dateTime } from "./case-text";
 import type { TimelineLine } from "./case-timeline";
 import CaseHistoryLine from "./CaseHistoryLine";
@@ -66,7 +66,7 @@ function Attachments({ message }: { message: MailMessage }) {
             <a
               key={file.id}
               href={`/api/attachments/${file.id}`}
-              className="pt-chip h-6 hover:bg-bg-muted"
+              className="pt-chip wrap hover:bg-bg-muted"
             >
               <Paperclip size={12} />
               {file.filename}
@@ -177,11 +177,9 @@ export default function CaseMessageCard({
 
             <div className="mt-3">
               {message.bodyHtml ? (
-                <div
-                  className="prose prose-sm max-w-none break-words text-text-primary"
-                  dangerouslySetInnerHTML={{
-                    __html: sanitizeEmailHtml(message.bodyHtml),
-                  }}
+                <MailHtml
+                  className="break-words text-text-primary"
+                  html={message.bodyHtml}
                 />
               ) : (
                 <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-6 text-text-primary">

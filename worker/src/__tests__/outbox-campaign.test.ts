@@ -2,6 +2,8 @@ import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
 import { applyMigrations, cleanDb, getDb } from "./helpers";
+import { campaignRecipients } from "../db/campaign-recipients.schema";
+import { campaigns } from "../db/campaigns.schema";
 import { outboxEmails } from "../db/outbox-emails.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import {
@@ -50,6 +52,31 @@ const baseParams = {
   html: "<p>Hi</p>",
   transactional: false,
 };
+
+/** The campaign a recipient belongs to, still being sent. */
+async function seedSending(recipientId: string) {
+  await getDb().insert(campaigns).values({
+    id: "camp-1",
+    name: "Weekly",
+    subject: "Hi",
+    fromAddress: "me@postyard.test",
+    listId: "list-1",
+    status: "sending",
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  await getDb()
+    .insert(campaignRecipients)
+    .values({
+      id: recipientId,
+      campaignId: "camp-1",
+      contactId: "c-1",
+      email: "sub@example.com",
+      status: "retrying",
+      idempotencyKey: `camp-1:${recipientId}`,
+      queuedAt: 1,
+    });
+}
 
 async function outboxRows() {
   return getDb().select().from(outboxEmails);
@@ -236,6 +263,7 @@ describe("bookkeeping_pending is never re-sent", () => {
 
 describe("attemptOutboxRow — campaign retry that finally succeeds", () => {
   it("holds the row for bookkeeping rather than deleting it", async () => {
+    await seedSending("cr-1");
     const now = Math.floor(Date.now() / 1000);
     await getDb()
       .insert(sentEmails)
@@ -422,6 +450,7 @@ describe("bookkeeping ownership", () => {
   });
 
   it("still holds a legacy in-flight campaign row (owner column null) on retry success", async () => {
+    await seedSending("cr-legacy");
     const now = Math.floor(Date.now() / 1000);
     await getDb().insert(outboxEmails).values({
       id: "ob-legacy",

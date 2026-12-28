@@ -1,0 +1,4 @@
+# Nothing is blocked here on purpose: every page says "noindex, nofollow", and a
+# search engine can only follow that rule on a page it may read.
+User-agent: *
+Disallow:

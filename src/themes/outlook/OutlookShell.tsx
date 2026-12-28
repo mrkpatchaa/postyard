@@ -18,16 +18,20 @@ import { fetchStats, type Stats } from "@/lib/api";
 import { useSession } from "@/lib/auth-client";
 import { useBranding } from "@/lib/branding";
 import { cn } from "@/lib/utils";
-import { OutlookProvider, useIsMobile, useOutlook } from "./context";
-import SuiteHeader, { doSignOut, useAppLinks } from "./SuiteHeader";
+import { useSignOut } from "@/lib/use-sign-out";
+import { OutlookProvider, useGo, useIsMobile, useOutlook } from "./context";
+import SuiteHeader, { useAppLinks } from "./SuiteHeader";
 import SettingsPanel, { SettingsBody } from "./SettingsPanel";
-import FolderList, { folderHref } from "./FolderList";
+import FolderList, { Row, Section, folderHref } from "./FolderList";
 import { SHORTCUT_HELP, parseFolder } from "./lib";
 import { emptyTrash, markFolderRead } from "./folderOps";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "./Menu";
 import { Avatar, IconButton } from "./ui";
 import Tooltips from "./Tooltips";
 import { AgentToggleButton } from "@/agent/AgentPanelToggle";
+import LiveRegion from "@/components/shell/LiveRegion";
+import SingleLettersOff from "@/components/SingleLettersOff";
+import SkipLink from "@/components/shell/SkipLink";
 import { FORK_PAGE_TITLES } from "@/components/shell/fork-nav";
 import "./outlook.css";
 
@@ -37,7 +41,7 @@ export function isInboxPath(pathname: string): boolean {
 
 /** Vertical app bar on the far left (Mail, Templates, Sequences, …). */
 function AppBar() {
-  const navigate = useNavigate();
+  const go = useGo();
   const { pathname } = useLocation();
   const apps = useAppLinks();
   const items = [
@@ -67,7 +71,7 @@ function AppBar() {
         <button
           key={it.path}
           type="button"
-          onClick={() => navigate(it.path)}
+          onClick={() => go(it.path)}
           aria-current={it.on ? "page" : undefined}
           className={cn("ol-appbar-btn", it.on && "ol-appbar-btn-on")}
           title={it.label}
@@ -88,7 +92,7 @@ function AppBar() {
             <MenuItem
               key={a.path}
               icon={<a.icon size={16} />}
-              onSelect={() => navigate(a.path)}
+              onSelect={() => go(a.path)}
             >
               {a.label}
             </MenuItem>
@@ -119,6 +123,7 @@ function ShortcutsDialog() {
           <Dialog.Description className="pb-3 text-[13px] text-text-secondary">
             Outlook shortcuts. On a Mac use ⌘ for Ctrl.
           </Dialog.Description>
+          <SingleLettersOff onNavigate={() => setShortcutsOpen(false)} />
           <dl className="grid max-h-[60dvh] grid-cols-[1fr_auto] gap-x-6 gap-y-2 overflow-y-auto text-[14px]">
             {SHORTCUT_HELP.map((s, i) => (
               <div key={s.group + s.keys} className="contents">
@@ -140,11 +145,35 @@ function ShortcutsDialog() {
   );
 }
 
+/** The app bar's pages, for phones: a group under the drawer's folders. */
+function DrawerApps({ onSelect }: { onSelect: (path: string) => void }) {
+  const { pathname } = useLocation();
+  const apps = useAppLinks();
+  const [open, setOpen] = useState(true);
+  return (
+    <nav aria-label="Apps">
+      <Section title="Apps" open={open} onOpenChange={setOpen}>
+        {apps.map((a) => (
+          <Row
+            key={a.path}
+            icon={<a.icon size={18} />}
+            label={a.label}
+            active={pathname.startsWith(a.path)}
+            onClick={() => onSelect(a.path)}
+          />
+        ))}
+      </Section>
+    </nav>
+  );
+}
+
 /** Mobile folder drawer (avatar button in the header opens it). */
 function MobileDrawer() {
   const o = useOutlook();
   const { drawerOpen, setDrawerOpen, setMobileSearchOpen } = o;
+  const signOut = useSignOut();
   const navigate = useNavigate();
+  const go = useGo();
   const [params] = useSearchParams();
   const { pathname } = useLocation();
   const { data: session } = useSession();
@@ -201,7 +230,7 @@ function MobileDrawer() {
                   <SettingsBody onDone={() => setDrawerOpen(false)} />
                   <button
                     type="button"
-                    onClick={() => void doSignOut(navigate)}
+                    onClick={() => void signOut()}
                     className="ol-folder mx-3 mb-6 text-destructive"
                   >
                     <span className="ol-folder-icon">
@@ -211,38 +240,47 @@ function MobileDrawer() {
                   </button>
                 </>
               ) : (
-                <FolderList
-                  stats={stats}
-                  accountEmail={session?.user?.email ?? ""}
-                  current={current}
-                  touch
-                  favorites={o.favorites}
-                  favoritesOpen={o.favoritesOpen}
-                  onFavoritesOpen={(v) => o.setLayout({ favoritesOpen: v })}
-                  onToggleFavorite={o.toggleFavorite}
-                  onEmptyTrash={
-                    // Permanent delete is admin-only on the server.
-                    session?.user?.role === "admin"
-                      ? () => void emptyTrash()
-                      : undefined
-                  }
-                  onMarkAllRead={(t) =>
-                    void markFolderRead(t).then(() =>
-                      fetchStats()
-                        .then(setStats)
-                        .catch(() => {}),
-                    )
-                  }
-                  onSelect={(t) => {
-                    setDrawerOpen(false);
-                    setMobileSearchOpen(false);
-                    navigate(folderHref(t));
-                  }}
-                  onOutbox={() => {
-                    setDrawerOpen(false);
-                    navigate("/outbox");
-                  }}
-                />
+                <>
+                  <FolderList
+                    stats={stats}
+                    accountEmail={session?.user?.email ?? ""}
+                    current={current}
+                    touch
+                    favorites={o.favorites}
+                    favoritesOpen={o.favoritesOpen}
+                    onFavoritesOpen={(v) => o.setLayout({ favoritesOpen: v })}
+                    onToggleFavorite={o.toggleFavorite}
+                    onEmptyTrash={
+                      // Permanent delete is admin-only on the server.
+                      session?.user?.role === "admin"
+                        ? () => void emptyTrash()
+                        : undefined
+                    }
+                    onMarkAllRead={(t) =>
+                      void markFolderRead(t).then(() =>
+                        fetchStats()
+                          .then(setStats)
+                          .catch(() => {}),
+                      )
+                    }
+                    onSelect={(t) => {
+                      setDrawerOpen(false);
+                      setMobileSearchOpen(false);
+                      go(folderHref(t));
+                    }}
+                    onOutbox={() => {
+                      setDrawerOpen(false);
+                      go("/outbox");
+                    }}
+                  />
+                  <DrawerApps
+                    onSelect={(path) => {
+                      setDrawerOpen(false);
+                      setMobileSearchOpen(false);
+                      go(path);
+                    }}
+                  />
+                </>
               )}
             </div>
           </div>
@@ -254,7 +292,7 @@ function MobileDrawer() {
 
 /** Outlook mobile bottom tab bar. */
 function MobileTabBar() {
-  const navigate = useNavigate();
+  const go = useGo();
   const { pathname } = useLocation();
   const { setMobileSearchOpen, setDrawerOpen, mobileSearchOpen } = useOutlook();
   const tabs = [
@@ -264,7 +302,7 @@ function MobileTabBar() {
       on: isInboxPath(pathname) && !mobileSearchOpen,
       go: () => {
         setMobileSearchOpen(false);
-        if (!isInboxPath(pathname)) navigate("/");
+        if (!isInboxPath(pathname)) go("/");
       },
     },
     {
@@ -272,7 +310,7 @@ function MobileTabBar() {
       icon: Search,
       on: isInboxPath(pathname) && mobileSearchOpen,
       go: () => {
-        if (!isInboxPath(pathname)) navigate("/");
+        if (!isInboxPath(pathname)) go("/");
         setMobileSearchOpen(true);
       },
     },
@@ -282,7 +320,7 @@ function MobileTabBar() {
       on: pathname.startsWith("/templates"),
       go: () => {
         setMobileSearchOpen(false);
-        navigate("/templates");
+        go("/templates");
       },
     },
     {
@@ -291,7 +329,7 @@ function MobileTabBar() {
       on: pathname.startsWith("/settings"),
       go: () => {
         setMobileSearchOpen(false);
-        navigate("/settings");
+        go("/settings");
       },
     },
   ];
@@ -341,7 +379,7 @@ function MobilePageHeader() {
     <header className="ol-m-header">
       <button
         type="button"
-        className="ol-m-avatar-btn"
+        className="ol-m-avatar-btn tap relative"
         aria-label="Open folders and settings"
         onClick={() => setDrawerOpen(true)}
       >
@@ -374,8 +412,14 @@ function ShellFrame({ children }: { children: React.ReactNode }) {
     const full = hideTabBar && onInbox;
     return (
       <div className="ol-root ol-mobile">
+        <SkipLink />
+        <LiveRegion />
         {!onInbox && <MobilePageHeader />}
-        <main className={cn("ol-m-main", !onInbox && "ol-m-page")}>
+        <main
+          id="pt-main"
+          tabIndex={-1}
+          className={cn("ol-m-main outline-none", !onInbox && "ol-m-page")}
+        >
           {children}
         </main>
         {!full && <MobileTabBar />}
@@ -387,12 +431,17 @@ function ShellFrame({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="ol-root ol-desktop">
+      <SkipLink />
+      <LiveRegion />
       <SuiteHeader />
       <div className="flex min-h-0 flex-1">
         <AppBar />
         <main
+          // In the inbox the link goes past the ribbon and the folders too.
+          id={onInbox ? undefined : "pt-main"}
+          tabIndex={onInbox ? undefined : -1}
           className={cn(
-            "min-h-0 min-w-0 flex-1",
+            "min-h-0 min-w-0 flex-1 outline-none",
             onInbox ? "flex flex-col" : "ol-page",
           )}
         >

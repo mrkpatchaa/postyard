@@ -17,10 +17,14 @@ import {
   type AgentStatus,
 } from "@/lib/api";
 import { showToast } from "@/lib/toast";
+import { cn } from "@/lib/utils";
 import AgentChatSession from "@/agent/AgentChatSession";
 import type { ComposePrefill } from "@/pages/ComposeModal";
+import { Button } from "@/components/ui/button";
 
 interface AgentPanelProps {
+  /** Beside the page, over it, or kept out of sight with its chat. */
+  place?: "beside" | "over" | "hidden";
   onClose: () => void;
   onOpenCompose: (prefill?: ComposePrefill, contextKey?: string) => void;
 }
@@ -38,6 +42,7 @@ function errorDescription(error: unknown): string | undefined {
 }
 
 export default function AgentPanel({
+  place = "beside",
   onClose,
   onOpenCompose,
 }: AgentPanelProps) {
@@ -211,8 +216,15 @@ export default function AgentPanel({
   return (
     <aside
       data-agent-panel
+      role={place === "over" ? "dialog" : undefined}
+      tabIndex={place === "over" ? -1 : undefined}
       aria-label="Mail agent"
-      className="fixed inset-0 z-[70] flex min-h-0 min-w-0 flex-col overflow-hidden border-l border-border bg-card md:static md:z-auto md:w-[400px] md:shrink-0"
+      className={cn(
+        "flex min-h-0 min-w-0 flex-col overflow-hidden border-l border-border bg-card outline-none",
+        place === "beside"
+          ? "w-[400px] shrink-0"
+          : "fixed inset-y-0 right-0 z-[45] w-full shadow-overlay sm:w-[400px]",
+      )}
     >
       <div className="flex shrink-0 items-center justify-between border-b border-border px-3 py-2">
         <div>
@@ -229,7 +241,7 @@ export default function AgentPanel({
           type="button"
           aria-label="Close mail agent"
           onClick={onClose}
-          className="rounded-[6px] p-1.5 text-text-secondary hover:bg-bg-muted"
+          className="tap relative rounded-[6px] p-1.5 text-text-secondary hover:bg-bg-muted"
         >
           <X className="h-4 w-4" />
         </button>
@@ -237,15 +249,15 @@ export default function AgentPanel({
 
       <div className="shrink-0 border-b border-border p-3">
         <div className="flex items-center gap-2">
-          <button
+          <Button
             type="button"
             data-testid="agent-new-session"
             onClick={() => void createSession()}
-            className="inline-flex items-center gap-1.5 rounded-[6px] bg-text-primary px-2.5 py-1.5 text-xs font-medium text-bg"
+            size="sm"
           >
             <MessageSquarePlus className="h-3.5 w-3.5" />
             New
-          </button>
+          </Button>
           <label className="ml-auto flex items-center gap-1.5 text-[11px] text-text-secondary">
             <input
               type="checkbox"
@@ -317,7 +329,7 @@ export default function AgentPanel({
         <div className="flex min-h-0 flex-1 items-center justify-center p-4 text-center">
           <div
             data-testid="agent-service-error"
-            className="rounded-[6px] border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-text-secondary"
+            className="rounded-[6px] border border-destructive/30 bg-destructive-subtle p-3 text-sm text-destructive"
           >
             {serviceError}
           </div>
@@ -342,7 +354,7 @@ export default function AgentPanel({
           {!loading && status && !status.configured && (
             <div
               data-testid="agent-not-configured"
-              className="mx-3 mb-2 rounded-[6px] border border-amber-500/30 bg-amber-500/10 p-2 text-xs text-text-secondary"
+              className="mx-3 mb-2 rounded-[6px] border border-warning-border bg-warning-bg p-2 text-xs text-warning-text"
             >
               The mail agent is not configured. Set ANTHROPIC_API_KEY or
               OPENAI_API_KEY as a Worker secret, or configure the Workers AI

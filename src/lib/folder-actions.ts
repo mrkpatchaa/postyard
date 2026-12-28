@@ -8,6 +8,7 @@ import {
   type MailItemRef,
   type MailStateUndoStep,
 } from "@/lib/api";
+import { canArchiveRow } from "@/lib/archive-rows";
 
 /** Split into chunks the API accepts (100 per call). */
 function chunks<T>(xs: T[], n = 100): T[][] {
@@ -33,11 +34,34 @@ export async function markFolderRead(
   return data.length;
 }
 
+/**
+ * Mark these messages of some people read, and no others: `size` ids per call,
+ * one call after the other. Stops at the first failure; `marked` says how many
+ * of the ids were done by then.
+ */
+export async function markMessagesRead(
+  personIds: string[],
+  emailIds: string[],
+  size = 500,
+): Promise<{ marked: number; error?: unknown }> {
+  let marked = 0;
+  for (const ids of chunks(emailIds, size)) {
+    try {
+      await markPeopleRead(personIds, undefined, ids);
+    } catch (error) {
+      return { marked, error };
+    }
+    marked += ids.length;
+  }
+  return { marked };
+}
+
 /** The pins a whole-folder change flipped, and the value to put back. */
 export type FolderPinUndo = { items: MailItemRef[]; pinned: boolean } | null;
 
 /**
- * Apply a mail-state patch to every row matching a list query. Returns how
+ * Apply a mail-state patch to every row matching a list query (archive and
+ * snooze leave out the rows that hold only sent mail). Returns how
  * many rows it covered, the undo steps of every call (for `undoMailState`)
  * and the pins it flipped (the server's undo steps don't carry pins), so
  * `undoFolderChange` can put both back.
@@ -46,7 +70,9 @@ export async function applyToFolder(
   query: Omit<GroupedQuery, "page" | "limit" | "withTabCounts">,
   patch: Parameters<typeof updateMailState>[1],
 ): Promise<{ rows: number; undo: MailStateUndoStep[]; pins: FolderPinUndo }> {
-  const { data } = await fetchGroupedIds(query);
+  const all = (await fetchGroupedIds(query)).data;
+  const data =
+    patch.archived || patch.snoozedUntil ? all.filter(canArchiveRow) : all;
   const undo: MailStateUndoStep[] = [];
   const flipped: MailItemRef[] = [];
   for (const batch of chunks(data)) {

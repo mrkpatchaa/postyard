@@ -8,6 +8,7 @@ import {
   User,
   X,
 } from "lucide-react";
+import { dayStart, isDayStart, isWholeDay, localDay } from "@/lib/local-day";
 import { cn } from "@/lib/utils";
 import {
   FOLDER_LABELS,
@@ -26,7 +27,12 @@ import {
 import type { OutlookMail } from "./useOutlookMail";
 import { FlagGlyph } from "./ui";
 
-const DAY = 86400;
+/** Unix seconds at the local midnight `n` days ago. */
+function daysAgo(n: number): number {
+  const d = new Date();
+  d.setDate(d.getDate() - n);
+  return dayStart(localDay(d.getTime() / 1000));
+}
 
 /**
  * Outlook's search refiners, shown under the search box while searching:
@@ -40,23 +46,24 @@ export default function SearchRefiners({ mail }: { mail: OutlookMail }) {
   const set = (patch: Partial<ParsedQuery>) =>
     mail.setQuery(buildSearchQuery({ ...p, ...patch }));
   const identities = mail.list.stats?.senderIdentities ?? [];
-  const now = Math.floor(Date.now() / 1000);
-  // Typed dates are UTC days (received>=2026-01-01); show them that way.
-  const fmt = (t: number) =>
-    new Date(t * 1000).toLocaleDateString([], {
+  // A bound that isn't the start of a day shows its time.
+  const fmt = (t: number, withTime = !isDayStart(t)) =>
+    new Date(t * 1000).toLocaleString([], {
       month: "short",
       day: "numeric",
-      timeZone: "UTC",
+      ...(withTime && { hour: "numeric", minute: "2-digit" }),
     });
+  // `before` is exclusive: at the start of a day, name the day it ends.
+  const fmtEnd = (t: number) => (isDayStart(t) ? fmt(t - 1, false) : fmt(t));
   const dateLabel =
     p.after !== undefined && p.before !== undefined
-      ? p.before - p.after === DAY
+      ? isWholeDay(p.after, p.before)
         ? `On ${fmt(p.after)}`
-        : `${fmt(p.after)} – ${fmt(p.before - DAY)}`
+        : `${fmt(p.after)} – ${fmtEnd(p.before)}`
       : p.after !== undefined
         ? `Since ${fmt(p.after)}`
         : p.before !== undefined
-          ? `Until ${fmt(p.before - DAY)}`
+          ? `Until ${fmtEnd(p.before)}`
           : "Date";
   const active = (on: boolean) => cn("ol-refiner", on && "ol-refiner-on");
 
@@ -162,22 +169,27 @@ export default function SearchRefiners({ mail }: { mail: OutlookMail }) {
             Any time
           </MenuItem>
           <MenuItem
-            onSelect={() => set({ after: now - DAY, before: undefined })}
+            onSelect={() =>
+              set({
+                after: Math.floor(Date.now() / 1000) - 24 * 3600,
+                before: undefined,
+              })
+            }
           >
             Last 24 hours
           </MenuItem>
           <MenuItem
-            onSelect={() => set({ after: now - 7 * DAY, before: undefined })}
+            onSelect={() => set({ after: daysAgo(7), before: undefined })}
           >
             Last 7 days
           </MenuItem>
           <MenuItem
-            onSelect={() => set({ after: now - 30 * DAY, before: undefined })}
+            onSelect={() => set({ after: daysAgo(30), before: undefined })}
           >
             Last 30 days
           </MenuItem>
           <MenuItem
-            onSelect={() => set({ after: now - 365 * DAY, before: undefined })}
+            onSelect={() => set({ after: daysAgo(365), before: undefined })}
           >
             Last year
           </MenuItem>

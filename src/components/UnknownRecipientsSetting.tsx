@@ -4,6 +4,7 @@ import {
   fetchUnknownRecipients,
   updateAdminSettings,
 } from "@/lib/api";
+import { Button } from "@/components/ui/button";
 
 type AtRisk = { address: string; count: number }[];
 
@@ -97,10 +98,8 @@ export default function UnknownRecipientsSetting() {
           >
             {atRisk.map((row) => (
               <li key={row.address}>
-                {row.address}{" "}
-                <span className="text-text-tertiary">
-                  ({row.count} {row.count === 1 ? "message" : "messages"})
-                </span>
+                {row.address} ({row.count}{" "}
+                {row.count === 1 ? "message" : "messages"})
               </li>
             ))}
           </ul>
@@ -109,19 +108,19 @@ export default function UnknownRecipientsSetting() {
             above.
           </p>
           <div className="mt-3 flex gap-2">
-            <button
+            <Button
               type="button"
               onClick={() => void save(true)}
               disabled={busy}
-              className="rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background hover:bg-text-primary/90 disabled:opacity-60"
+              size="sm"
             >
               Turn on anyway
-            </button>
+            </Button>
             <button
               type="button"
               onClick={() => setAtRisk(null)}
               disabled={busy}
-              className="rounded-[6px] border border-border bg-card px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-muted"
+              className="pointer-coarse:min-h-11 rounded-[6px] border border-border bg-card px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-muted"
             >
               Cancel
             </button>
@@ -129,7 +128,7 @@ export default function UnknownRecipientsSetting() {
         </div>
       )}
       {error && (
-        <p role="alert" className="mt-3 text-xs text-red-600">
+        <p role="alert" className="mt-3 text-xs text-destructive">
           {error}
         </p>
       )}

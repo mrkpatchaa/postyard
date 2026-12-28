@@ -1,7 +1,8 @@
 // e2e/specs/compose.spec.ts
 // Covers: compose (Compose modal) + reply (ReplyComposer) in DEMO_MODE.
 // Asserts demo_ resendId returned from /api/send and /api/send/reply/:emailId,
-// and that an empty-body compose send is blocked (Send button disabled).
+// that an empty-body compose send is blocked (Send button disabled), and that a
+// message whose send a reload cut off comes back with a warning.
 import { test, expect } from "../fixtures/test";
 import { truncateAndReseed } from "../support/reset-db";
 import { TEST_IDS } from "../support/selectors";
@@ -153,9 +154,9 @@ test.describe.serial("compose & send", () => {
     await expect(freeformTab).not.toBeVisible();
   });
 
-  // ── 3. Empty body → Send button is disabled ──────────────────────────────────
+  // ── 3. Empty body → Send says what is missing ──────────────────────────────────
 
-  test("compose modal Send button is disabled when body is empty", async ({
+  test("compose modal Send says what is missing when body is empty", async ({
     page,
   }) => {
     await page.goto("/");
@@ -167,32 +168,104 @@ test.describe.serial("compose & send", () => {
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
 
+    // The window starts in To
+    await expect(dialog.getByLabel("To")).toBeFocused();
+
     // Fill in To and Subject but leave body empty
     await dialog.getByLabel("To").fill("alice@customers.test");
     await dialog.getByLabel("Subject").fill("Empty body test");
 
-    // The Send button should be disabled while body is empty
+    // Send says why, and puts the caret in the body
     const sendButton = dialog.getByTestId(TEST_IDS.composeSendButton);
-    await expect(sendButton).toBeDisabled();
-
-    // Type something in the body
-    const proseMirror = dialog.locator(".ProseMirror");
-    await proseMirror.click();
+    const reason = dialog.getByText("Write a message before sending.");
+    await sendButton.click();
+    await expect(reason).toBeVisible();
+    await expect(dialog.locator(".ProseMirror")).toBeFocused();
     await page.keyboard.type("x");
-
-    // Now the Send button should be enabled
-    await expect(sendButton).toBeEnabled();
+    await expect(reason).not.toBeVisible();
 
     // Clear the text (select all, delete)
     // ControlOrMeta: on macOS, Control+A moves to line start in ProseMirror.
     await page.keyboard.press("ControlOrMeta+a");
     await page.keyboard.press("Backspace");
 
-    // Send button should be disabled again
-    await expect(sendButton).toBeDisabled();
+    // A blank body is not sent with the shortcut either
+    await page.keyboard.press("ControlOrMeta+Enter");
+    await expect(reason).toBeVisible();
 
-    // Close the dialog
-    await dialog.getByRole("button", { name: "Cancel" }).click();
+    // Close the dialog: focus goes back to the button that opened it
+    await dialog.getByRole("button", { name: "Close and keep draft" }).click();
     await expect(dialog).not.toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Compose", exact: true }),
+    ).toBeFocused();
+  });
+
+  // ── 4. A new message that was not sent is in Drafts ─────────────────────────
+
+  test("an unsent new message shows in Drafts and opens with its text", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await expect(page.getByText("Alice Anderson")).toBeVisible();
+    await page.getByRole("button", { name: "Compose", exact: true }).click();
+
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("To").fill("alice@customers.test");
+    await dialog.getByLabel("Subject").fill("Unsent subject");
+    await dialog.locator(".ProseMirror").click();
+    await page.keyboard.type("Not finished yet");
+    await dialog.getByRole("button", { name: "Close and keep draft" }).click();
+    await expect(dialog).not.toBeVisible();
+    await expect(page.getByText("Draft saved.")).toBeVisible();
+
+    await page.goto("/?drafts=1");
+    await expect(page.getByText("Unsent messages")).toBeVisible();
+    // The seed has other unsent drafts.
+    const draft = page
+      .getByTestId("unsent-draft")
+      .filter({ hasText: "Unsent subject" });
+    await expect(draft).toHaveCount(1);
+    await expect(draft).toContainText("alice@customers.test");
+
+    await draft.click();
+    await expect(dialog.getByLabel("Subject")).toHaveValue("Unsent subject");
+    await expect(dialog.locator(".ProseMirror")).toContainText(
+      "Not finished yet",
+    );
+  });
+
+  // ── 5. Reload between Send and the answer ────────────────────────────────────
+
+  // The browser rejects the pending request while the page goes away. That must
+  // not count as a failed send: the server may have the message.
+  test("a message sent when the page reloads comes back with a warning to check Sent", async ({
+    page,
+  }) => {
+    let requested = 0;
+    // The server's answer never comes.
+    await page.route("**/api/send", () => {
+      requested++;
+    });
+    await page.goto("/");
+    await expect(page.getByText("Alice Anderson")).toBeVisible();
+    await page.getByRole("button", { name: "Compose", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("To").fill("alice@customers.test");
+    await dialog.getByLabel("Subject").fill("Cut off");
+    await dialog.locator(".ProseMirror").click();
+    await page.keyboard.type("Sent just before the reload");
+    await dialog.getByTestId(TEST_IDS.composeSendButton).click();
+    // Send waits out the undo delay (5 seconds) first.
+    await expect.poll(() => requested, { timeout: 15_000 }).toBe(1);
+
+    await page.reload();
+    await page.getByRole("button", { name: "Compose", exact: true }).click();
+    await expect(dialog.locator(".ProseMirror")).toHaveText(
+      "Sent just before the reload",
+    );
+    await expect(
+      dialog.getByText(/This message may have been sent/),
+    ).toBeVisible();
   });
 });

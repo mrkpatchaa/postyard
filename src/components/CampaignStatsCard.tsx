@@ -111,14 +111,14 @@ export function CampaignTimeseriesChart({
           <span className="inline-flex items-center gap-1">
             <span
               className="inline-block h-0.5 w-3"
-              style={{ background: "#7c5cfc" }}
+              style={{ background: "var(--sm-accent)" }}
             />
             opens
           </span>
           <span className="inline-flex items-center gap-1">
             <span
               className="inline-block h-0.5 w-3"
-              style={{ background: "#15803d" }}
+              style={{ background: "var(--sm-warn)" }}
             />
             clicks
           </span>
@@ -138,13 +138,13 @@ export function CampaignTimeseriesChart({
           <path
             d={path("opens")}
             fill="none"
-            stroke="#7c5cfc"
+            stroke="var(--sm-accent)"
             strokeWidth="2"
           />
           <path
             d={path("clicks")}
             fill="none"
-            stroke="#15803d"
+            stroke="var(--sm-warn)"
             strokeWidth="2"
           />
         </svg>

@@ -6,7 +6,6 @@ import {
   folderQuery,
   formatListDate,
   initialOf,
-  isTypingTarget,
   openParam,
   parseListState,
   parseOpen,
@@ -14,6 +13,7 @@ import {
   relativeTime,
   shortcutFor,
 } from "../lib";
+import { isTypingTarget } from "@/lib/shortcuts";
 
 const sec = (d: Date) => Math.floor(d.getTime() / 1000);
 

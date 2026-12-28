@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Archive, Plus, Users } from "lucide-react";
 import {
@@ -8,6 +8,7 @@ import {
   type SubscriberList,
 } from "@/lib/api";
 import PageHeader, { PageContainer } from "@/components/PageHeader";
+import LoadError from "@/components/LoadError";
 import {
   Dialog,
   DialogContent,
@@ -15,10 +16,22 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { appendById } from "@/lib/utils";
 
 export default function ListsPage() {
   const [lists, setLists] = useState<SubscriberList[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // Whether `lists` is an answer: a list made here is not the whole list.
+  const [loaded, setLoaded] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  // Bumped to ask for the first page again.
+  const [reloads, setReloads] = useState(0);
+  // Which first page is on screen: an answer that belongs to an earlier one
+  // is dropped.
+  const run = useRef(0);
   const [showArchived, setShowArchived] = useState(false);
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -30,11 +43,50 @@ export default function ListsPage() {
   });
 
   useEffect(() => {
-    setLoading(true);
+    const current = ++run.current;
+    // The old cursor belongs to the rows that are being replaced.
+    setNextCursor(null);
+    setLoaded(false);
+    setLoadingMore(false);
+    setLoadError(null);
     fetchLists({ includeArchived: showArchived })
-      .then((r) => setLists(r.items))
-      .finally(() => setLoading(false));
-  }, [showArchived]);
+      .then((r) => {
+        if (run.current !== current) return;
+        setLists(r.items);
+        setNextCursor(r.nextCursor);
+        setLoaded(true);
+      })
+      // `loaded` stays false: LoadError takes the place of the list.
+      .catch(() => {})
+      .finally(() => {
+        if (run.current === current) setLoading(false);
+      });
+  }, [showArchived, reloads]);
+
+  function reload() {
+    setLoading(true);
+    setReloads((n) => n + 1);
+  }
+
+  async function loadMore() {
+    if (!nextCursor || loadingMore) return;
+    const current = run.current;
+    setLoadingMore(true);
+    setLoadError(null);
+    try {
+      const r = await fetchLists({
+        includeArchived: showArchived,
+        cursor: nextCursor,
+      });
+      if (run.current !== current) return;
+      setLists((prev) => appendById(prev, r.items));
+      setNextCursor(r.nextCursor);
+    } catch {
+      if (run.current === current) setLoadError("Failed to load more.");
+    } finally {
+      if (run.current === current) setLoadingMore(false);
+    }
+  }
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
@@ -46,7 +98,8 @@ export default function ListsPage() {
         description: form.description.trim() || null,
         fromAddress: form.fromAddress.trim(),
       });
-      setLists((prev) => [created, ...prev]);
+      if (loaded) setLists((prev) => [created, ...prev]);
+      else reload();
       setOpen(false);
       setForm({
         name: "",
@@ -72,13 +125,20 @@ export default function ListsPage() {
       return;
     }
     try {
-      await deleteList(list.id);
-      const r = await fetchLists({ includeArchived: showArchived });
-      setLists(r.items);
+      const { outcome } = await deleteList(list.id);
+      const archivedAt = Math.floor(Date.now() / 1000);
+      setLists((prev) =>
+        outcome === "archived" && showArchived
+          ? prev.map((l) => (l.id === list.id ? { ...l, archivedAt } : l))
+          : prev.filter((l) => l.id !== list.id),
+      );
     } catch {
       alert("Could not remove this list.");
     }
   }
+
+  // Nothing on screen, and nothing more to ask for.
+  const noRows = lists.length === 0 && !nextCursor;
 
   return (
     <PageContainer>
@@ -88,10 +148,10 @@ export default function ListsPage() {
         action={
           <Dialog open={open} onOpenChange={setOpen}>
             <DialogTrigger asChild>
-              <button className="inline-flex items-center gap-1.5 rounded-[8px] bg-text-primary px-4 py-2 text-sm font-medium text-background shadow-sm transition-colors hover:bg-text-primary/90">
+              <Button>
                 <Plus size={14} />
                 New list
-              </button>
+              </Button>
             </DialogTrigger>
             <DialogContent>
               <DialogHeader>
@@ -117,6 +177,7 @@ export default function ListsPage() {
                   <input
                     required
                     type="email"
+                    aria-describedby={error ? "new-list-error" : undefined}
                     value={form.fromAddress}
                     onChange={(e) =>
                       setForm({ ...form, fromAddress: e.target.value })
@@ -137,14 +198,18 @@ export default function ListsPage() {
                     className="w-full rounded-[6px] border border-border bg-card px-3 py-2 text-sm"
                   />
                 </label>
-                {error && <p className="text-xs text-red-600">{error}</p>}
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="w-full rounded-[8px] bg-text-primary px-4 py-2 text-sm font-medium text-background disabled:opacity-50"
-                >
+                {error && (
+                  <p
+                    id="new-list-error"
+                    role="alert"
+                    className="text-xs text-destructive"
+                  >
+                    {error}
+                  </p>
+                )}
+                <Button type="submit" disabled={saving} className="w-full">
                   {saving ? "Creating…" : "Create list"}
-                </button>
+                </Button>
               </form>
             </DialogContent>
           </Dialog>
@@ -152,21 +217,40 @@ export default function ListsPage() {
       />
 
       <div className="max-w-4xl">
-        <label className="mb-3 inline-flex items-center gap-2 text-xs text-text-tertiary">
-          <input
-            type="checkbox"
-            checked={showArchived}
-            onChange={(e) => setShowArchived(e.target.checked)}
-          />
-          Show archived
-        </label>
+        <div className="mb-3 flex items-center justify-between text-xs text-text-tertiary">
+          <label className="inline-flex items-center gap-2 pointer-coarse:min-h-11">
+            <input
+              type="checkbox"
+              checked={showArchived}
+              onChange={(e) => {
+                setLoading(true);
+                setShowArchived(e.target.checked);
+              }}
+            />
+            Show archived
+          </label>
+          {!loading && loaded && lists.length > 0 && (
+            <span>{`Lists (${lists.length}${nextCursor ? "+" : ""})`}</span>
+          )}
+        </div>
+
+        {loadError && (
+          <p role="alert" className="mb-3 text-xs font-medium text-destructive">
+            {loadError}
+          </p>
+        )}
 
         {loading ? (
           <p className="text-sm font-light text-text-tertiary">Loading…</p>
-        ) : lists.length === 0 ? (
+        ) : !loaded ? (
+          <LoadError
+            message="The lists could not be loaded."
+            onRetry={reload}
+          />
+        ) : noRows ? (
           <div className="rounded-[8px] bg-card p-10 text-center ring-1 ring-border">
-            <span className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-violet/10">
-              <Users size={20} style={{ color: "#7c5cfc" }} />
+            <span className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-accent-subtle">
+              <Users size={20} className="text-accent-subtle-fg" />
             </span>
             <p className="mb-1 text-sm font-medium text-text-primary">
               No lists yet
@@ -183,7 +267,7 @@ export default function ListsPage() {
                   key={list.id}
                   data-testid="list-row"
                   data-list-id={list.id}
-                  className="group flex items-center justify-between gap-4 px-5 py-3.5 transition-colors hover:bg-text-primary/[0.02]"
+                  className="flex items-center justify-between gap-4 px-5 py-3.5 transition-colors hover:bg-text-primary/[0.02]"
                 >
                   <Link
                     to={`/lists/${list.id}`}
@@ -212,7 +296,7 @@ export default function ListsPage() {
                   {list.archivedAt === null && (
                     <button
                       onClick={() => handleDelete(list)}
-                      className="shrink-0 rounded-[6px] px-2.5 py-1.5 text-xs font-medium text-text-secondary opacity-60 transition-opacity hover:bg-bg-muted group-hover:opacity-100"
+                      className="shrink-0 rounded-[6px] px-2.5 py-1.5 text-xs font-medium text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary"
                     >
                       Remove
                     </button>
@@ -220,6 +304,18 @@ export default function ListsPage() {
                 </li>
               ))}
             </ul>
+            {nextCursor && (
+              <div className="border-t border-border px-5 py-3">
+                <Button
+                  variant="outline"
+                  onClick={loadMore}
+                  disabled={loadingMore}
+                  className="w-full"
+                >
+                  {loadingMore ? "Loading…" : "Load more"}
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </div>

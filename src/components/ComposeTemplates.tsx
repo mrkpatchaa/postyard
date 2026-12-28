@@ -14,6 +14,7 @@ import {
   analyzeTemplateClient,
   isSectionName,
   renderPreview,
+  withoutHidden,
 } from "@/lib/template-syntax";
 
 /** "Template" button for the compose footer: lists saved templates. */
@@ -135,12 +136,19 @@ export function TemplateVarsBar({
     Object.fromEntries(vars.map((v) => [v, guess(v, recipient)])),
   );
   const [failed, setFailed] = useState(false);
+  // The empty fields the user has been told about.
+  const [told, setTold] = useState<string[]>([]);
+  const empty = vars.filter((v) => !values[v]?.trim());
 
   const apply = () => {
+    if (empty.some((v) => !told.includes(v))) {
+      setTold(empty);
+      return;
+    }
     try {
       onApply({
         subject: plain(renderPreview(template.subject, values)),
-        bodyHtml: renderPreview(template.bodyHtml, values),
+        bodyHtml: withoutHidden(renderPreview(template.bodyHtml, values)),
       });
     } catch {
       setFailed(true);
@@ -183,7 +191,9 @@ export function TemplateVarsBar({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    apply();
+                    // ⌘ + Enter must not also send what is in the editor.
+                    e.stopPropagation();
+                    if (!e.repeat) apply();
                   }
                 }}
                 className="h-8 rounded-md border border-border-strong bg-card px-2 text-[13px] text-text-primary outline-none focus:border-accent focus:ring-2 focus:ring-accent/15"
@@ -192,14 +202,20 @@ export function TemplateVarsBar({
           ))}
         </div>
       )}
+      {told.length > 0 && empty.length > 0 && (
+        <p className="mt-2.5 text-xs text-destructive" role="alert">
+          These fields are empty: {empty.join(", ")}. Fill them in, or press Use
+          template again to leave them out.
+        </p>
+      )}
       <div className="mt-2.5 flex items-center justify-end gap-2">
         {failed && (
           <span className="mr-auto text-xs text-destructive" role="alert">
             This template couldn't be filled in. Edit it on the Templates page.
           </span>
         )}
-        <span className="mr-auto hidden text-xs text-text-tertiary sm:inline">
-          Replaces the subject and message.
+        <span className="mr-auto text-xs text-text-tertiary">
+          Replaces the subject and message. Colours and layout are not kept.
         </span>
         <button
           type="button"

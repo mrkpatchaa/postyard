@@ -1,16 +1,18 @@
 import { useEffect, useState } from "react";
-import { useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
 import { signIn } from "@/lib/auth-client";
-import { validateInvite, acceptInvite } from "@/lib/api";
+import { ApiError, validateInvite, acceptInvite } from "@/lib/api";
+import { Button } from "@/components/ui/button";
 import { WordmarkLarge } from "@/components/Wordmark";
 import { useBranding } from "@/lib/branding";
 
 export default function InviteAcceptPage() {
   const { passkeyRequired, brandName } = useBranding();
   const { token } = useParams<{ token: string }>();
-  const [status, setStatus] = useState<"loading" | "valid" | "invalid">(
-    "loading",
-  );
+  const [status, setStatus] = useState<
+    "loading" | "valid" | "invalid" | "unchecked"
+  >("loading");
+  const [attempt, setAttempt] = useState(0);
   const [inviteEmail, setInviteEmail] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -37,14 +39,19 @@ export default function InviteAcceptPage() {
         } else {
           setStatus("invalid");
         }
-      } catch {
-        if (!cancelled) setStatus("invalid");
+      } catch (err) {
+        if (cancelled) return;
+        // Only a refusal is about the invitation. A server fault, a rate
+        // limit or a lost connection says nothing about it.
+        const refused =
+          err instanceof ApiError && err.status < 500 && err.status !== 429;
+        setStatus(refused ? "invalid" : "unchecked");
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [token]);
+  }, [token, attempt]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -84,12 +91,52 @@ export default function InviteAcceptPage() {
       <div className="flex w-full max-w-[420px] flex-col items-center gap-7">
         <WordmarkLarge />
         <div className="pt-auth-card">
-          <h2 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-text-primary">
+          <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-text-primary">
             Invalid invitation
-          </h2>
+          </h1>
           <p className="mt-3 text-[13.5px] leading-relaxed text-text-secondary">
             This invitation link is invalid, expired, or has already been used.
+            Ask your admin for a new link.
           </p>
+          <p className="mt-4 text-[13.5px] text-text-secondary">
+            Already have an account?{" "}
+            <Link
+              to="/login"
+              className="font-medium text-accent hover:underline"
+            >
+              Sign in
+            </Link>
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (status === "unchecked") {
+    return (
+      <div className="flex w-full max-w-[420px] flex-col items-center gap-7">
+        <WordmarkLarge />
+        <div className="pt-auth-card">
+          <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-text-primary">
+            Something went wrong
+          </h1>
+          <p
+            role="alert"
+            className="mt-3 text-[13.5px] leading-relaxed text-text-secondary"
+          >
+            We could not check this link. Try again in a minute.
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            className="mt-6"
+            onClick={() => {
+              setStatus("loading");
+              setAttempt((n) => n + 1);
+            }}
+          >
+            Try again
+          </Button>
         </div>
       </div>
     );
@@ -100,9 +147,9 @@ export default function InviteAcceptPage() {
       <WordmarkLarge />
       <div className="pt-auth-card">
         <div className="mb-6">
-          <h2 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-text-primary">
+          <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-text-primary">
             Join {brandName}
-          </h2>
+          </h1>
           <p className="mt-1.5 text-[13.5px] leading-relaxed text-text-secondary">
             Create your account to get started.
           </p>

@@ -60,14 +60,15 @@ export const idempotencyConflictResponses = {
   },
 };
 
-/** The answer of a send route over the caller's daily limit. */
+/** The answer of a send route over the caller's daily or per-minute limit. */
 export const dailySendLimitResponses = {
   429: {
     description:
-      "The caller reached the daily send limit for this channel (`DAILY_SEND_LIMIT_REACHED`; web sessions and API keys are counted separately). Nothing was sent. The limit resets at midnight UTC: retry after the `Retry-After` seconds.",
+      "The caller reached the daily send limit for this channel (`DAILY_SEND_LIMIT_REACHED`; web sessions and API keys are counted separately). Nothing was sent. The limit resets at midnight UTC: retry after the `Retry-After` seconds. Or the API key made too many calls in a minute (`RATE_LIMITED`, without `retryAfter`): nothing was done, retry after the `Retry-After` seconds.",
     headers: z.object({
       "Retry-After": z.string().openapi({
-        description: "Seconds to the next UTC midnight.",
+        description:
+          "Seconds to wait: to the next UTC midnight for the daily limit, at most 60 for `RATE_LIMITED`.",
         example: "3600",
       }),
     }),
@@ -75,8 +76,10 @@ export const dailySendLimitResponses = {
       "application/json": {
         schema: z.object({
           error: z.string(),
-          code: z.literal("DAILY_SEND_LIMIT_REACHED"),
-          retryAfter: z.number().int(),
+          code: z.enum(["DAILY_SEND_LIMIT_REACHED", "RATE_LIMITED"]),
+          retryAfter: z.number().int().optional().openapi({
+            description: "Set with `DAILY_SEND_LIMIT_REACHED`.",
+          }),
         }),
       },
     },

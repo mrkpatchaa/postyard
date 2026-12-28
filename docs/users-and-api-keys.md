@@ -4,7 +4,20 @@
 
 ## User management
 
-Admin-controlled onboarding via one-time invite links. New members sign up with email + password, and can register a passkey for passwordless login on subsequent sessions. Roles: `admin` (full access + user management) and `member` (scoped by inbox assignment).
+Admin-controlled onboarding via one-time invite links. Postyard does not send the link: copy it and share it yourself. New members sign up with email + password, and can register a passkey for passwordless login on subsequent sessions. Roles: `admin` (full access + user management) and `member` (scoped by inbox assignment).
+
+An invite link makes one account. When several people use the same open link,
+one of them joins and the others are told it has already been used. The link
+stays spent even after the account it made is deleted: to let that person back
+in, send a new invitation. The Users page then shows the old link as **Used**
+instead of **Accepted**. A sign-up that is refused, for example because the
+address already has an account, does not use up the link.
+
+If account creation breaks halfway, the visitor is asked to try again, but a
+retry can answer that the invitation has already been used: the user was stored
+without a password, and the link is spent. To recover, delete that user on the
+admin Users page, then send a new invitation. If the page lists no such user, a
+new invitation is enough.
 
 Inbox assignment is what a member's access actually derives from — see
 [Multi-inbox with team permissions](inboxes.md#multi-inbox-with-team-permissions).
@@ -20,6 +33,11 @@ itself and register a passkey, and everything else answers
 `403 PASSKEY_REQUIRED`, on Postyard's routes and better-auth's alike. From then
 on the password no longer signs in, only the passkey does
 (`403 PASSKEY_REQUIRED_FOR_SIGNIN`).
+
+After signing in you land on the page you came for, or on the consent screen
+when an app is being connected. `/login` sends someone who is already signed in
+to the inbox; to use another account, sign out first (the passkey page has
+**Sign out** too).
 
 Registering an account's first passkey ends every other session it had and
 every OAuth grant (MCP clients), and an MCP access token minted before that
@@ -42,12 +60,72 @@ Past a limit the answer is `429` with an `X-Retry-After` header (seconds).
 Reading the session is not limited. Local development and demo deploys are not
 limited.
 
+## Acting as a member
+
+An admin can act as a member (impersonation): their session becomes one of the
+member's account and sees what the member sees. No screen of the app offers
+it; it is better-auth's admin API, `POST /api/auth/admin/impersonate-user`, and
+`POST /api/auth/admin/stop-impersonating` goes back to the admin's own session.
+Each start is a `user.impersonated` row in the [audit log](audit-log.md), and
+what the admin changes through the app is recorded as "admin as member".
+
+It lasts one hour at most, and cannot be extended. It ends sooner when the
+admin is banned, made a member or removed: the next request answers `401`, on
+`/api/auth/*` too, and that answer clears the cookies so the browser can sign in
+again. Undoing the ban or the demotion does not bring the session back.
+Revoking the admin's sessions does **not** end it: ban or demote the admin
+instead, or wait out the hour.
+
+An impersonation cannot create access that would outlive it. These answer
+`403 NOT_WHILE_IMPERSONATING`:
+
+- creating an API key, and turning on push notifications;
+- opening the live-updates connection: while acting as a member the app shows
+  new mail only when a page loads it again;
+- every better-auth endpoint except reading the session, listing passkeys,
+  stopping the impersonation, signing out and signing in with a password: no
+  passkey, OAuth grant, password or email change. To sign in with a passkey,
+  stop the impersonation or sign out first;
+- starting an impersonation in the middle of authorizing an OAuth client, and
+  exchanging a code that belongs to an impersonated session (`invalid_grant`);
+- the [mail agent](agent.md): its chats and every `/api/agent/*` route.
+
+Postyard 1.1.0 and earlier had neither the block nor the early end. If you
+removed, demoted or banned an admin for cause on one of those versions, look
+for their `user.impersonated` rows in the audit log. For each member named
+there, check the API key, passkeys, OAuth grants (MCP clients) and push
+subscriptions, and revoke what the member does not recognise.
+
 ## API keys
 
-Issue API keys for programmatic access to send email, manage templates, enroll contacts in sequences, and query inbox data. Keys are hashed at rest and follow the `sk_…` format. Each user has at most one key. A key has no scopes of its own: it acts as the user it belongs to, with that user's role and inbox access.
+Issue API keys for programmatic access to send email, manage templates, enroll contacts in sequences, and query inbox data. Keys are hashed at rest and follow the `sk_…` format. Each user has at most one key. A key has no scopes of its own: it acts as the user it belongs to, with that user's role and inbox access. Banning a user also stops their key, their JMAP and MCP clients and their agent chats until the ban ends.
 
-Pass one as `Authorization: Bearer sk_…`. The interactive explorer at
-`/swagger-ui` on your deployment documents every route a key can reach.
+Pass one as `Authorization: Bearer sk_…`. The OpenAPI description
+at `/doc` on your deployment (JSON) documents every route a key can reach.
+
+### Request limits
+
+Calls to `/api/*` and connections to the [mail agent](agent.md) with an API key
+are limited to 1,200 a minute per user, both together. A new key does not start
+a new count. Past the limit the answer is `429` with
+`code: "RATE_LIMITED"` and a `Retry-After` header (seconds): wait that long and
+try again. Set
+[`API_RATE_LIMIT_PER_MINUTE`](configuration.md#wranglerjsonc) to raise, lower
+or turn off this limit. It is separate from the daily
+[sending limits](sending.md) and from the mail agent's own
+[turn limit](agent.md#runtime-limits), which counts browser use too.
+
+The setup and invitation routes (`/api/setup`, `/api/invites/*`), which need no
+sign-in, answer 30 calls a minute per client address, both together. An IPv6
+address counts by its first 64 bits, also when Cloudflare's "Pseudo IPv4" shows
+the client with an IPv4 address (240.0.0.0 and up). This does not stop a flood from very many
+addresses: use Cloudflare's own rate limiting or WAF rules in front of the
+Worker for that.
+
+Not covered: the web app (browser sessions), [JMAP](jmap.md), which takes API
+keys too, [MCP](mcp.md), unsubscribe and tracking links, `/api/health` and
+`/api/config`. If the counter itself cannot be written, the request goes
+through. Local development and demo deploys are not limited.
 
 ### Retrying a send safely
 

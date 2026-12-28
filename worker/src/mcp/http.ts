@@ -13,6 +13,7 @@ import { createAuth } from "../auth";
 import { OAUTH_SCOPES } from "../auth";
 import { parseScopes } from "../auth/scopes";
 import { users, passkeys, oauthClients } from "../db/auth.schema";
+import { isBanned } from "../lib/ban";
 import { readBrandName } from "../lib/brand-name";
 import { resolveAllowedInboxes } from "../lib/inbox-permissions";
 import { isDevEnvironment } from "../lib/is-dev";
@@ -150,7 +151,7 @@ export function registerMcpRoutes(app: App) {
     // revoke a live one. better-auth honours a ban on the session path; without
     // this the MCP path would keep serving a banned user until the token
     // expired, and keep refreshing it after that.
-    if (user.banned && (!user.banExpires || user.banExpires > new Date())) {
+    if (isBanned(user)) {
       return unauthorized(baseURL, "account suspended");
     }
 

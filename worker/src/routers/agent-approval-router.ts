@@ -17,6 +17,7 @@ import { parseMessageRef } from "../lib/messages/types";
 import { getPersonScoped } from "../lib/queries/people";
 import { bearerSecurity } from "../lib/openapi-auth";
 import { isSuppressed } from "../lib/suppressions";
+import { usableSequences, visibleSchedules } from "../lib/template-access";
 import type { Variables } from "../variables";
 
 export const agentApprovalRouter = new OpenAPIHono<{
@@ -50,14 +51,10 @@ function stringInput(
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-function sequenceDuration(steps: Array<{ delayHours?: number }>): string {
+function sequenceDuration(steps: Array<{ delayHours: number }>): string {
   if (steps.length <= 1) return "";
   const hours = steps.reduce(
-    (sum, step) =>
-      sum +
-      (typeof step.delayHours === "number" && step.delayHours > 0
-        ? step.delayHours
-        : 0),
+    (sum, step) => sum + Math.max(step.delayHours, 0),
     0,
   );
   if (hours === 0) return "";
@@ -117,7 +114,8 @@ agentApprovalRouter.openapi(summaryRoute, async (c) => {
         .where(eq(sequences.id, sequenceId))
         .limit(1),
     ]);
-    const sequence = sequenceRows[0];
+    // A sequence the caller may not see answers as a missing one.
+    const [sequence] = await usableSequences(db, allowed, sequenceRows);
     if (!person || !sequence) return c.json(notFound(), 404);
 
     let fromAddress: string;
@@ -127,12 +125,7 @@ agentApprovalRouter.openapi(summaryRoute, async (c) => {
       return c.json(notFound(), 404);
     }
 
-    let steps: Array<{ delayHours?: number }> = [];
-    try {
-      steps = JSON.parse(sequence.steps);
-    } catch {
-      return c.json(notFound(), 404);
-    }
+    const { steps } = sequence;
     const count = steps.length;
     return c.json(
       {
@@ -149,7 +142,10 @@ agentApprovalRouter.openapi(summaryRoute, async (c) => {
     if (!person) return c.json(notFound(), 404);
 
     const rows = await db
-      .select({ sequenceId: sequenceEnrollments.sequenceId })
+      .select({
+        id: sequenceEnrollments.id,
+        sequenceId: sequenceEnrollments.sequenceId,
+      })
       .from(sequenceEnrollments)
       .where(
         and(
@@ -165,15 +161,13 @@ agentApprovalRouter.openapi(summaryRoute, async (c) => {
         200,
       );
     }
-    const [sequence] = await db
-      .select({ name: sequences.name })
-      .from(sequences)
-      .where(eq(sequences.id, rows[0].sequenceId))
-      .limit(1);
+    const name = (await visibleSchedules(db, allowed, rows)).get(
+      rows[0].id,
+    )?.sequenceName;
     return c.json(
       {
-        summary: sequence
-          ? `Cancel ${person.email} from '${sequence.name}'`
+        summary: name
+          ? `Cancel ${person.email} from '${name}'`
           : `Cancel active sequence enrollment for ${person.email}`,
       },
       200,

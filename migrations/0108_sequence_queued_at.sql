@@ -1,0 +1,1 @@
+ALTER TABLE `sequence_emails` ADD `queued_at` integer;

@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
+import { addressBucket } from "../lib/client-address";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Db = DrizzleD1Database<any>;
@@ -21,7 +22,8 @@ const MAX_ADDRESS_LENGTH = 64;
  * The row a request counts against. better-auth keys by `<address>|<path>`
  * and counts before it looks the path up, so every made-up path under
  * /api/auth would open a row of its own: those share one `<address>|other`
- * row instead, and the table stays bounded by addresses times real paths.
+ * row instead, and the table stays bounded by addresses times real paths. An
+ * IPv6 address counts by its network, in one form whoever wrote the key.
  */
 export function rateLimitBucket(
   key: string,
@@ -29,7 +31,7 @@ export function rateLimitBucket(
 ): string {
   const bar = key.indexOf("|");
   if (bar === -1) return key.slice(0, MAX_ADDRESS_LENGTH);
-  const address = key.slice(0, bar).slice(0, MAX_ADDRESS_LENGTH);
+  const address = addressBucket(key.slice(0, bar)).slice(0, MAX_ADDRESS_LENGTH);
   const path = key.slice(bar + 1);
   return isServedPath(path) ? `${address}|${path}` : `${address}|other`;
 }

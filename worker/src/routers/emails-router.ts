@@ -16,6 +16,7 @@ import {
   setEmailRead,
 } from "../lib/queries/emails";
 import { searchEmails } from "../lib/queries/search";
+import { InvalidCursorError } from "../lib/messages/cursor";
 import { citedIdsOf, threadKeyForNewMessage } from "../lib/messages/thread-key";
 import { setUserState } from "../lib/messages/state";
 import type { Variables } from "../variables";
@@ -162,6 +163,10 @@ const InboxMetaSchema = z.object({
 const PersonEmailsResponseSchema = z.object({
   emails: z.array(EmailSchema),
   inboxes: z.array(InboxMetaSchema),
+  nextCursor: z.string().nullable().openapi({
+    description:
+      "Pass it as `cursor` to read the next (older) page. Null on the last page.",
+  }),
 });
 
 // List emails for a person (received + sent interleaved)
@@ -182,6 +187,14 @@ const listPersonEmailsRoute = createRoute({
       page: z.coerce.number().optional().default(1),
       limit: z.coerce.number().optional().default(50),
       allAddresses: z.enum(["true", "false"]).optional(),
+      cursor: z.string().optional().openapi({
+        description:
+          "The `nextCursor` of the page before. Cannot be combined with a `page` above 1.",
+      }),
+      folder: z.enum(["trash"]).optional().openapi({
+        description:
+          "`trash`: the person's trashed messages. Without it, trashed messages are left out.",
+      }),
     }),
   },
   responses: {
@@ -189,13 +202,23 @@ const listPersonEmailsRoute = createRoute({
       PersonEmailsResponseSchema,
       "Emails + per-inbox metadata for person",
     ),
+    400: {
+      description: "Invalid cursor, or a cursor together with a page",
+      content: {
+        "application/json": { schema: z.object({ error: z.string() }) },
+      },
+    },
   },
 });
 
 emailsRouter.openapi(listPersonEmailsRoute, async (c) => {
   const db = c.get("db");
   const { personId } = c.req.valid("param");
-  const { q, recipient, page, limit, allAddresses } = c.req.valid("query");
+  const { q, recipient, page, limit, allAddresses, cursor, folder } =
+    c.req.valid("query");
+  if (cursor !== undefined && page > 1) {
+    return c.json({ error: "cursor and page cannot be combined" }, 400);
+  }
   const allowed = c.get("allowedInboxes")!;
   let customerId: string | undefined;
   if (
@@ -206,14 +229,29 @@ emailsRouter.openapi(listPersonEmailsRoute, async (c) => {
     customerId = scope.customerId ?? undefined;
   }
 
-  const result = await listPersonEmails(
-    db,
-    personId,
-    { q, recipient, page, limit, customerId, withDelivery: true },
-    allowed,
-  );
-
-  return c.json(result, 200);
+  try {
+    const result = await listPersonEmails(
+      db,
+      personId,
+      {
+        q,
+        recipient,
+        page,
+        limit,
+        cursor,
+        folder,
+        customerId,
+        withDelivery: true,
+      },
+      allowed,
+    );
+    return c.json(result, 200);
+  } catch (error) {
+    if (error instanceof InvalidCursorError) {
+      return c.json({ error: error.message }, 400);
+    }
+    throw error;
+  }
 });
 
 // Full-text search across received + sent mail. MUST be registered above

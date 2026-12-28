@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { sanitizeEmailHtml } from "@/lib/sanitize-html";
+import MailHtml from "@/components/MailHtml";
 import {
   AlertTriangle,
   Clock,
@@ -185,8 +185,7 @@ export default function MessageBubble({
           <span
             data-testid="message-campaign-badge"
             title="Part of a newsletter campaign, not a message written to this person."
-            className="inline-flex shrink-0 items-center rounded-[5px] bg-violet/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-            style={{ color: "#7c5cfc" }}
+            className="pt-chip accent shrink-0"
           >
             Campaign
           </span>
@@ -199,7 +198,7 @@ export default function MessageBubble({
       {/* Subject */}
       {email.subject && (
         <p
-          className={`mb-1 text-[13.5px] ${
+          className={`mb-1 wrap-anywhere text-[13.5px] ${
             isUnread
               ? "font-semibold text-text-primary"
               : "font-medium text-text-primary"
@@ -218,11 +217,9 @@ export default function MessageBubble({
 
       {/* Body */}
       {renderHtml && email.bodyHtml ? (
-        <div
-          className="email-surface mt-2 max-w-none overflow-x-auto rounded-lg px-3 py-2.5 text-sm leading-relaxed [&_img]:max-w-full"
-          dangerouslySetInnerHTML={{
-            __html: sanitizeEmailHtml(email.bodyHtml),
-          }}
+        <MailHtml
+          className="email-surface mt-2 max-w-none rounded-lg px-3 py-2.5 text-sm leading-relaxed"
+          html={email.bodyHtml}
         />
       ) : displayText ? (
         <p className="whitespace-pre-wrap text-sm leading-relaxed text-text-secondary">
@@ -261,7 +258,7 @@ export default function MessageBubble({
               key={att.id}
               href={`/api/attachments/${att.id}`}
               onClick={(e) => e.stopPropagation()}
-              className="pt-chip h-6 hover:bg-bg-muted"
+              className="pt-chip wrap hover:bg-bg-muted"
             >
               <Paperclip size={12} />
               {att.filename}

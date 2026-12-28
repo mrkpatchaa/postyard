@@ -20,7 +20,10 @@ import { emailTemplates } from "../db/email-templates.schema";
 import { emails } from "../db/emails.schema";
 import { people } from "../db/people.schema";
 import { sentEmails } from "../db/sent-emails.schema";
-import { cancelSequencesForPerson } from "./cancel-sequence";
+import {
+  cancelSequencesForAddress,
+  cancelSequencesForPerson,
+} from "./cancel-sequence";
 import { createEmailSender, type EmailSender } from "./email-sender";
 import {
   createSenderForInbox,
@@ -50,6 +53,7 @@ import { sendViaOutbox, type OutboxOutcome } from "./outbox";
 import { recordSendWebhook } from "./webhook-delivery";
 import { ownInboxAddresses, replyCandidates } from "./reply-recipients";
 import { MAX_CC_ENTRIES } from "./send-limits";
+import { canUseTemplate } from "./template-access";
 import {
   fetchInternalDomains,
   findOrCreatePersonId,
@@ -471,14 +475,7 @@ export async function sendEmail(
     // with a file would leak storage.
     await discardSentAttachments(db, env, id);
 
-    const existingPerson = await db
-      .select({ id: people.id })
-      .from(people)
-      .where(eq(people.email, to))
-      .limit(1);
-    if (existingPerson[0]) {
-      await cancelSequencesForPerson(db, existingPerson[0].id);
-    }
+    await cancelSequencesForAddress(db, to);
 
     console.log(
       "[send] all recipients suppressed",
@@ -721,7 +718,11 @@ export async function replyToEmail(
       .where(eq(emailTemplates.slug, templateSlug))
       .limit(1);
 
-    if (templateRows.length === 0) {
+    // A template of another inbox answers as one that does not exist.
+    if (
+      templateRows.length === 0 ||
+      !canUseTemplate(allowed, templateRows[0])
+    ) {
       return {
         ok: false,
         code: "TEMPLATE_NOT_FOUND",

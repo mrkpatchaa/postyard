@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { sqliteTable, text, integer, index } from "drizzle-orm/sqlite-core";
 
 export const people = sqliteTable(
@@ -12,5 +13,9 @@ export const people = sqliteTable(
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
   },
-  (table) => [index("people_last_email_at_idx").on(table.lastEmailAt)],
+  (table) => [
+    index("people_last_email_at_idx").on(table.lastEmailAt),
+    // For lookups without regard to capitals.
+    index("people_email_lower_idx").on(sql`lower(${table.email})`),
+  ],
 );

@@ -27,6 +27,8 @@ import {
   type SequenceStep,
   type EmailTemplate,
 } from "@/lib/api";
+import { useSession } from "@/lib/auth-client";
+import { useBranding } from "@/lib/branding";
 import { analyzeTemplateClient } from "@/lib/template-syntax";
 import { cn } from "@/lib/utils";
 
@@ -54,8 +56,40 @@ function formatCumulative(steps: SequenceStep[], idx: number): string {
 }
 
 export default function SequenceEditorPage() {
+  const { data: session } = useSession();
+  const isAdmin = session?.user?.role === "admin";
+  return isAdmin ? <SequenceEditor /> : <AdminOnlyNotice />;
+}
+
+/** What a member sees when they open the editor by its address. */
+function AdminOnlyNotice() {
+  return (
+    <PageContainer>
+      <BackLink />
+      <PageHeader title="Sequences" />
+      <p role="status" className="pt-card p-5 text-[14px] text-text-secondary">
+        Only an admin can change sequences.
+      </p>
+    </PageContainer>
+  );
+}
+
+function BackLink() {
+  return (
+    <Link
+      to="/sequences"
+      className="-mt-1 mb-2 inline-flex items-center gap-1 text-[13px] font-medium text-text-secondary transition-colors hover:text-text-primary"
+    >
+      <ArrowLeft size={14} />
+      Sequences
+    </Link>
+  );
+}
+
+function SequenceEditor() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const { brandName } = useBranding();
   const isEditing = Boolean(id);
 
   const [name, setName] = useState("");
@@ -164,20 +198,14 @@ export default function SequenceEditorPage() {
 
   return (
     <PageContainer>
-      <Link
-        to="/sequences"
-        className="-mt-1 mb-2 inline-flex items-center gap-1 text-[13px] font-medium text-text-secondary transition-colors hover:text-text-primary"
-      >
-        <ArrowLeft size={14} />
-        Sequences
-      </Link>
+      <BackLink />
 
       <PageHeader
         title={isEditing ? name || "Edit sequence" : "New sequence"}
         subtitle={
           isEditing
             ? `${totalSteps} step${totalSteps === 1 ? "" : "s"} · spans ${formatDelay(totalHours)}`
-            : "Build a multi-step drip — Postyard schedules each email automatically."
+            : `Build a multi-step drip — ${brandName} schedules each email automatically.`
         }
         action={
           <div className="flex items-center gap-2">
@@ -224,7 +252,7 @@ export default function SequenceEditorPage() {
           />
 
           <div className="mt-4">
-            <Field label="Sequence name" hint="Visible to admins only.">
+            <Field label="Sequence name">
               <input
                 value={name}
                 onChange={(e) => setName(e.target.value)}

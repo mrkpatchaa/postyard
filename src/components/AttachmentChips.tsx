@@ -38,6 +38,7 @@ export default function AttachmentChips({
             onClick={() => onRemove(idx)}
             className="ml-0.5 rounded-full p-0.5 text-text-tertiary hover:bg-bg-muted hover:text-text-primary"
             aria-label={`Remove ${f.name}`}
+            data-remove-attachment
           >
             <X className="h-3 w-3" />
           </button>

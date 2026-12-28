@@ -14,11 +14,13 @@ export type CampaignStatus = (typeof campaigns.$inferSelect)["status"];
 export const ALLOWED_TRANSITIONS: Record<CampaignAction, CampaignStatus[]> = {
   /** Draft-only edits: content is frozen the moment a campaign leaves draft. */
   edit: ["draft"],
-  delete: ["draft"],
+  /** A cancelled one only without recipient rows: the route's DELETE checks. */
+  delete: ["draft", "cancelled"],
   /** `overdue` is included: firing a stale campaign needs explicit confirmation. */
   send: ["draft", "scheduled", "overdue"],
   schedule: ["draft", "scheduled"],
-  cancel: ["draft", "scheduled", "overdue", "preparing", "sending"],
+  // `stalled` too: such a campaign can go on by itself.
+  cancel: ["draft", "scheduled", "overdue", "preparing", "sending", "stalled"],
   /**
    * Retry is for a campaign that stopped part-way. `completed_with_failures` is
    * included so an operator can re-attempt the recoverable failures; the

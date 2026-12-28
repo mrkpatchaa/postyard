@@ -4,6 +4,8 @@
 
 Postyard tracks unsubscribed, manually-suppressed and [bounced](#bounces-and-complaints) recipients in a `suppressions` table. Suppression checks run on every outbound dispatch path: `POST /api/send`, scheduled sequence steps, and admin template test-sends. Admins manage the list at `/admin/suppressions` (CRUD also exposed at `/api/suppressions`).
 
+`GET /api/suppressions` and `GET /api/blocklist` answer 50 rows at a time (`limit`, up to 100), newest first: send a page's `nextCursor` back as `cursor` to read the next one, until it is `null`. Treat the cursor as opaque; a malformed one is refused with `400`.
+
 - **List-Unsubscribe headers**: marketing sends automatically include `List-Unsubscribe` and `List-Unsubscribe-Post: List-Unsubscribe=One-Click` (RFC 8058) headers so Gmail/Yahoo bulk-sender rules and major mail clients render native unsubscribe affordances.
 - **Unsubscribe footer**: templates can use `{{unsubscribe_url}}` in HTML or plaintext bodies. If the rendered output doesn't include the URL, Postyard auto-appends a minimal unsubscribe footer.
 - **Unsubscribe page**: recipients land on `/unsubscribe?token=…`. The page POSTs to `/api/unsubscribe` on JavaScript mount (so URL-preview crawlers don't trigger it) and offers a "Re-subscribe" button. One-click unsubscribe (RFC 8058) also works via `POST /api/unsubscribe?token=…` directly — no session, no UI; the token signs the recipient's email.

@@ -62,6 +62,7 @@ function rule(id: string, name: string, position: number) {
 describe("AutomationsPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(window, "confirm").mockReturnValue(true);
     api.fetchRules.mockResolvedValue([]);
     api.fetchAdminInboxes.mockResolvedValue([
       {
@@ -366,8 +367,48 @@ describe("AutomationsPage", () => {
     ).toBe("mark_spam");
   });
 
+  it("saves no new rule before an action is chosen", async () => {
+    await openNew();
+    fireEvent.change(screen.getByLabelText("Rule name"), {
+      target: { value: "Only a name" },
+    });
+    fireEvent.click(screen.getByTestId("automation-save"));
+
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Choose at least one action.",
+    );
+    expect(window.confirm).not.toHaveBeenCalled();
+    expect(api.createRule).not.toHaveBeenCalled();
+  });
+
+  it("asks before it saves a rule without a condition", async () => {
+    vi.mocked(window.confirm).mockReturnValueOnce(false);
+    await openNew();
+    fireEvent.change(screen.getByLabelText("Rule name"), {
+      target: { value: "Everything" },
+    });
+    fireEvent.change(screen.getByLabelText("Action 1 type"), {
+      target: { value: "archive" },
+    });
+    fireEvent.click(screen.getByTestId("automation-save"));
+    expect(window.confirm).toHaveBeenCalledWith(
+      "This rule has no condition, so it acts on every new message in its scope. Save it?",
+    );
+    expect(api.createRule).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("automation-save"));
+    await waitFor(() =>
+      expect(api.createRule).toHaveBeenCalledWith(
+        expect.objectContaining({ actions: [{ type: "archive" }] }),
+      ),
+    );
+  });
+
   it("does not offer reject next to another action", async () => {
     await openNew();
+    fireEvent.change(screen.getByLabelText("Action 1 type"), {
+      target: { value: "archive" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "Add action" }));
     const actionType = screen.getByLabelText("Action 1 type");
     expect(
@@ -415,6 +456,9 @@ describe("AutomationsPage", () => {
 
     fireEvent.change(screen.getByLabelText("Rule name"), {
       target: { value: "Invalid rule" },
+    });
+    fireEvent.change(screen.getByLabelText("Action 1 type"), {
+      target: { value: "archive" },
     });
     fireEvent.click(screen.getByTestId("automation-save"));
 

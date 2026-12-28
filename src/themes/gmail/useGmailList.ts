@@ -9,6 +9,7 @@ import {
   undoMailState,
   updateMailState,
   type GroupedItem,
+  type GroupedPerson,
   type InboxSort,
   type MailCategory,
   type MailFolder,
@@ -19,9 +20,12 @@ import { itemKey, itemRef } from "@/hooks/useMailList";
 import {
   applyToFolder,
   markFolderRead,
+  markMessagesRead,
   pinUndo,
   undoFolderChange,
 } from "@/lib/folder-actions";
+import { SENT_ONLY_HINT } from "@/lib/archive-rows";
+import { useUnreadCount } from "@/hooks/useUnreadCount";
 import { useRealtimeUpdates } from "@/hooks/useRealtimeUpdates";
 import { onInboxRefresh } from "@/lib/inbox-events";
 import { showToast } from "@/lib/toast";
@@ -73,6 +77,7 @@ export function useGmailList(query: GmailListQuery) {
   const [stats, setStats] = useState<Stats | null>(null);
   const [lastLoaded, setLastLoaded] = useState<number | null>(null);
   const reqId = useRef(0);
+  const inFlight = useRef<Promise<void>>(Promise.resolve());
   const undoRef = useRef<(() => void) | null>(null);
 
   const {
@@ -132,6 +137,8 @@ export function useGmailList(query: GmailListQuery) {
   const load = useCallback(
     async (opts?: { silent?: boolean }) => {
       const id = ++reqId.current;
+      let settle = () => {};
+      inFlight.current = new Promise<void>((r) => (settle = r));
       if (!opts?.silent) setLoading(true);
       try {
         const res = await fetchGroupedPeople({
@@ -149,6 +156,7 @@ export function useGmailList(query: GmailListQuery) {
         setError(e instanceof Error ? e.message : "Could not load mail");
       } finally {
         if (id === reqId.current) setLoading(false);
+        settle();
       }
     },
     [params, page],
@@ -297,6 +305,8 @@ export function useGmailList(query: GmailListQuery) {
     [load],
   );
 
+  const { startCount, readStateChanged } = useUnreadCount(folder, recipient);
+
   const actions = {
     toggleStar: (targets: GroupedItem[], starred?: boolean) => {
       const value = starred ?? !targets.every((t) => t.starred);
@@ -398,6 +408,7 @@ export function useGmailList(query: GmailListQuery) {
     markAllRead: async () => {
       try {
         const n = await markFolderRead(params());
+        readStateChanged(items);
         setItems((prev) => prev.map((it) => ({ ...it, unreadCount: 0 })));
         showToast({
           kind: "info",
@@ -422,20 +433,24 @@ export function useGmailList(query: GmailListQuery) {
     ) => {
       try {
         const res = await applyToFolder(params(), patch);
-        const undoFn = undo
-          ? () => {
-              undoRef.current = null;
-              undoFolderChange(res)
-                .then(() => load({ silent: true }))
-                .catch(() =>
-                  showToast({ kind: "error", message: "Couldn't undo" }),
-                );
-            }
-          : null;
+        const undoFn =
+          undo && res.rows > 0
+            ? () => {
+                undoRef.current = null;
+                undoFolderChange(res)
+                  .then(() => load({ silent: true }))
+                  .catch(() =>
+                    showToast({ kind: "error", message: "Couldn't undo" }),
+                  );
+              }
+            : null;
         undoRef.current = undoFn;
         showToast({
           kind: "info",
-          message: message.replace("{n}", String(res.rows)),
+          message:
+            res.rows === 0 && (patch.archived || patch.snoozedUntil)
+              ? SENT_ONLY_HINT
+              : message.replace("{n}", String(res.rows)),
           action: undoFn
             ? {
                 label: "Undo",
@@ -477,6 +492,7 @@ export function useGmailList(query: GmailListQuery) {
         .map((t) => t.id);
       const groups = targets.filter((t) => t.type === "group").map((t) => t.id);
       const keys = new Set(targets.map(itemKey));
+      readStateChanged(targets);
       setItems((prev) =>
         prev.map((it) =>
           keys.has(itemKey(it)) ? { ...it, unreadCount: 0 } : it,
@@ -500,6 +516,40 @@ export function useGmailList(query: GmailListQuery) {
         });
         void load({ silent: true });
       }
+    },
+    /**
+     * Mark only these messages of a person read: the ones the open
+     * conversation shows. The row then shows what is left, so its count is
+     * read again; resolves with it (null: unknown).
+     */
+    markShown: async (
+      item: GroupedPerson,
+      emailIds: string[],
+    ): Promise<number | null> => {
+      if (!emailIds.length) return null;
+      const count = startCount(item);
+      const { error: failed } = await markMessagesRead(
+        [item.id],
+        emailIds,
+        100,
+      );
+      if (failed)
+        showToast({
+          kind: "error",
+          message:
+            failed instanceof Error ? failed.message : "Could not mark read",
+        });
+      // A list load that began before the marking has the old count.
+      await inFlight.current;
+      const unreadCount = await count();
+      if (unreadCount !== null)
+        setItems((prev) =>
+          prev.map((it) =>
+            itemKey(it) === itemKey(item) ? { ...it, unreadCount } : it,
+          ),
+        );
+      loadStats();
+      return unreadCount;
     },
     /** Permanently delete people (and their mail). Groups are skipped. */
     deleteForever: async (targets: GroupedItem[]) => {
@@ -552,6 +602,7 @@ export function useGmailList(query: GmailListQuery) {
     reload: load,
     lastLoaded,
     actions,
+    readStateChanged,
     fetchAll,
     folderParams,
     undoLast,

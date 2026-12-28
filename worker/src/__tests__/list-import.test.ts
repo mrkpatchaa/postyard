@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/d1";
 import { env } from "cloudflare:workers";
-import { applyMigrations, cleanDb, getDb } from "./helpers";
+import { applyMigrations, cleanDb, fillList, getDb } from "./helpers";
 import { asyncJobs } from "../db/async-jobs.schema";
 import { contacts } from "../db/contacts.schema";
 import { listMembers } from "../db/list-members.schema";
@@ -16,6 +17,11 @@ import {
   stageCsv,
   stagedKey,
 } from "../lib/list-import";
+import {
+  activeMemberCount,
+  addListMember,
+  MAX_LIST_MEMBERS,
+} from "../lib/list-members";
 
 beforeAll(applyMigrations);
 beforeEach(async () => {
@@ -83,6 +89,24 @@ async function runToCompletion(jobId = "job-1", maxPages = 200) {
     if (j.status !== "running") return j;
   }
   throw new Error("import did not finish within the page budget");
+}
+
+/** A database where `other` runs right before each write starting `write`. */
+function dbWithRace(write: string, other: () => unknown) {
+  const slow = (statement: D1PreparedStatement): D1PreparedStatement =>
+    ({
+      bind: (...values: unknown[]) => slow(statement.bind(...values)),
+      run: async () => {
+        await other();
+        return statement.run();
+      },
+    }) as unknown as D1PreparedStatement;
+  return drizzle({
+    prepare: (query: string) => {
+      const statement = env.DB.prepare(query);
+      return query.trimStart().startsWith(write) ? slow(statement) : statement;
+    },
+  } as unknown as D1Database);
 }
 
 describe("parseCsv", () => {
@@ -321,6 +345,147 @@ describe("runListImportPage", () => {
     expect(members).toHaveLength(1);
     // An import is not consent to re-subscribe someone who opted out.
     expect(members[0].status).toBe("unsubscribed");
+  });
+
+  it("fills the list to its limit and counts every row it left out", async () => {
+    await seedList();
+    await fillList(LIST_ID, MAX_LIST_MEMBERS - 2);
+    const lines = ["email", "fill1@example.com"];
+    for (let i = 0; i < 60; i++) lines.push(`new${i}@example.com`);
+    await startJob(lines.join("\n"));
+
+    const finished = await runToCompletion();
+
+    expect(finished.status).toBe("completed");
+    expect(await activeMemberCount(getDb(), LIST_ID)).toBe(MAX_LIST_MEMBERS);
+    expect(finished.importedCount).toBe(2);
+    expect(finished.skippedCount).toBe(58);
+    expect(JSON.parse(finished.params!).listFullCount).toBe(58);
+    const errors = JSON.parse(finished.errorSummary!);
+    expect(errors).toHaveLength(50);
+    // The first new addresses of the file got the places.
+    expect(errors[0]).toEqual({ row: 5, reason: "list_full" });
+  });
+
+  it("gives the same numbers when a page is run twice", async () => {
+    await seedList();
+    await fillList(LIST_ID, MAX_LIST_MEMBERS - 2);
+    await startJob(
+      "email\nnope\nfill1@example.com\na@example.com\nb@example.com\nc@example.com\n",
+    );
+    const numbers = (j: Awaited<ReturnType<typeof job>>) => ({
+      status: j.status,
+      cursor: j.cursor,
+      importedCount: j.importedCount,
+      skippedCount: j.skippedCount,
+      params: j.params,
+      errorSummary: j.errorSummary,
+    });
+    const first = numbers(await runToCompletion());
+    expect(first).toMatchObject({ importedCount: 2, skippedCount: 2 });
+
+    // As if the first run had died before it wrote the job, and the queue then
+    // delivered the message twice.
+    await getDb()
+      .update(asyncJobs)
+      .set({
+        status: "running",
+        cursor: "0",
+        importedCount: 0,
+        skippedCount: 1,
+        params: null,
+        errorSummary: JSON.stringify([{ row: 2, reason: "invalid_email" }]),
+      })
+      .where(eq(asyncJobs.id, "job-1"));
+    const run = () =>
+      runListImportPage(getDb(), env as unknown as CloudflareBindings, "job-1");
+    await Promise.all([run(), run()]);
+
+    expect(numbers(await job())).toEqual(first);
+    expect(await activeMemberCount(getDb(), LIST_ID)).toBe(MAX_LIST_MEMBERS);
+  });
+
+  it("adds up the totals of several pages when a slow delivery comes late", async () => {
+    await seedList();
+    // 150 places, with a former member who must keep that status.
+    await fillList(LIST_ID, MAX_LIST_MEMBERS - 149);
+    await getDb()
+      .update(listMembers)
+      .set({ status: "unsubscribed" })
+      .where(eq(listMembers.id, "fill-m-1"));
+    const lines = ["email", "nope", "fill1@example.com", "fill2@example.com"];
+    for (let i = 0; i < 250; i++) lines.push(`new${i}@example.com`);
+    lines.push("new0@example.com");
+    await startJob(lines.join("\n"));
+
+    // The slow delivery stages the file after another one did the first page,
+    // and writes its page after another one finished the job.
+    const others = [
+      () =>
+        runListImportPage(
+          getDb(),
+          env as unknown as CloudflareBindings,
+          "job-1",
+        ),
+      () => runToCompletion(),
+    ];
+    const slowDb = dbWithRace('update "async_jobs"', () => others.shift()?.());
+    await runListImportPage(
+      slowDb,
+      env as unknown as CloudflareBindings,
+      "job-1",
+    );
+
+    expect(others).toHaveLength(0);
+    const finished = await job();
+    expect(finished).toMatchObject({
+      status: "completed",
+      totalRows: 254,
+      processedRows: 252,
+      importedCount: 150,
+      // 100 without a place, one invalid address and one duplicate.
+      skippedCount: 102,
+    });
+    expect(JSON.parse(finished.params!).listFullCount).toBe(100);
+    expect(await activeMemberCount(getDb(), LIST_ID)).toBe(MAX_LIST_MEMBERS);
+  });
+
+  it("holds the limit when the last place goes just before the write", async () => {
+    await seedList();
+    await fillList(LIST_ID, MAX_LIST_MEMBERS);
+    const setStatus = (id: string, status: "subscribed" | "unsubscribed") =>
+      getDb().update(listMembers).set({ status }).where(eq(listMembers.id, id));
+    await setStatus("fill-m-1", "unsubscribed");
+    await setStatus("fill-m-2", "unsubscribed");
+
+    // Two places when the import counts, one when it inserts.
+    await startJob("email\na@example.com\nb@example.com\n");
+    await runListImportPage(
+      dbWithRace("INSERT INTO list_members", () =>
+        setStatus("fill-m-2", "subscribed"),
+      ),
+      env as unknown as CloudflareBindings,
+      "job-1",
+    );
+    expect(await job()).toMatchObject({ importedCount: 1, skippedCount: 1 });
+    expect(await activeMemberCount(getDb(), LIST_ID)).toBe(MAX_LIST_MEMBERS);
+
+    // One place when a former member asks, none when the row is updated.
+    await setStatus("fill-m-2", "unsubscribed");
+    const result = await addListMember(
+      dbWithRace('update "list_members"', () =>
+        setStatus("fill-m-2", "subscribed"),
+      ),
+      {
+        listId: LIST_ID,
+        listName: "Weekly",
+        email: "fill1@example.com",
+        name: null,
+        resubscribe: true,
+      },
+    );
+    expect(result.error).toBe("full");
+    expect(await activeMemberCount(getDb(), LIST_ID)).toBe(MAX_LIST_MEMBERS);
   });
 
   it("records skip reasons on the job, capped but counted in full", async () => {

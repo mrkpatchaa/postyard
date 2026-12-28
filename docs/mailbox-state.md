@@ -67,8 +67,11 @@ state makes it visible in Junk again.
 supplied: archived, spam, trashed, and snoozed messages are not hidden
 implicitly. Callers can set `includeSnoozed: false` for a neutral non-folder
 query that should exclude active snoozes. Each
-surface opts into its own policy. The existing per-person timeline excludes
-spam and trash but continues to show archived messages.
+surface opts into its own policy. The existing per-person timeline
+(`GET /api/emails/by-person/{personId}`) excludes spam and trash but continues
+to show archived messages; with `folder=trash` it returns the person's trashed
+messages instead, which is how a conversation opened from Trash is read. It is
+paged: pass `nextCursor` as `cursor` for the next older page.
 
 ## HTTP API
 
@@ -174,7 +177,10 @@ rows and state described above; it does not maintain a second copy of mail.
 Every layout links it as **Mail** ([Appearance](appearance.md)).
 
 The grouped inbox at `/` reads and writes the same state, row by row: see
-[Rows in the inbox list](#rows-in-the-inbox-list).
+[Rows in the inbox list](#rows-in-the-inbox-list). Its search finds people by
+name without regard to accents and capitals in Latin letters ("zoe" finds
+"Zoé"). Accents in other scripts, such as Greek, still count, and so do letters
+that are not accented ones, such as "ø" or "ß".
 
 Routes are URL-addressable:
 
@@ -196,7 +202,7 @@ AI**, in the reading pane's Folder menu and in the bulk selection bar, files
 the selected received mail; it is disabled, with the reason, when the inbox
 has no described folder or no model is configured. Filed folders appear a few
 seconds later in every open tab. HTML bodies are rendered only after
-the same `sanitizeEmailHtml()` sanitization used by the customer timeline.
+the same `MailHtml` component as the customer timeline.
 
 The Starred surface is a neutral `starred=true` read with
 `includeTrashed=false&includeSpam=false`; filtering happens in SQL before
@@ -225,11 +231,13 @@ renamed, or deleted with confirmation. Children are indented beneath their
 parent in the folder rail.
 
 The mailbox also has page-scoped keyboard shortcuts: `j`/`k` move the
-keyboard cursor, `Enter` or `o` opens it, `u` returns to the list, `x`
+focus through the rows, `Enter` or `o` opens one, `u` returns to the list, `x`
 toggles selection, `e` archives, `s` stars, `#` trashes, `r` replies,
-and `?` opens the shortcuts dialog. Shortcuts are ignored while focus is in
-an input, textarea, select, or contenteditable element, and for command/control
-modifier combinations.
+and `?` opens the shortcuts dialog. They act on the row that has the focus,
+else on the open message, and can be
+[turned off](appearance.md#keyboard-and-screen-readers). Shortcuts are ignored
+while a window or a menu is open, while focus is in an input, textarea, select,
+or contenteditable element, and for command/control modifier combinations.
 
 ## Rows in the inbox list
 
@@ -266,7 +274,19 @@ spam lives in `/mail` Junk.
 | `trashedAt`    | every eligible message is trashed: the latest trash time; else null                                                               |
 | `archivedAt`   | not trashed, no received message in Inbox, at least one archived received message not trashed: the latest archive time; else null |
 | `snoozedUntil` | at least one received message in Inbox, and every such message's conversation is snoozed: the earliest wake time; else null       |
+| `hasReceived`  | at least one received message is not trashed: Archive and Snooze apply                                                            |
 | `unreadCount`  | eligible received messages you have not seen; in the Inbox folder, only those still in Inbox and not in a snoozed conversation    |
+
+### Reading a conversation
+
+Opening a person's row in the Gmail and Outlook layouts marks the received
+messages it shows as read, not the whole conversation: the newest 100 first,
+then each older page when **Show older messages** loads it. The row keeps the
+count of what is left. **Mark all read** in the default layout marks the unread
+messages loaded in the open inbox tab. All of them call
+`POST /api/people/mark-read` with `emailIds` (1–500). **Mark as read** on a row
+calls it without, and covers the whole conversation. A group conversation loads
+in full and is marked in full.
 
 ### Folders
 
@@ -296,6 +316,10 @@ the undo steps.
   brings back its archived messages. Trash and restore move every message.
   Snooze snoozes the row's conversations (and takes the row out of Archive
   first); star stars the row's latest message, unstar clears every star.
+- Sent mail is not archived or snoozed. On a row that holds only sent mail
+  (`hasReceived` is false) every layout leaves out Archive and Snooze, and a
+  bulk action skips it. When nothing else is selected, the buttons are off:
+  "Sent mail stays in Sent".
 - One request touches at most 5,000 messages; more answers 400 and changes
   nothing. A bad snooze time answers 400 and changes nothing too.
 - A failure part-way answers 500 with `{ "error": ..., "partial": true }`:
@@ -308,7 +332,7 @@ The app replays them through `POST /api/messages/mailbox-state`,
 `POST /api/messages/user-state` and `POST /api/messages/snooze`, so Undo only
 touches what the action changed. Undo of a pin puts back only the pins it
 flipped, for Select all N too: `GET /api/people/grouped/ids` returns each
-row's `pinned`. If a whole-folder action fails part-way, the app drops its
+row's `pinned` (and `hasReceived`). If a whole-folder action fails part-way, the app drops its
 Undo and refetches the list and counts. In the Gmail and Outlook layouts, Undo
 (`z`, Ctrl+Z) is available at once, while the action is still in flight, and
 applies once the action's answer arrives; if the action fails, there is
@@ -340,12 +364,35 @@ The Mailbox **Drafts** folder uses three context namespaces:
 - `compose` — the legacy single compose draft.
 - `reply:<emailId>` — reply drafts; opening one loads the received message and
   opens its ReplyComposer, which restores that context.
-- `draft:<id>` — independent new-message drafts. **New message** creates a
-  fresh context so multiple drafts can coexist.
+- `draft:<id>` — independent drafts. **New message** creates a fresh context so
+  multiple drafts can coexist. One with a `replyToEmailId` is a reply; the chat
+  view and the full editor use these.
+
+**Drafts** in the inbox list (every layout) shows the conversations that have
+a reply or forward draft, and above them, under **Unsent messages**, your new
+messages that were not sent (`compose` and `draft:<id>`), with those that only
+this browser tab has. A click opens the message again. They are not part of a
+search.
 
 `ComposeModal` accepts an optional `contextKey` and defaults to `compose`,
 so all existing callers retain their prior behavior. Draft deletion uses the
-existing `DELETE /api/drafts?contextKey=...` route.
+existing `DELETE /api/drafts?contextKey=...` route. After a send, the web app
+uses `POST /api/drafts/delete-version` instead: it deletes the draft only while
+it still holds the text that was sent, and leaves a newer one alone.
+
+A draft has a `version`. `POST /api/send` and `POST /api/send/reply/{emailId}`
+take an optional `draft: { contextKey, version }`: once the message is accepted,
+that draft is deleted in one transaction with the completion of the idempotency
+key, if it still is that version.
+
+`PUT /api/drafts` takes an optional `replaces`: the draft as the caller last read
+it, or `null` when there was none. When the server holds another text by then, it
+answers `409` with `code: "DRAFT_CHANGED"` and changes nothing. Without
+`replaces` the save always goes through. `sentWith` is the idempotency key that
+the same text was sent with: when that message was accepted, or is being sent,
+the answer is `409` with `code: "MESSAGE_SENT"` and nothing is saved. A request can name its user in an
+`X-Expected-User` header (the user id); when somebody else is signed in, the
+answer is `409` with `code: "OTHER_SIGN_IN"`.
 
 ## Learned spam probability
 

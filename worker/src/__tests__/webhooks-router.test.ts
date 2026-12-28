@@ -7,6 +7,7 @@ import {
   getDb,
 } from "./helpers";
 import { webhookDeliveries } from "../db/webhook-deliveries.schema";
+import { setWebhookConfig } from "../lib/webhook-config";
 import { sql } from "drizzle-orm";
 
 beforeEach(async () => {
@@ -74,7 +75,55 @@ describe("webhooks router", () => {
     expect(await clear.json()).toMatchObject({ url: "", hasSecret: false });
   });
 
-  it("allows http:// urls (no scheme restriction)", async () => {
+  it.each([
+    "hook.example.com/events",
+    "https:hook.example.com",
+    "https://",
+    "http://hook.example.com",
+    "http://localhost@hook.example.com",
+    "ftp://hook.example.com",
+  ])("refuses the address %s and keeps the stored one", async (url) => {
+    const { apiKey } = await createTestUser({ role: "admin" });
+    // Stored before the rule: it stays until somebody saves again.
+    const stored = "http://hook.internal/old";
+    await setWebhookConfig(getDb(), { url: stored, secret: null }, null);
+    const put = await authFetch("/api/webhook", {
+      apiKey,
+      method: "PUT",
+      body: JSON.stringify({ url }),
+    });
+    expect(put.status).toBe(400);
+    expect(await put.json()).toEqual({
+      error: "Enter a full address that starts with https://.",
+    });
+    const get = await authFetch("/api/webhook", { apiKey });
+    expect(await get.json()).toMatchObject({ url: stored });
+  });
+
+  it.each([
+    "https://user:pass@hook.example.com",
+    "https://user@hook.example.com",
+  ])("refuses %s, and lets a stored one like it be corrected", async (url) => {
+    const { apiKey } = await createTestUser({ role: "admin" });
+    await setWebhookConfig(getDb(), { url, secret: null }, null);
+    const get = await authFetch("/api/webhook", { apiKey });
+    expect(await get.json()).toMatchObject({ url });
+
+    const save = (value: string) =>
+      authFetch("/api/webhook", {
+        apiKey,
+        method: "PUT",
+        body: JSON.stringify({ url: value }),
+      });
+    const refused = await save(url);
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toEqual({
+      error: "Enter the address without a user name or a password in it.",
+    });
+    expect((await save("https://hook.example.com")).status).toBe(200);
+  });
+
+  it("allows http:// on this computer", async () => {
     const { apiKey } = await createTestUser({ role: "admin" });
     const put = await authFetch("/api/webhook", {
       apiKey,

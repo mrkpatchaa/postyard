@@ -722,6 +722,48 @@
       "when": 1798026825100,
       "tag": "0102_moaning_dagger",
       "breakpoints": true
+    },
+    {
+      "idx": 103,
+      "version": "6",
+      "when": 1798063414413,
+      "tag": "0103_people_fts",
+      "breakpoints": true
+    },
+    {
+      "idx": 104,
+      "version": "6",
+      "when": 1798398206151,
+      "tag": "0104_impersonation-triggers",
+      "breakpoints": true
+    },
+    {
+      "idx": 105,
+      "version": "6",
+      "when": 1798398850347,
+      "tag": "0105_sequence_enrolled_by",
+      "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "6",
+      "when": 1798402617835,
+      "tag": "0106_sequence_delivery",
+      "breakpoints": true
+    },
+    {
+      "idx": 107,
+      "version": "6",
+      "when": 1798402675323,
+      "tag": "0107_outbox_provider_message_id",
+      "breakpoints": true
+    },
+    {
+      "idx": 108,
+      "version": "6",
+      "when": 1798404836745,
+      "tag": "0108_sequence_queued_at",
+      "breakpoints": true
     }
   ]
 }

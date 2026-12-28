@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { exports } from "cloudflare:workers";
 import { applyMigrations, cleanDb, getDb } from "./helpers";
 import { appSettings } from "../db/app-settings.schema";
-import { applyPermissionsPolicyToHtml } from "../index";
+import { applyHtmlHeaders } from "../index";
 
 beforeEach(async () => {
   await applyMigrations();
@@ -45,8 +45,8 @@ describe("GET /api/config webmcpEnabled", () => {
   });
 });
 
-// The SPA catch-all (`app.all("*")` in `worker/src/index.ts`) is supposed to
-// attach `Permissions-Policy: tools=(self)` to HTML document responses. That
+// A middleware in `worker/src/index.ts` attaches `Permissions-Policy` and
+// `Origin-Agent-Cluster` to every HTML response. For the SPA's own pages that
 // can't be exercised end-to-end here: vitest-plugin runs against an
 // empty `dist/client` directory (see `wrangler.jsonc.ci`, which the CI
 // workflow copies over `wrangler.jsonc`, plus a `mkdir -p dist/client` step —
@@ -56,20 +56,21 @@ describe("GET /api/config webmcpEnabled", () => {
 // test environment yields status 404, an empty body, and no `Content-Type`
 // header at all.
 //
-// Instead, this tests the exact transform function the handler calls
-// (`applyPermissionsPolicyToHtml`, exported from `../index`) directly against
+// Instead, this tests the exact transform function the middleware calls
+// (`applyHtmlHeaders`, exported from `../index`) directly against
 // synthetic Response objects, which exercises the real production logic
 // without depending on ASSETS serving real files.
-describe("applyPermissionsPolicyToHtml", () => {
-  it("adds Permissions-Policy: tools=(self) to text/html responses", () => {
+describe("applyHtmlHeaders", () => {
+  it("adds Permissions-Policy: tools=(self) and Origin-Agent-Cluster: ?1 to text/html responses", () => {
     const htmlRes = new Response("<html></html>", {
       status: 200,
       headers: { "Content-Type": "text/html; charset=utf-8" },
     });
 
-    const result = applyPermissionsPolicyToHtml(htmlRes);
+    const result = applyHtmlHeaders(htmlRes);
 
     expect(result.headers.get("Permissions-Policy")).toContain("tools=(self)");
+    expect(result.headers.get("Origin-Agent-Cluster")).toBe("?1");
   });
 
   it("leaves non-HTML responses untouched", () => {
@@ -78,7 +79,7 @@ describe("applyPermissionsPolicyToHtml", () => {
       headers: { "Content-Type": "application/javascript" },
     });
 
-    const result = applyPermissionsPolicyToHtml(jsRes);
+    const result = applyHtmlHeaders(jsRes);
 
     expect(result.headers.get("Permissions-Policy")).toBeNull();
     expect(result).toBe(jsRes);
@@ -87,7 +88,7 @@ describe("applyPermissionsPolicyToHtml", () => {
   it("leaves responses with no Content-Type untouched", () => {
     const res = new Response("not found", { status: 404 });
 
-    const result = applyPermissionsPolicyToHtml(res);
+    const result = applyHtmlHeaders(res);
 
     expect(result.headers.get("Permissions-Policy")).toBeNull();
   });

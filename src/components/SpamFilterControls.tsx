@@ -52,7 +52,7 @@ export default function SpamFilterControls({
 
   return (
     <div className="mt-2 space-y-1.5" data-testid="spam-filter-controls">
-      <label className="flex items-center gap-2 text-[11px] font-medium text-text-secondary">
+      <label className="flex items-center gap-2 text-[11px] font-medium text-text-secondary pointer-coarse:min-h-11">
         <button
           type="button"
           role="switch"
@@ -117,7 +117,7 @@ export default function SpamFilterControls({
                 "Couldn’t reset the learning filter",
               );
             }}
-            className="text-text-tertiary hover:text-red-600 disabled:opacity-60"
+            className="text-text-tertiary hover:text-destructive disabled:opacity-60"
           >
             Reset
           </button>

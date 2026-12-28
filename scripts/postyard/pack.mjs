@@ -44,6 +44,7 @@ export function npmManifest({ version, commit, wranglerVersion }) {
       "wrangler.jsonc.example",
       "README.md",
       "LICENSE",
+      "NOTICE",
     ],
   };
 }
@@ -193,6 +194,7 @@ export async function pack(argv) {
     join(out, "wrangler.jsonc.example"),
   );
   cpSync(join(ROOT, "LICENSE"), join(out, "LICENSE"));
+  cpSync(join(ROOT, "NOTICE"), join(out, "NOTICE"));
   cpSync(
     join(ROOT, "scripts", "postyard", "npm-README.md"),
     join(out, "README.md"),

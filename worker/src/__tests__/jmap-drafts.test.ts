@@ -913,6 +913,16 @@ describe("JMAP drafts", () => {
       expect(
         (await query(apiKey, userId, { filter: { text: 'Say "yes"' } })).ids,
       ).toEqual([flagged.id]);
+      // Over the 50 bytes D1 takes in a LIKE pattern.
+      const long = "x".repeat(60);
+      for (const filter of [
+        { text: long },
+        { subject: long },
+        { body: long },
+        { from: long },
+      ]) {
+        expect((await query(apiKey, userId, { filter })).ids).toEqual([]);
+      }
       expect(
         (await query(apiKey, userId, { filter: { from: "drafts@" } })).ids,
       ).toEqual([flagged.id, plan.id]);

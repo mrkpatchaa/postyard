@@ -10,11 +10,12 @@ import { drafts } from "../db/drafts.schema";
 import { sequenceEnrollments } from "../db/sequence-enrollments.schema";
 import { categoryOverrides } from "../db/mail-item-states.schema";
 import { userPreferences } from "../db/user-preferences.schema";
-import { json200Response, escapeLike, escapeFts } from "../lib/helpers";
+import { json200Response, containsText, escapeFts } from "../lib/helpers";
 import {
   getPersonScoped,
   listPeople,
   peopleScopeClause,
+  personNameMatch,
 } from "../lib/queries/people";
 import type { Variables } from "../variables";
 import {
@@ -75,6 +76,8 @@ const GroupedPersonSchema = z.object({
   snoozedUntil: z.number().nullable(),
   trashedAt: z.number().nullable(),
   hasSent: z.boolean(),
+  /** Received mail not in Trash: archive and snooze act on that only. */
+  hasReceived: z.boolean(),
   latestSubject: z.string().nullable(),
   snippet: z.string().nullable(),
   /** Gmail-style category, from headers and sender (see categorize). */
@@ -117,6 +120,8 @@ const GroupedConversationSchema = z.object({
   snoozedUntil: z.number().nullable(),
   trashedAt: z.number().nullable(),
   hasSent: z.boolean(),
+  /** Received mail not in Trash: archive and snooze act on that only. */
+  hasReceived: z.boolean(),
   latestSubject: z.string().nullable(),
   snippet: z.string().nullable(),
   /** Gmail-style category, from headers and sender (see categorize). */
@@ -135,6 +140,7 @@ const EMPTY_ROW_STATE = {
   snoozedUntil: null as number | null,
   trashedAt: null as number | null,
   hasSent: false,
+  hasReceived: false,
   latestSubject: null as string | null,
   snippet: null as string | null,
   category: "primary" as MailCategory,
@@ -220,6 +226,10 @@ export const GroupedQuerySchema = z.object({
   from: z.string().optional().openapi({
     description:
       "Only rows whose sender (person, or a group participant) matches this name or address",
+  }),
+  // Not empty: an ignored filter would widen a whole-folder action.
+  personId: z.string().min(1).optional().openapi({
+    description: "Only this person's own row (no group conversations)",
   }),
   category: z
     .enum(["primary", "promotions", "social", "updates"])
@@ -339,6 +349,7 @@ export async function computeGroupedRows(
     sequenced,
     hasAttachment: attachmentsOnly,
     from,
+    personId,
     category,
     folder,
     sort,
@@ -373,6 +384,9 @@ export async function computeGroupedRows(
 
   // ----- PERSON ROWS (1-on-1 threads only — conversation_id IS NULL) -----
   const personConditions: any[] = [];
+  if (personId !== undefined) {
+    personConditions.push(sql`s.id = ${personId}`);
+  }
   if (recipient) {
     personConditions.push(
       sql`s.id IN (SELECT person_id FROM emails WHERE recipient = ${recipient} AND conversation_id IS NULL ${inboxScopeSql(allowed, sql`recipient`)})`,
@@ -380,7 +394,7 @@ export async function computeGroupedRows(
   }
   if (sequenced) {
     personConditions.push(
-      sql`s.id IN (SELECT person_id FROM ${sequenceEnrollments} WHERE status = 'active')`,
+      sql`s.id IN (SELECT person_id FROM ${sequenceEnrollments} WHERE status = 'active' ${inboxScopeSql(allowed, sql`from_address`)})`,
     );
   }
   if (draftsOnly) {
@@ -395,7 +409,6 @@ export async function computeGroupedRows(
     );
   }
   if (q) {
-    const pattern = `%${escapeLike(q)}%`;
     const ftsQuery = escapeFts(q);
     const ftsInboxScope = allowed.isAdmin
       ? sql``
@@ -403,7 +416,8 @@ export async function computeGroupedRows(
         ? sql`AND 0`
         : sql`AND emails.recipient IN ${jsonList(allowed.inboxes)}`;
     personConditions.push(
-      sql`(s.email LIKE ${pattern} ESCAPE '\\' OR s.name LIKE ${pattern} ESCAPE '\\'
+      sql`(${containsText(sql`s.email`, q)} OR ${containsText(sql`s.name`, q)}
+        OR ${personNameMatch(sql`s.id`, q)}
         OR s.id IN (
           SELECT person_id FROM emails
           JOIN emails_fts ON emails.rowid = emails_fts.rowid
@@ -412,9 +426,9 @@ export async function computeGroupedRows(
     );
   }
   if (from) {
-    const pattern = `%${escapeLike(from)}%`;
     personConditions.push(
-      sql`(s.email LIKE ${pattern} ESCAPE '\\' OR s.name LIKE ${pattern} ESCAPE '\\')`,
+      sql`(${containsText(sql`s.email`, from)} OR ${containsText(sql`s.name`, from)}
+        OR ${personNameMatch(sql`s.id`, from)})`,
     );
   }
   // Hide senders that are on the global blocklist (exact email or domain).
@@ -422,7 +436,7 @@ export async function computeGroupedRows(
   personConditions.push(
     sql`NOT EXISTS (
       SELECT 1 FROM blocklist b
-      WHERE (b.type = 'email'  AND b.value = s.email)
+      WHERE (b.type = 'email'  AND b.value = lower(s.email))
          OR (b.type = 'domain' AND b.value = lower(substr(s.email, instr(s.email, '@') + 1)))
     )`,
   );
@@ -540,6 +554,9 @@ export async function computeGroupedRows(
       : sql`AND inbox IN ${jsonList(allowed.inboxes)}`;
 
   const groupConditions: any[] = [];
+  if (personId !== undefined) {
+    groupConditions.push(sql`0`);
+  }
   if (recipient) {
     groupConditions.push(sql`g.inbox = ${recipient}`);
   }
@@ -560,9 +577,8 @@ export async function computeGroupedRows(
     );
   }
   if (q) {
-    const pattern = `%${escapeLike(q)}%`;
     // Match by participant email/name, or any group-email subject/body via FTS,
-    // or sent-email subject via LIKE (sent_emails has no FTS index).
+    // or sent-email subject (sent_emails has no FTS index).
     const ftsQuery = escapeFts(q);
     const ftsInboxScope = allowed.isAdmin
       ? sql``
@@ -574,7 +590,8 @@ export async function computeGroupedRows(
         SELECT DISTINCT e.conversation_id FROM ${emails} e
         JOIN ${people} p ON p.id = e.person_id
         WHERE e.conversation_id IS NOT NULL
-        AND (p.email LIKE ${pattern} ESCAPE '\\' OR p.name LIKE ${pattern} ESCAPE '\\')
+        AND (${containsText(sql`p.email`, q)} OR ${containsText(sql`p.name`, q)}
+          OR ${personNameMatch(sql`p.id`, q)})
         ${inboxScopeSql(allowed, sql`e.recipient`)}
       )
       OR g.conversation_id IN (
@@ -584,18 +601,18 @@ export async function computeGroupedRows(
       )
       OR g.conversation_id IN (
         SELECT conversation_id FROM ${sentEmails}
-        WHERE conversation_id IS NOT NULL AND subject LIKE ${pattern} ESCAPE '\\'
+        WHERE conversation_id IS NOT NULL AND ${containsText(sql`subject`, q)}
         ${inboxScopeSql(allowed, sql`from_address`)}
       )
     )`);
   }
   if (from) {
-    const pattern = `%${escapeLike(from)}%`;
     groupConditions.push(sql`g.conversation_id IN (
       SELECT DISTINCT e.conversation_id FROM ${emails} e
       JOIN ${people} p ON p.id = e.person_id
       WHERE e.conversation_id IS NOT NULL
-      AND (p.email LIKE ${pattern} ESCAPE '\\' OR p.name LIKE ${pattern} ESCAPE '\\')
+      AND (${containsText(sql`p.email`, from)} OR ${containsText(sql`p.name`, from)}
+        OR ${personNameMatch(sql`p.id`, from)})
       ${inboxScopeSql(allowed, sql`e.recipient`)}
     )`);
   }
@@ -698,6 +715,7 @@ export async function computeGroupedRows(
     r.archivedAt = st.archivedAt;
     r.snoozedUntil = st.snoozedUntil;
     r.trashedAt = st.trashedAt;
+    r.hasReceived = st.hasReceived;
     r.unreadCount = folder === "inbox" ? st.inboxUnreadCount : st.unreadCount;
   }
   // Categories: one query per row kind for "has bulk-mail headers", then
@@ -1081,7 +1099,7 @@ const groupedIdsRoute = createRoute({
   path: "/grouped/ids",
   tags: ["People"],
   description:
-    "Every row matching the same filters as /grouped, as `{type, id, unread, pinned}` refs (capped at 5000). Lets a client act on a whole folder — mark all read, archive all — without paging through it; `pinned` lets it undo a pin-all exactly.",
+    "Every row matching the same filters as /grouped, as `{type, id, unread, pinned, hasReceived}` refs (capped at 5000). Lets a client act on a whole folder — mark all read, archive all — without paging through it; `pinned` lets it undo a pin-all exactly.",
   request: { query: GroupedQuerySchema },
   responses: {
     ...json200Response(
@@ -1092,6 +1110,7 @@ const groupedIdsRoute = createRoute({
             id: z.string(),
             unread: z.boolean(),
             pinned: z.boolean(),
+            hasReceived: z.boolean(),
           }),
         ),
         total: z.number(),
@@ -1112,6 +1131,7 @@ peopleRouter.openapi(groupedIdsRoute, async (c) => {
         id: r.id,
         unread: r.unreadCount > 0,
         pinned: r.pinned,
+        hasReceived: r.hasReceived,
       })),
       total: merged.length,
       truncated: merged.length > CAP,
@@ -1407,7 +1427,8 @@ const bulkMarkReadRoute = createRoute({
   method: "post",
   path: "/mark-read",
   tags: ["People"],
-  description: "Mark every unread email for the given people as read.",
+  description:
+    "Mark the given people's unread emails as read: all of them, or only those named in `emailIds`.",
   request: {
     body: {
       content: {
@@ -1417,6 +1438,10 @@ const bulkMarkReadRoute = createRoute({
             recipient: z.string().optional().openapi({
               description:
                 "Optional: scope the mark-read to one inbox address.",
+            }),
+            emailIds: z.array(z.string()).min(1).max(500).optional().openapi({
+              description:
+                "Optional: mark only these received messages. An id that is not one of the given people's messages in an inbox you can see is ignored.",
             }),
           }),
         },
@@ -1436,7 +1461,7 @@ const bulkMarkReadRoute = createRoute({
 
 peopleRouter.openapi(bulkMarkReadRoute, async (c) => {
   const db = c.get("db");
-  const { personIds, recipient } = c.req.valid("json");
+  const { personIds, recipient, emailIds } = c.req.valid("json");
   const allowed = c.get("allowedInboxes")!;
 
   if (personIds.length === 0) {
@@ -1470,6 +1495,9 @@ peopleRouter.openapi(bulkMarkReadRoute, async (c) => {
   if (recipientScope) {
     conditions.push(sql`${emails.recipient} IN ${jsonList(recipientScope)}`);
   }
+  if (emailIds) {
+    conditions.push(sql`${emails.id} IN ${jsonList(emailIds)}`);
+  }
   const where = and(...conditions)!;
 
   const affectedRows = await db
@@ -1502,6 +1530,9 @@ peopleRouter.openapi(bulkMarkReadRoute, async (c) => {
     await markSeenForViewer(db, user.id, allowed, {
       personIds,
       ...(recipientScope ? { inboxes: recipientScope } : {}),
+      ...(emailIds
+        ? { messageRefs: emailIds.map((id) => ({ kind: "received", id })) }
+        : {}),
     });
   }
 

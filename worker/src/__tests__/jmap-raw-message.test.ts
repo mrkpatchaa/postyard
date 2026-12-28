@@ -132,10 +132,10 @@ describe("buildRawMessage", () => {
       ),
     );
     expect(text).toContain(
-      'Content-Type: multipart/mixed; boundary="=_saasmail_c2_0"\r\n',
+      'Content-Type: multipart/mixed; boundary="=_postyard_c2_0"\r\n',
     );
-    expect(text.split("--=_saasmail_c2_0\r\n")).toHaveLength(4);
-    expect(text).toContain("--=_saasmail_c2_0--\r\n");
+    expect(text.split("--=_postyard_c2_0\r\n")).toHaveLength(4);
+    expect(text).toContain("--=_postyard_c2_0--\r\n");
     expect(text).toContain(
       "Content-Disposition: attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf\r\n",
     );

@@ -1,6 +1,6 @@
 import { agentActor } from "../audit/actors";
 import { runWithAudit } from "../audit/context";
-import { auditListMember, auditSequenceCancelled } from "../audit/crm-events";
+import { auditSequenceCancelled } from "../audit/crm-events";
 import { AUDIT_ACTIONS } from "../audit/events";
 import { recordAudit } from "../audit/record";
 import { and, eq, sql } from "drizzle-orm";
@@ -16,8 +16,8 @@ import { sequences } from "../../db/sequences.schema";
 import { emailTemplates } from "../../db/email-templates.schema";
 import { senderIdentities } from "../../db/sender-identities.schema";
 import { listAssigneesForInbox } from "../assignees";
+import { isBanned } from "../ban";
 import { cancelSequencesForPerson } from "../cancel-sequence";
-import { findOrCreateContact } from "../contacts";
 import {
   CustomerMergeRequiresAdminError,
   CustomerSelfLinkError,
@@ -28,6 +28,7 @@ import {
 import { getDraft, upsertDraft } from "../drafts";
 import { enrollPersonInSequence } from "../enroll-sequence";
 import { isSuppressed } from "../suppressions";
+import { addListMember, LIST_FULL_ERROR } from "../list-members";
 import { checkInbound, isGuardEnabled } from "../injection-guard";
 import {
   assertInboxAllowed,
@@ -48,6 +49,7 @@ import {
 } from "../messages/state";
 import { queryMessages, type MessageFolder } from "../messages/query";
 import { getPersonScoped } from "../queries/people";
+import { usableSequences } from "../template-access";
 import {
   parseMessageRef,
   serializeMessageRef,
@@ -201,20 +203,26 @@ export function createAgentTools({
   };
 
   const currentUserForCall = async (): Promise<AgentUser> => {
-    const [current] = await db
+    const [row] = await db
       .select({
         id: users.id,
         name: users.name,
         email: users.email,
         role: users.role,
+        banned: users.banned,
+        banExpires: users.banExpires,
       })
       .from(users)
       .where(eq(users.id, user.id))
       .limit(1);
 
-    if (!current) {
+    if (!row) {
       throw new Error("Agent user no longer exists");
     }
+    // A ban can land in the middle of a turn.
+    if (isBanned(row)) throw new Error("This account is suspended");
+    // whoami hands this object to the model: leave the ban columns out.
+    const { banned: _banned, banExpires: _banExpires, ...current } = row;
     return current;
   };
 
@@ -484,22 +492,14 @@ export function createAgentTools({
         const activeBySequence = new Map(
           activeRows.map((row) => [row.sequenceId, Number(row.count)]),
         );
+        const usable = await usableSequences(db, allowed, sequenceRows);
         return {
-          sequences: sequenceRows.map((sequence) => {
-            let steps: unknown[] = [];
-            try {
-              const parsed = JSON.parse(sequence.steps);
-              if (Array.isArray(parsed)) steps = parsed;
-            } catch {
-              steps = [];
-            }
-            return {
-              id: sequence.id,
-              name: sequence.name,
-              stepCount: steps.length,
-              active: activeBySequence.get(sequence.id) ?? 0,
-            };
-          }),
+          sequences: usable.map((sequence) => ({
+            id: sequence.id,
+            name: sequence.name,
+            stepCount: sequence.steps.length,
+            active: activeBySequence.get(sequence.id) ?? 0,
+          })),
         };
       },
     }),
@@ -592,6 +592,7 @@ export function createAgentTools({
             env,
             sequenceId,
             allowed,
+            enrolledBy: user.id,
             input: {
               personId,
               fromAddress,
@@ -641,7 +642,10 @@ export function createAgentTools({
         runApprovedAction(async () => {
           const { allowed, person } = await visiblePerson(personId);
           const list = await visibleList(listId, allowed);
-          const now = Math.floor(Date.now() / 1000);
+          const unsubscribedError = () =>
+            new Error(
+              `This person unsubscribed from '${list.name}'; the agent can't re-subscribe them`,
+            );
           const normalizedEmail = person.email.trim().toLowerCase();
           const [existing] = await db
             .select()
@@ -655,9 +659,7 @@ export function createAgentTools({
             .limit(1);
 
           if (existing?.status === "unsubscribed") {
-            throw new Error(
-              `This person unsubscribed from '${list.name}'; the agent can't re-subscribe them`,
-            );
+            throw unsubscribedError();
           }
           if (await isSuppressed(db, normalizedEmail)) {
             throw new Error(
@@ -674,53 +676,21 @@ export function createAgentTools({
             };
           }
 
-          const contact = await findOrCreateContact(
-            db,
-            normalizedEmail,
-            person.name,
-            now,
-          );
-          const [countRow] = await db
-            .select({ count: sql<number>`count(*)` })
-            .from(listMembers)
-            .where(
-              and(
-                eq(listMembers.listId, listId),
-                sql`${listMembers.status} != 'unsubscribed'`,
-              ),
-            );
-          if (Number(countRow?.count ?? 0) >= 10_000) {
-            throw new Error("List has reached the 10000 member limit");
-          }
-
-          const memberId = nanoid();
-          await db.insert(listMembers).values({
-            id: memberId,
-            listId,
-            contactId: contact.id,
-            email: contact.email,
-            status: "subscribed",
-            source: "api",
-            consentSource: "api",
-            consentAt: now,
-            importJobId: null,
-            subscribedAt: now,
-            unsubscribedAt: null,
-            unsubscribeReason: null,
-            createdAt: now,
-          });
-          await auditListMember(db, "added", {
+          const result = await addListMember(db, {
             listId,
             listName: list.name,
-            memberId,
-            email: contact.email,
+            email: normalizedEmail,
+            name: person.name,
+            resubscribe: false,
           });
+          if (result.error === "unsubscribed") throw unsubscribedError();
+          if (result.error) throw new Error(LIST_FULL_ERROR);
           return {
             success: true,
-            alreadyMember: false,
+            alreadyMember: !result.added,
             listId: list.id,
             personId,
-            memberId,
+            memberId: result.member!.id,
           };
         }),
     }),

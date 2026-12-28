@@ -103,13 +103,15 @@ export const MenuCheckboxItem = forwardRef<
 
 export function MenuSubTrigger({
   icon,
+  disabled,
   children,
 }: {
   icon?: ReactNode;
+  disabled?: boolean;
   children: ReactNode;
 }) {
   return (
-    <DM.SubTrigger className="ol-menu-item">
+    <DM.SubTrigger className="ol-menu-item" disabled={disabled}>
       <span className="ol-menu-icon" aria-hidden>
         {icon}
       </span>

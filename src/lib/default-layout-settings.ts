@@ -1,4 +1,5 @@
-import { useLayoutSettings } from "@/lib/preferences";
+import { useCallback, useRef, type RefObject } from "react";
+import { useLayoutSettings, usePreferences } from "@/lib/preferences";
 import { type InboxSort, type InboxSortSpec } from "@/lib/api";
 
 /**
@@ -59,18 +60,48 @@ export function useDefaultLayoutSettings() {
 
 /**
  * Settings every layout shares (`layoutSettings.common`): the Undo Send
- * delay and whether chat bubbles hide signatures.
+ * delay, whether chat bubbles hide signatures, and single-letter shortcuts.
  */
 export interface CommonSettings extends Record<string, unknown> {
   undoSendSeconds: number;
   hideSignatures: boolean;
+  /** Off: a letter or sign on its own does nothing, in every layout. */
+  singleLetterShortcuts: boolean;
 }
 
 export const COMMON_DEFAULTS: CommonSettings = {
   undoSendSeconds: 5,
   hideSignatures: false,
+  singleLetterShortcuts: true,
 };
 
 export function useCommonSettings() {
   return useLayoutSettings<CommonSettings>("common", COMMON_DEFAULTS);
+}
+
+/**
+ * Whether single-letter shortcuts are on. Off until the account's own value is
+ * known: this device may not know that they were turned off.
+ */
+export function useSingleLettersOn(): boolean {
+  const [{ singleLetterShortcuts }] = useCommonSettings();
+  const { accountKnown } = usePreferences();
+  return accountKnown && singleLetterShortcuts;
+}
+
+/** The same, in a ref for the key listeners. */
+export function useSingleLetterShortcuts(): RefObject<boolean> {
+  const current = useSingleLettersOn();
+  const on = useRef(current);
+  on.current = current;
+  return on;
+}
+
+/**
+ * For every place that shows a single-letter shortcut (`aria-keyshortcuts`,
+ * tooltips, menus): gives the key back, or nothing when the letters are off.
+ */
+export function useKeyHint(): (key?: string) => string | undefined {
+  const on = useSingleLettersOn();
+  return useCallback((key) => (on ? key : undefined), [on]);
 }

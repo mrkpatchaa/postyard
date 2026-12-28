@@ -225,7 +225,13 @@ export async function handleQueueBatch(
     try {
       if (kind === "sequence_email") {
         const body = msg.body as SequenceEmailMessage;
-        await processSequenceEmail(db, sender, env, body.sequenceEmailId);
+        await processSequenceEmail(
+          db,
+          sender,
+          env,
+          body.sequenceEmailId,
+          msg.attempts,
+        );
       } else if (kind === "list_import") {
         const body = msg.body as ListImportMessage;
         await runListImportPage(db, env, body.jobId);

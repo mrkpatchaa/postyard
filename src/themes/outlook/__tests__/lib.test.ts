@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GroupedItem } from "@/lib/api";
 import {
   filterQuery,
@@ -63,6 +63,20 @@ describe("dateBucket", () => {
     expect(dateBucket(at(2026, 9, 3), NOW)).toBe("Earlier this month");
     expect(dateBucket(at(2026, 8, 3), NOW)).toBe("Last month");
     expect(dateBucket(at(2026, 6, 3), NOW)).toBe("Older");
+  });
+
+  it("counts calendar days over the Sunday of a clock change", () => {
+    vi.stubEnv("TZ", "America/New_York");
+    try {
+      // 1 November 2026 has 25 hours, 8 March 23.
+      const autumn = new Date(2026, 10, 2, 9);
+      expect(dateBucket(at(2026, 10, 1, 0), autumn)).toBe("Yesterday");
+      const spring = new Date(2026, 2, 9, 9);
+      expect(dateBucket(at(2026, 2, 8, 0), spring)).toBe("Yesterday");
+      expect(dateBucket(at(2026, 2, 7, 23) + 1800, spring)).toBe("Last week");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 
@@ -202,7 +216,7 @@ describe("parseSearchQuery", () => {
     expect(p.unread).toBeUndefined();
     expect(p.subject).toBe("hello");
     expect(p.text).toBe("isread:yes foo:bar");
-    expect(p.after).toBe(Math.floor(Date.parse("2026-01-01") / 1000));
+    expect(p.after).toBe(at(2026, 0, 1, 0));
   });
 
   it("round-trips through buildSearchQuery", () => {
@@ -245,6 +259,101 @@ describe("parseSearchQuery", () => {
     expect(p.folder).toBeUndefined();
     expect(p.text).toBe("invoice folder:receipts");
     expect(buildSearchQuery(p)).toBe("invoice folder:receipts");
+  });
+});
+
+describe("received: dates are the user's own days", () => {
+  beforeEach(() => {
+    vi.stubEnv("TZ", "America/New_York");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+  const utc = (iso: string) => Date.parse(iso) / 1000;
+
+  it("reads a day from local midnight to local midnight", () => {
+    // The clocks go forward on 8 March 2026: 23 hours.
+    const p = parseSearchQuery("received:2026-03-08");
+    expect(p.after).toBe(utc("2026-03-08T05:00:00Z"));
+    expect(p.before).toBe(utc("2026-03-09T04:00:00Z"));
+    expect(buildSearchQuery(p)).toBe("received:2026-03-08");
+    // The days around it touch.
+    expect(parseSearchQuery("received:2026-03-07").before).toBe(p.after);
+    expect(parseSearchQuery("received:2026-03-09").after).toBe(p.before);
+    // And back on 1 November: 25 hours.
+    const nov = parseSearchQuery("received:2026-11-01");
+    expect(nov.before! - nov.after!).toBe(25 * 3600);
+    expect(buildSearchQuery(nov)).toBe("received:2026-11-01");
+  });
+
+  it("reads > and < strictly, >= and <= with the day", () => {
+    const start = utc("2026-03-08T05:00:00Z");
+    const end = utc("2026-03-09T04:00:00Z");
+    expect(parseSearchQuery("received>=2026-03-08").after).toBe(start);
+    expect(parseSearchQuery("received>2026-03-08").after).toBe(end);
+    expect(parseSearchQuery("received<=2026-03-08").before).toBe(end);
+    expect(parseSearchQuery("received<2026-03-08").before).toBe(start);
+  });
+
+  it("reads a time to the minute", () => {
+    const t = utc("2026-03-08T18:30:00Z");
+    for (const op of [">=", ">"])
+      expect(parseSearchQuery(`received${op}2026-03-08T14:30`).after).toBe(t);
+    for (const op of ["<=", "<"])
+      expect(parseSearchQuery(`received${op}2026-03-08T14:30`).before).toBe(t);
+    expect(parseSearchQuery("received:2026-03-08T14:30")).toEqual(
+      parseSearchQuery("received:2026-03-08"),
+    );
+  });
+
+  it("writes back the text it read", () => {
+    for (const q of [
+      "received>=2026-03-08",
+      "received<=2026-03-08",
+      "received>=2026-03-07 received<=2026-03-08",
+      "received>=2026-03-08T14:30",
+      "received<=2026-03-08T14:30",
+    ]) {
+      expect(buildSearchQuery(parseSearchQuery(q))).toBe(q);
+    }
+  });
+
+  it("keeps a date that does not exist in the text", () => {
+    for (const q of [
+      "received:2026-02-30",
+      "received>=soon",
+      "received>=2026-03-05T25:00",
+      // Skipped by the clock change.
+      "received>=2026-03-08T02:30",
+    ]) {
+      expect(parseSearchQuery(q)).toEqual({ text: q });
+    }
+  });
+
+  it("reads a day with slashes or without its zeros", () => {
+    for (const day of ["2026-3-5", "2026/03/05", "2026/3/5"]) {
+      for (const op of [":", ">=", ">", "<=", "<"]) {
+        const p = parseSearchQuery(`received${op}${day}`);
+        expect(p).toEqual(parseSearchQuery(`received${op}2026-03-05`));
+        expect(p.text).toBe("");
+      }
+    }
+    // Still not a day that exists.
+    expect(parseSearchQuery("received:2026/2/30")).toEqual({
+      text: "received:2026/2/30",
+    });
+  });
+
+  it("knows the start of a day that has no midnight", () => {
+    // Santiago's clocks go from 24:00 to 01:00.
+    vi.stubEnv("TZ", "America/Santiago");
+    for (const q of [
+      "received:2026-09-06",
+      "received>=2026-09-06",
+      "received<=2026-09-05",
+    ]) {
+      expect(buildSearchQuery(parseSearchQuery(q))).toBe(q);
+    }
   });
 });
 

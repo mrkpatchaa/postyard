@@ -10,7 +10,10 @@ import { MAILBOX_SEND_NOT_HELD_CODE } from "../lib/direct-send";
 import type { IdempotentResponse } from "../lib/send-idempotency";
 import { bearerSecurity } from "../lib/openapi-auth";
 import { MAX_CC_ENTRIES } from "../lib/send-limits";
-import { respondIdempotently } from "../lib/idempotent-send-route";
+import {
+  respondIdempotently,
+  sentDraftSchema,
+} from "../lib/idempotent-send-route";
 import {
   RECIPIENT_HARD_BOUNCED,
   type HardBouncedRefusal,
@@ -143,6 +146,7 @@ export const SendEmailSchema = z
       description:
         "Same as the `Idempotency-Key` header, for clients that cannot set one; the header wins.",
     }),
+    draft: sentDraftSchema,
   })
   .openapi("SendEmailSchema");
 
@@ -223,7 +227,7 @@ sendRouter.openapi(sendEmailRoute, async (c) => {
     const { status, body } = sendParseErrorResponse(parsed.err);
     return c.json(body, status);
   }
-  const { idempotencyKey, ...payload } = parsed.value.payload;
+  const { idempotencyKey, draft, ...payload } = parsed.value.payload;
   const { files } = parsed.value;
 
   return respondIdempotently(
@@ -232,6 +236,7 @@ sendRouter.openapi(sendEmailRoute, async (c) => {
       payloadKey: idempotencyKey,
       fields: { kind: "send", ...sendRequestFields(payload) },
       files,
+      draft,
     },
     async () => {
       const result = await sendEmail({
@@ -299,6 +304,7 @@ export const ReplyEmailSchema = z
       description:
         "Same as the `Idempotency-Key` header, for clients that cannot set one; the header wins.",
     }),
+    draft: sentDraftSchema,
     recipient: z.enum(["reply_to", "sender"]).optional().openapi({
       description:
         "Who a reply to a received message is addressed to. `reply_to` (the default) follows the message's Reply-To header: its first address becomes To and the others are added to Cc, skipping this instance's own inboxes; without a usable Reply-To the reply goes to the sender. `sender` always answers the From address. Ignored when replying to a sent message.",
@@ -409,7 +415,8 @@ sendRouter.openapi(replyEmailRoute, async (c) => {
     return c.json(body, status);
   }
   const { files } = parsed.value;
-  const { recipient, idempotencyKey, ...replyPayload } = parsed.value.payload;
+  const { recipient, idempotencyKey, draft, ...replyPayload } =
+    parsed.value.payload;
 
   return respondIdempotently(
     c,
@@ -425,6 +432,7 @@ sendRouter.openapi(replyEmailRoute, async (c) => {
         ...sendRequestFields(replyPayload),
       },
       files,
+      draft,
     },
     async () => {
       const result = await replyToEmail({

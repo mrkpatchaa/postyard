@@ -33,6 +33,8 @@ import {
   type MailCategory,
 } from "@/lib/api";
 import { CATEGORY_LABELS } from "@/components/MailActions";
+import { useKeyHint } from "@/lib/default-layout-settings";
+import { withKey } from "@/lib/shortcuts";
 
 export interface InboxFilters {
   recipient?: string;
@@ -125,6 +127,7 @@ export default function InboxToolbar({
   unreadCount = 0,
   markAllReadBusy,
 }: InboxToolbarProps) {
+  const keyHint = useKeyHint();
   const activeInbox = inboxes.find((i) => i.email === filters.recipient);
   const activeLabel = activeInbox
     ? inboxOptionLabel(activeInbox)
@@ -194,8 +197,8 @@ export default function InboxToolbar({
               <Button
                 onClick={onCompose}
                 className="hidden sm:inline-flex"
-                title="New message (C)"
-                aria-keyshortcuts="c"
+                title={withKey("New message", keyHint("C"))}
+                aria-keyshortcuts={keyHint("c")}
               >
                 <PenSquare />
                 Compose
@@ -215,7 +218,7 @@ export default function InboxToolbar({
             placeholder="Search people and mail"
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
-            aria-keyshortcuts="/"
+            aria-keyshortcuts={keyHint("/")}
             onKeyDown={(e) => {
               // Esc leaves the field so j/k work again; Enter or ↓ jumps
               // to the first result.
@@ -223,9 +226,8 @@ export default function InboxToolbar({
                 e.preventDefault();
                 e.currentTarget.blur();
               } else if (e.key === "Enter" || e.key === "ArrowDown") {
-                const first = document.querySelector<HTMLElement>(
-                  '[data-testid="person-row"],[data-testid="group-row"]',
-                );
+                const first =
+                  document.querySelector<HTMLElement>("[data-open-row]");
                 if (first) {
                   e.preventDefault();
                   first.focus();
@@ -234,7 +236,7 @@ export default function InboxToolbar({
             }}
             className="peer h-9 w-full rounded-lg border border-border-strong bg-card pl-8 pr-8 text-sm text-text-primary shadow-card transition-[border-color,box-shadow] placeholder:text-text-tertiary hover:border-text-tertiary/60 focus:border-accent focus:outline-none focus:ring-3 focus:ring-accent/15"
           />
-          {!search && (
+          {!search && keyHint("/") && (
             <kbd
               aria-hidden
               className="pointer-events-none absolute right-2 top-1/2 hidden h-5 min-w-5 -translate-y-1/2 place-items-center rounded border border-border bg-bg-subtle px-1 font-sans text-[11px] text-text-tertiary peer-focus:hidden sm:grid"

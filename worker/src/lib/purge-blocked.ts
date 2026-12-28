@@ -16,15 +16,24 @@ import {
   deletePersonConversationState,
 } from "./messages/conversation-state";
 
+export interface PurgeResult {
+  /** Received messages. */
+  emailsDeleted: number;
+  sentDeleted: number;
+  peopleDeleted: number;
+}
+
 /**
  * Hard-delete every email + person whose address matches any block rule, and
  * clean up R2 attachments. Matches exact-email rules and domain rules (via the
- * computed domain of people.email). Returns counts for the caller/UI.
+ * computed domain of people.email). An address rule is lowercase and compared
+ * as it is, so a contact stored in other capitals stays, although it is hidden.
+ * Returns counts for the caller/UI.
  */
 export function purgeBlockedMail(
   db: DrizzleD1Database<any>,
   r2: R2Bucket,
-): Promise<{ emailsDeleted: number; peopleDeleted: number }> {
+): Promise<PurgeResult> {
   // One audit row per inbox for the whole purge, not one per message.
   return collectAudit(db, () => purgeBlocked(db, r2));
 }
@@ -32,7 +41,7 @@ export function purgeBlockedMail(
 async function purgeBlocked(
   db: DrizzleD1Database<any>,
   r2: R2Bucket,
-): Promise<{ emailsDeleted: number; peopleDeleted: number }> {
+): Promise<PurgeResult> {
   // People whose address is blocked (exact email OR domain match).
   const blockedPeople = await db.all<{ id: string }>(sql`
     SELECT p.id FROM people p
@@ -44,6 +53,7 @@ async function purgeBlocked(
   `);
 
   let emailsDeleted = 0;
+  let sentDeleted = 0;
   for (const { id: personId } of blockedPeople) {
     const groupConversations = await collectPersonGroupConversations(
       db,
@@ -76,7 +86,11 @@ async function purgeBlocked(
       sent.map((message) => ({ kind: "sent" as const, id: message.id })),
     );
     await cancelScheduledSendsFor(db, sql`person_id = ${personId}`);
-    await db.delete(sentEmails).where(eq(sentEmails.personId, personId));
+    const deleted = await db
+      .delete(sentEmails)
+      .where(eq(sentEmails.personId, personId))
+      .returning({ id: sentEmails.id });
+    sentDeleted += deleted.length;
     await auditMailDeleted(
       db,
       sent.map((message) => ({
@@ -89,5 +103,5 @@ async function purgeBlocked(
     await db.delete(people).where(eq(people.id, personId));
   }
 
-  return { emailsDeleted, peopleDeleted: blockedPeople.length };
+  return { emailsDeleted, sentDeleted, peopleDeleted: blockedPeople.length };
 }

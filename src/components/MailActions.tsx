@@ -27,13 +27,16 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { snoozePresets } from "@/hooks/useMailList";
+import { useKeyHint } from "@/lib/default-layout-settings";
+import { withKey } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 
 /** Right-aligned shortcut letter inside a menu item. */
-function Kbd({ children }: { children: ReactNode }) {
+function Kbd({ children }: { children: string }) {
+  const keyHint = useKeyHint();
   return (
     <span className="ml-auto pl-3 text-[11px] text-text-tertiary" aria-hidden>
-      {children}
+      {keyHint(children)}
     </span>
   );
 }
@@ -149,12 +152,14 @@ export function IconAction({
   className?: string;
   testId?: string;
 }) {
+  const keyHint = useKeyHint();
+  const key = shortcut && keyHint(shortcut);
   return (
     <button
       type="button"
       aria-label={label}
-      title={shortcut ? `${label} (${shortcut})` : label}
-      aria-keyshortcuts={shortcut?.toLowerCase()}
+      title={withKey(label, key)}
+      aria-keyshortcuts={key?.toLowerCase()}
       data-testid={testId}
       aria-pressed={active}
       onClick={(e) => {
@@ -162,7 +167,7 @@ export function IconAction({
         onClick?.(e);
       }}
       className={cn(
-        "inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary data-[state=open]:bg-bg-muted data-[state=open]:text-text-primary [&_svg]:size-4",
+        "inline-flex h-8 w-8 pointer-coarse:size-11 shrink-0 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary data-[state=open]:bg-bg-muted data-[state=open]:text-text-primary [&_svg]:size-4",
         className,
       )}
     >
@@ -218,6 +223,7 @@ export function MailActionButtons({
    */
   compact?: boolean;
 }) {
+  const keyHint = useKeyHint();
   const archived = !!state.archivedAt;
   return (
     <div className={cn("flex items-center gap-0.5", className)}>
@@ -255,15 +261,16 @@ export function MailActionButtons({
             <button
               type="button"
               aria-label="Snooze"
-              title={
+              title={withKey(
                 state.snoozedUntil
-                  ? `Snoozed until ${snoozeLabel(state.snoozedUntil)} (B)`
-                  : "Snooze (B)"
-              }
-              aria-keyshortcuts="b"
+                  ? `Snoozed until ${snoozeLabel(state.snoozedUntil)}`
+                  : "Snooze",
+                keyHint("B"),
+              )}
+              aria-keyshortcuts={keyHint("b")}
               onClick={(e) => e.stopPropagation()}
               className={cn(
-                "inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary data-[state=open]:bg-bg-muted [&_svg]:size-4",
+                "inline-flex h-8 w-8 pointer-coarse:size-11 shrink-0 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-bg-muted hover:text-text-primary data-[state=open]:bg-bg-muted [&_svg]:size-4",
                 state.snoozedUntil && "text-warning",
               )}
             >
@@ -337,7 +344,7 @@ export function MailRowMenu({
           aria-label={label}
           onClick={(e) => e.stopPropagation()}
           className={cn(
-            "inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-text-tertiary transition-colors hover:bg-bg-muted hover:text-text-primary data-[state=open]:bg-bg-muted data-[state=open]:text-text-primary",
+            "inline-flex h-8 w-8 pointer-coarse:size-11 shrink-0 items-center justify-center rounded-lg text-text-tertiary transition-colors hover:bg-bg-muted hover:text-text-primary data-[state=open]:bg-bg-muted data-[state=open]:text-text-primary",
             className,
           )}
         >

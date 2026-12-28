@@ -10,7 +10,9 @@ import {
   markEmailRead,
   undoMailState,
   updateMailState,
+  type DraftListItem,
   type GroupedItem,
+  type GroupedPerson,
   type MailCategory,
   type MailFolder,
   type MailStateUndoStep,
@@ -21,8 +23,18 @@ import { emptyTrash } from "./folderOps";
 import { REPLY_REOPEN_EVENT } from "./InlineReply";
 import { usePreferences } from "@/lib/preferences";
 import { useSession } from "@/lib/auth-client";
+import { focusedRowKey } from "@/lib/shortcuts";
 import { itemKey, itemRef, itemTitle } from "@/hooks/useMailList";
+import { serverErrorMessage } from "@/lib/error-message";
 import { showToast } from "@/lib/toast";
+import { isUnfinishedBlock, showUnfinishedBlock } from "@/lib/unfinished-block";
+import {
+  archivableRows,
+  canArchiveRow,
+  fetchHasReceived,
+} from "@/lib/archive-rows";
+import { createRowClickGuard } from "@/lib/row-click-guard";
+import { useUnsentDrafts } from "@/hooks/useUnsentDrafts";
 import {
   FOLDER_LABELS,
   filterQuery,
@@ -78,6 +90,8 @@ export function useOutlookMail() {
   // it removes the person and their mail for the whole team.
   const { data: session } = useSession();
   const canDeleteForever = session?.user?.role === "admin";
+  // So is blocking a sender: a rule drops their mail in every inbox.
+  const canBlock = session?.user?.role === "admin";
 
   const urlFolder: OlFolderId = parseFolder(params.get("folder"));
   const label = params.get("label") || undefined;
@@ -169,6 +183,17 @@ export function useOutlookMail() {
 
   const list = useOutlookList(query);
 
+  // Drafts lists the new messages that were not sent above its rows.
+  const showUnsent = folder === "drafts" && !q;
+  const unsent = useUnsentDrafts(showUnsent, label);
+  const openUnsent = (draft: DraftListItem) => {
+    // This layout's own form writes the "compose" draft; others open in the
+    // shared window, which can hold any draft.
+    if (draft.contextKey !== "compose")
+      o.openTrayCompose(undefined, draft.contextKey);
+    else if (!o.compose) o.openCompose(null);
+  };
+
   // Focused / Other counts come from the server (withTabCounts).
   const tc = list.tabCounts;
   const otherUnreadCount = tc
@@ -203,12 +228,17 @@ export function useOutlookMail() {
   const [cursorKey, setCursorKey] = useState<string | null>(openKey);
   const [checkMode, setCheckMode] = useState(false);
   const anchorRef = useRef<string | null>(openKey);
+  /** The selection that opening a row made: it ends when the row closes. */
+  const byOpening = useRef<Set<string> | null>(null);
 
   useEffect(() => {
     if (openKey) {
-      setSelected(new Set([openKey]));
+      byOpening.current = new Set([openKey]);
+      setSelected(byOpening.current);
       setCursorKey(openKey);
       anchorRef.current = openKey;
+    } else {
+      setSelected((s) => (s === byOpening.current ? new Set() : s));
     }
   }, [openKey]);
 
@@ -249,6 +279,11 @@ export function useOutlookMail() {
             hasAttachment: 0,
             latestSubject: p.latestSubject ?? null,
           });
+          void fetchHasReceived(p.id).then((hasReceived) =>
+            setFallback((f) =>
+              f?.type === "person" && f.id === p.id ? { ...f, hasReceived } : f,
+            ),
+          );
         })
         .catch(() => {});
     } else {
@@ -268,6 +303,7 @@ export function useOutlookMail() {
             totalCount: c.emails.length,
             hasAttachment: 0,
             latestSubject: last?.subject ?? null,
+            hasReceived: c.emails.some((e) => e.type === "received"),
           });
         })
         .catch(() => {});
@@ -295,8 +331,8 @@ export function useOutlookMail() {
     [selected, byKey, openedItem],
   );
   const cursorItem = cursorKey ? (byKey.get(cursorKey) ?? null) : null;
-  /** Rows a command applies to: selection, else the open row, else the
-   *  keyboard-focused row (Outlook treats the focused row as selected). */
+  /** Rows the ribbon applies to: selection, else the open row, else the
+   *  row used last. The keys have their own rule: keyTargets. */
   const targets: GroupedItem[] =
     selectedItems.length > 0
       ? selectedItems
@@ -349,10 +385,13 @@ export function useOutlookMail() {
 
   const openItem = useCallback(
     (item: GroupedItem | null, opts?: { replace?: boolean }) => {
-      setAutoKey(null);
-      if (item) o.closeCompose();
-      setOpen(item ? itemKey(item) : null, opts?.replace);
-      if (!item) setSelected(new Set());
+      const open = () => {
+        setAutoKey(null);
+        setOpen(item ? itemKey(item) : null, opts?.replace);
+        if (!item) setSelected(new Set());
+      };
+      if (item) o.leaveCompose(open);
+      else open();
     },
     [setOpen, o],
   );
@@ -428,7 +467,8 @@ export function useOutlookMail() {
   const stepTo = useCallback(
     (where: 1 | -1 | "first" | "last") => {
       if (order.length === 0) return;
-      const cur = openKey ?? cursorKey ?? [...selected][0] ?? null;
+      const cur =
+        focusedRowKey() ?? openKey ?? cursorKey ?? [...selected][0] ?? null;
       const i = cur ? order.indexOf(cur) : -1;
       const j =
         where === "first"
@@ -451,7 +491,11 @@ export function useOutlookMail() {
   const openNeighbour = useCallback(
     (gone: GroupedItem[]) => {
       const goneKeys = new Set(gone.map(itemKey));
-      setSelected((s) => new Set([...s].filter((k) => !goneKeys.has(k))));
+      setSelected((s) =>
+        [...s].some((k) => goneKeys.has(k))
+          ? new Set([...s].filter((k) => !goneKeys.has(k)))
+          : s,
+      );
       const cur = openKey ?? cursorKey;
       if (!cur || !goneKeys.has(cur)) return;
       const i = order.indexOf(cur);
@@ -542,6 +586,12 @@ export function useOutlookMail() {
     return false;
   };
 
+  const [clickGuard] = useState(createRowClickGuard);
+  /** These rows leave the list now: ignore the rest of a double click. */
+  const armClickGuard = (items: GroupedItem[]) => {
+    if (items.some((it) => byKey.has(itemKey(it)))) clickGuard.arm();
+  };
+
   const change = (
     items: GroupedItem[],
     patch: StatePatch,
@@ -550,7 +600,10 @@ export function useOutlookMail() {
   ) => {
     if (!items.length) return;
     const remove = leaves(patch);
-    if (remove) openNeighbour(items);
+    if (remove) {
+      armClickGuard(items);
+      openNeighbour(items);
+    }
     const pending = list.applyState(items, patch, remove);
     const entry = undoEntry(labelText, items, patch, pending);
     pushUndo(entry);
@@ -577,13 +630,15 @@ export function useOutlookMail() {
     items.length === 1 ? one : `${items.length} ${many}`;
 
   const ops = {
-    archive: (items: GroupedItem[]) =>
+    archive: (rows: GroupedItem[]) => {
+      const items = archivableRows(rows);
       change(
         items,
         { archived: true },
         "Archive",
         n(items, "Conversation archived", "conversations archived"),
-      ),
+      );
+    },
     moveToInbox: (items: GroupedItem[]) =>
       change(
         items,
@@ -591,8 +646,10 @@ export function useOutlookMail() {
         "Move to Inbox",
         n(items, "Moved to Inbox", "conversations moved to Inbox"),
       ),
-    flag: (items: GroupedItem[], value?: boolean, remindAt?: number | null) => {
+    flag: (items: GroupedItem[], value?: boolean, when?: number | null) => {
       if (!items.length) return;
+      // The reminder is a snooze: sent mail gets the flag without it.
+      const remindAt = items.some(canArchiveRow) ? when : null;
       const v = value ?? !items.every((i) => i.starred);
       const patch: StatePatch = { starred: v };
       if (v && remindAt) patch.snoozedUntil = remindAt;
@@ -610,9 +667,9 @@ export function useOutlookMail() {
       const v = value ?? !items.every((i) => i.pinned);
       change(items, { pinned: v }, v ? "Pin" : "Unpin");
     },
-    snooze: (items: GroupedItem[], until: number) =>
+    snooze: (rows: GroupedItem[], until: number) =>
       change(
-        items,
+        archivableRows(rows),
         { snoozedUntil: until },
         "Snooze",
         `Snoozed until ${new Date(until * 1000).toLocaleString([], {
@@ -624,15 +681,24 @@ export function useOutlookMail() {
         })}`,
       ),
     markRead: (items: GroupedItem[]) => void list.markRead(items),
+    /** Only these messages, the ones the open conversation shows. */
+    markShown: (item: GroupedPerson, emailIds: string[]) =>
+      void list.markShown(item, emailIds),
     markUnread: async (items: GroupedItem[]) => {
       if (!items.length) return;
+      list.readStateChanged(items);
       list.patchLocal(items, { unreadCount: 1 });
       try {
         await Promise.all(
           items.map(async (it) => {
             const emails =
               it.type === "person"
-                ? (await fetchPersonEmails(it.id, { limit: 25 })).emails
+                ? (
+                    await fetchPersonEmails(it.id, {
+                      limit: 25,
+                      trashed: !!it.trashedAt || serverFolder === "trash",
+                    })
+                  ).emails
                 : (await fetchConversationEmails(it.id)).emails;
             const latest = [...emails]
               .sort((a, b) => b.timestamp - a.timestamp)
@@ -718,6 +784,7 @@ export function useOutlookMail() {
         )
       )
         return;
+      armClickGuard(people);
       openNeighbour(people);
       await list.deletePeople(people);
     },
@@ -784,15 +851,19 @@ export function useOutlookMail() {
       try {
         await addBlock({ type: "email", value: item.email });
         showToast({ kind: "success", message: `Blocked ${item.email}` });
-        openNeighbour([item]);
-        list.refresh();
-      } catch {
-        showToast({
-          kind: "error",
-          message: "Couldn't block",
-          description: "This address may be one of your own.",
-        });
+      } catch (err) {
+        if (!isUnfinishedBlock(err)) {
+          showToast({
+            kind: "error",
+            message: "Couldn't block",
+            description: serverErrorMessage(err) ?? "Try again.",
+          });
+          return;
+        }
+        showUnfinishedBlock([item.email]);
       }
+      openNeighbour([item]);
+      list.refresh();
     },
     /** Mark every unread row in a folder read on the server (default: this view). */
     markAllRead: async (target?: FolderTarget) => {
@@ -858,7 +929,8 @@ export function useOutlookMail() {
           pending.catch(() => null),
         );
         pushUndo(entry);
-        list.patchLocal(rows, {}, serverFolder === "inbox");
+        if (serverFolder === "inbox") armClickGuard(rows);
+        list.patchLocal(rows, {}, serverFolder === "inbox" && pending);
         try {
           await pending;
         } catch (e) {
@@ -901,8 +973,7 @@ export function useOutlookMail() {
 
   const goFolder = useCallback(
     (t: FolderTarget) => {
-      o.closeCompose();
-      navigate(folderHref(t));
+      o.leaveCompose(() => navigate(folderHref(t)));
     },
     [navigate, o],
   );
@@ -919,9 +990,9 @@ export function useOutlookMail() {
         p.delete("q");
         p.delete("scope");
       }
-      navigate(`/?${p.toString()}`);
+      o.leaveCompose(() => navigate(`/?${p.toString()}`));
     },
-    [params, navigate],
+    [params, navigate, o],
   );
 
   const identities = new Map(
@@ -968,7 +1039,13 @@ export function useOutlookMail() {
     otherNewCount,
     tabCounts: tc,
     list,
+    unsent,
+    openUnsent,
+    /** Drafts says that it is empty only when no unsent message shows. */
+    hideEmpty: showUnsent && !unsent.empty,
+    onRowsClickCapture: clickGuard.onClickCapture,
     canDeleteForever,
+    canBlock,
     allItems: list.items,
     filtered,
     visible,

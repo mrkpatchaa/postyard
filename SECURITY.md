@@ -29,4 +29,4 @@ Out of scope:
 
 ## Supported Versions
 
-Postyard is distributed as source. Security fixes land on `main`. Deployers are responsible for pulling updates and redeploying their own instance.
+Postyard is distributed as the npm package [`postyard`](https://www.npmjs.com/package/postyard) and as source. Security fixes land on `main` and go out with the next release. Deployers are responsible for updating their own instance: `npx postyard@latest upgrade` for an install made with `npx postyard install`, or pull and redeploy for a clone or a fork ([Updating](docs/updating.md)).

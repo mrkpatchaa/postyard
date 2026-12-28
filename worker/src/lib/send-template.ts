@@ -12,6 +12,7 @@ import { assertInboxAllowed, type AllowedInboxes } from "./inbox-permissions";
 import { renderTemplate, type TemplateVariables } from "./interpolate";
 import { deliveredMessageId, generateMessageId } from "./message-id";
 import { sendViaOutbox, type OutboxOutcome } from "./outbox";
+import { canUseTemplate } from "./template-access";
 
 export type SendTemplateParams = {
   db: DrizzleD1Database<any>;
@@ -75,7 +76,8 @@ export async function sendTemplate(
     .where(eq(emailTemplates.slug, slug))
     .limit(1);
 
-  if (rows.length === 0) {
+  // A template of another inbox answers as one that does not exist.
+  if (rows.length === 0 || !canUseTemplate(allowed, rows[0])) {
     return {
       ok: false,
       code: "TEMPLATE_NOT_FOUND",

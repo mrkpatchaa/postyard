@@ -27,10 +27,19 @@ Users with the \`member\` role only see data and may only send from inboxes
 assigned to them. \`admin\` users have full access. Sending from or accessing
 an unassigned inbox returns \`403\`.
 
+## Request limits
+
+Calls with an API key, connections to the mail agent (\`/agents/mail-agent/*\`)
+included, are limited per user (1,200 a minute unless the instance sets another
+limit), and \`/api/setup\` and \`/api/invites/*\` together to 30 a
+minute per client address. Past the limit any of these routes answers \`429\`
+with a \`Retry-After\` header (seconds) and
+\`{ "error": "Too many requests. Try again in N seconds.", "code": "RATE_LIMITED" }\`.
+
 ## Public routes (no auth)
 
 \`/api/setup/*\`, \`/api/invites/*\`, \`/api/unsubscribe/*\`, \`/unsubscribe/*\`,
-\`/api/health\`, \`/api/config\`, and \`/doc\` / \`/swagger-ui\`.
+\`/api/health\`, \`/api/config\`, and \`/doc\`.
 
 ## Admin-only routes
 

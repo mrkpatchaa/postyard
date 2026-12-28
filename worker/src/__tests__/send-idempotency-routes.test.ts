@@ -3,6 +3,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";
 import { sql } from "drizzle-orm";
 import { auditEvents } from "../db/audit-events.schema";
+import { drafts } from "../db/drafts.schema";
 import { sentEmails } from "../db/sent-emails.schema";
 import {
   applyMigrations,
@@ -81,6 +82,59 @@ describe("idempotency keys on the send routes", () => {
 
     // One message, and one audit row: the replay sent nothing.
     expect(await counts()).toEqual({ sent: 1, audited: 1 });
+  });
+
+  describe("with the draft it was written in", () => {
+    const save = async (body: Record<string, unknown>) => {
+      const res = await authFetch("/api/drafts", {
+        apiKey,
+        method: "PUT",
+        body: JSON.stringify({ contextKey: "compose", ...body }),
+      });
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const named = async (bodyText = "hi") => {
+      const { version } = (await save({ bodyText })).body.draft;
+      return { contextKey: "compose", version };
+    };
+    const texts = async () =>
+      (await getDb().select().from(drafts)).map((row) => row.bodyText);
+
+    it.each([
+      ["with a key", { "Idempotency-Key": KEY }],
+      ["without one", {}],
+    ])("deletes that draft once accepted, %s", async (_, headers) => {
+      const draft = await named();
+      expect((await send(compose({ draft }), headers)).status).toBe(201);
+      expect(await texts()).toEqual([]);
+    });
+
+    it("leaves any other version, and the draft of a refused message", async () => {
+      const draft = await named();
+      expect((await send(compose({ draft, to: "x" }))).status).toBe(400);
+      expect(await texts()).toEqual(["hi"]);
+      await save({ bodyText: "newer" });
+      expect((await send(compose({ draft }))).status).toBe(201);
+      expect(await texts()).toEqual(["newer"]);
+    });
+
+    it("is the same message with or without its draft", async () => {
+      const key = { "Idempotency-Key": KEY };
+      await send(compose({ draft: await named() }), key);
+      const retry = await send(compose(), key);
+      expect(retry.headers.get("Idempotency-Replayed")).toBe("true");
+    });
+
+    it("saves the text of an accepted message no more", async () => {
+      const text = { bodyText: "hi", replaces: null, sentWith: KEY };
+      expect((await save(text)).status).toBe(200);
+      await getDb().delete(drafts);
+      await send(compose(), { "Idempotency-Key": KEY });
+      const refused = await save(text);
+      expect(refused.status).toBe(409);
+      expect(refused.body.code).toBe("MESSAGE_SENT");
+      expect(await texts()).toEqual([]);
+    });
   });
 
   it("takes the key from the payload, and the header over the payload", async () => {

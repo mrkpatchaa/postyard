@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Download, Upload, UserPlus, X } from "lucide-react";
 import {
   addListMember,
+  ApiError,
   cancelImportJob,
   fetchImportJob,
   fetchListMembers,
@@ -12,10 +13,13 @@ import {
   type ListMember,
   type MemberStatus,
 } from "@/lib/api";
+import { serverErrorMessage } from "@/lib/error-message";
+import { Button } from "@/components/ui/button";
 
+/** The kind of `pt-chip` for each status. */
 const STATUS_STYLE: Record<MemberStatus, string> = {
-  subscribed: "bg-emerald-500/10 text-emerald-700",
-  unsubscribed: "bg-bg-muted text-text-tertiary",
+  subscribed: "ok",
+  unsubscribed: "",
 };
 
 /** Reasons the provider's delivery events give (docs/suppressions.md). */
@@ -32,6 +36,15 @@ const FILTERS: Array<{ label: string; value: MemberStatus | "all" }> = [
 
 function formatDate(ts: number | null): string {
   return ts ? new Date(ts * 1000).toLocaleDateString() : "—";
+}
+
+/**
+ * The server's own reason, or null when it gave none. An error that is not an
+ * `ApiError` never came from the server: its text is the browser's, such as
+ * "Failed to fetch".
+ */
+function reasonFrom(err: unknown): string | null {
+  return err instanceof ApiError ? serverErrorMessage(err) : null;
 }
 
 export default function ListMembersTable({ listId }: { listId: string }) {
@@ -94,8 +107,8 @@ export default function ListMembersTable({ listId }: { listId: string }) {
       setNewEmail("");
       setAdding(false);
       void load(true);
-    } catch {
-      setError("Could not add that address.");
+    } catch (err) {
+      setError(reasonFrom(err) ?? "Could not add that address.");
     }
   }
 
@@ -107,8 +120,13 @@ export default function ListMembersTable({ listId }: { listId: string }) {
     ) {
       return;
     }
-    await unsubscribeListMember(listId, member.id);
-    void load(true);
+    setError(null);
+    try {
+      await unsubscribeListMember(listId, member.id);
+      void load(true);
+    } catch (err) {
+      setError(reasonFrom(err) ?? "Could not unsubscribe that address.");
+    }
   }
 
   async function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
@@ -124,10 +142,13 @@ export default function ListMembersTable({ listId }: { listId: string }) {
         processedRows: 0,
         importedCount: 0,
         skippedCount: 0,
+        listFullCount: 0,
         errors: [],
       });
-    } catch {
-      setError("Could not start the import. Is the file a CSV?");
+    } catch (err) {
+      setError(
+        reasonFrom(err) ?? "Could not start the import. Is the file a CSV?",
+      );
     } finally {
       if (fileInput.current) fileInput.current.value = "";
     }
@@ -140,6 +161,7 @@ export default function ListMembersTable({ listId }: { listId: string }) {
           {FILTERS.map((f) => (
             <button
               key={f.value}
+              aria-pressed={filter === f.value}
               onClick={() => setFilter(f.value)}
               className={`rounded-[6px] px-2.5 py-1.5 text-xs font-medium transition-colors ${
                 filter === f.value
@@ -197,12 +219,9 @@ export default function ListMembersTable({ listId }: { listId: string }) {
             placeholder="subscriber@example.com"
             className="flex-1 rounded-[6px] border border-border bg-card px-3 py-2 text-sm"
           />
-          <button
-            type="submit"
-            className="rounded-[6px] bg-text-primary px-3 py-2 text-xs font-medium text-background"
-          >
+          <Button type="submit" size="sm">
             Add
-          </button>
+          </Button>
         </form>
       )}
 
@@ -240,10 +259,18 @@ export default function ListMembersTable({ listId }: { listId: string }) {
               {job.errors.length > 0 && ` — ${job.errors.length} errors`}
             </p>
           )}
+          {job.status !== "running" && job.listFullCount > 0 && (
+            <p className="mt-1 text-destructive">
+              {job.listFullCount === 1
+                ? "1 row was left out"
+                : `${job.listFullCount} rows were left out`}
+              : the list is full (10,000 members).
+            </p>
+          )}
         </div>
       )}
 
-      {error && <p className="mb-3 text-xs text-red-600">{error}</p>}
+      {error && <p className="mb-3 text-xs text-destructive">{error}</p>}
 
       {loading && members.length === 0 ? (
         <p className="text-sm font-light text-text-tertiary">Loading…</p>
@@ -252,22 +279,26 @@ export default function ListMembersTable({ listId }: { listId: string }) {
           <p className="text-sm text-text-tertiary">No members here yet.</p>
         </div>
       ) : (
-        <div className="overflow-hidden rounded-[8px] bg-card ring-1 ring-border">
-          <table className="w-full text-sm">
+        <div className="overflow-x-auto rounded-[8px] bg-card ring-1 ring-border">
+          <table className="w-full min-w-[640px] text-sm">
             <thead className="bg-bg-muted/50 text-left text-[11px] uppercase tracking-wide text-text-tertiary">
               <tr>
                 <th className="px-4 py-2 font-medium">Email</th>
                 <th className="px-4 py-2 font-medium">Status</th>
                 <th className="px-4 py-2 font-medium">Consent</th>
                 <th className="px-4 py-2 font-medium">Since</th>
-                <th className="px-4 py-2" />
+                {/* The thead's tint over the card's colour, opaque so that the
+                    columns scrolling under it do not show through. */}
+                <th className="sticky right-0 bg-card bg-linear-to-r from-bg-muted/50 to-bg-muted/50 px-4 py-2" />
               </tr>
             </thead>
             <tbody className="divide-y divide-border/60">
               {members.map((m) => (
                 <tr key={m.id} data-testid="member-row">
                   <td className="px-4 py-2.5">
-                    <span className="text-text-primary">{m.email}</span>
+                    <span className="wrap-anywhere text-text-primary">
+                      {m.email}
+                    </span>
                     {m.name && (
                       <span className="ml-2 text-xs text-text-tertiary">
                         {m.name}
@@ -275,9 +306,7 @@ export default function ListMembersTable({ listId }: { listId: string }) {
                     )}
                   </td>
                   <td className="px-4 py-2.5">
-                    <span
-                      className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-medium ${STATUS_STYLE[m.status]}`}
-                    >
+                    <span className={`pt-chip ${STATUS_STYLE[m.status]}`}>
                       {m.status}
                     </span>
                     {m.status === "unsubscribed" &&
@@ -295,7 +324,7 @@ export default function ListMembersTable({ listId }: { listId: string }) {
                   <td className="px-4 py-2.5 text-xs text-text-tertiary">
                     {formatDate(m.subscribedAt ?? m.createdAt)}
                   </td>
-                  <td className="px-4 py-2.5 text-right">
+                  <td className="sticky right-0 bg-card px-4 py-2.5 text-right">
                     {m.status !== "unsubscribed" && (
                       <button
                         onClick={() => handleRemove(m)}

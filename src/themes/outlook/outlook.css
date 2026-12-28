@@ -391,6 +391,45 @@
   outline: 2px solid var(--chrome-fg);
   outline-offset: -2px;
 }
+@media (pointer: coarse) {
+  .ol-suite-btn,
+  .ol-icon-btn-sm,
+  .ol-m-header .ol-icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+  /* The list is narrow on a tablet: its buttons take a line of their own, and
+     a row's actions scroll instead of covering its checkbox. */
+  .ol-list-head {
+    flex-wrap: wrap;
+    height: auto !important;
+    gap: 0 8px;
+  }
+  .ol-row-hover {
+    top: 0 !important;
+    right: 0 !important;
+    max-width: calc(100% - 72px);
+    padding: 0 !important;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .ol-row-hover > * {
+    flex: none;
+  }
+  .ol-pivot {
+    height: 44px !important;
+  }
+  /* Next to a narrow address, a message's actions take the line below. */
+  .ol-conv:not(.ol-conv-mobile) .ol-msg-head {
+    flex-wrap: wrap;
+  }
+  .ol-msg-head > .flex-1 {
+    flex-basis: 200px;
+  }
+  .ol-msg-head > :last-child {
+    margin-left: auto;
+  }
+}
 .ol-waffle {
   width: 48px;
   height: 48px;
@@ -1269,7 +1308,7 @@
   line-height: 28px;
   font-weight: 600;
   color: var(--sm-ink);
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .ol-cat {
   display: inline-flex;
@@ -1363,39 +1402,12 @@
   margin-left: 0;
   margin-top: 12px;
 }
+/* The text of a message: its elements are in src/styles/mail-html.css. */
 .ol-mail-html {
   font-size: 14px;
   line-height: 1.5;
   color: var(--sm-ink);
   word-break: break-word;
-}
-.ol-mail-html p {
-  margin: 0 0 0.75em;
-}
-.ol-mail-html a {
-  color: var(--sm-accent);
-  text-decoration: underline;
-}
-.ol-mail-html img {
-  max-width: 100%;
-  height: auto;
-}
-.ol-mail-html blockquote {
-  margin: 0.5em 0;
-  padding-left: 12px;
-  border-left: 2px solid var(--sm-line-2);
-  color: var(--sm-muted);
-}
-.ol-mail-html ul {
-  list-style: disc;
-  padding-left: 1.5em;
-}
-.ol-mail-html ol {
-  list-style: decimal;
-  padding-left: 1.5em;
-}
-.ol-mail-html table {
-  max-width: 100%;
 }
 .ol-attach-row {
   display: flex;
@@ -2185,6 +2197,15 @@ button.ol-row-chev:hover {
 }
 .ol-row-selected .ol-row-hover,
 .ol-row:focus-visible .ol-row-hover {
+  display: flex;
+}
+/* The row of the Tab stop keeps its buttons, see-through, so that the focus
+   can go from the row to them: they show once one has it. */
+.ol-row-cursor:not(:hover, :focus-visible) .ol-row-hover:not(:focus-within) {
+  opacity: 0;
+  pointer-events: none;
+}
+.ol-row-cursor .ol-row-hover {
   display: flex;
 }
 .ol-row-selected .ol-row-icons,

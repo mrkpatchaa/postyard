@@ -1,5 +1,11 @@
 import type { BlockDocument } from "@worker/lib/blocks/schema";
 import { statusFallbackMessage } from "@/lib/error-message";
+import {
+  SIGN_IN_OVER_EVENT,
+  asPageUser,
+  isOtherSignIn,
+  namesPageUser,
+} from "@/lib/page-user";
 
 export interface Person {
   id: string;
@@ -35,6 +41,8 @@ export interface GroupedPerson {
   /** Unix seconds; set only while the row is in Trash (shared per inbox). */
   trashedAt: number | null;
   hasSent: boolean;
+  /** Received mail not in Trash (see canArchiveRow); absent: unknown. */
+  hasReceived?: boolean;
   latestSubject: string | null;
   snippet: string | null;
   /** Gmail-style tab: bulk mail = promotions, social networks, automated = updates. */
@@ -75,6 +83,8 @@ export interface GroupedConversation {
   /** Unix seconds; set only while the row is in Trash (shared per inbox). */
   trashedAt: number | null;
   hasSent: boolean;
+  /** Received mail not in Trash (see canArchiveRow); absent: unknown. */
+  hasReceived?: boolean;
   latestSubject: string | null;
   snippet: string | null;
   /** Gmail-style tab: bulk mail = promotions, social networks, automated = updates. */
@@ -170,6 +180,8 @@ export interface InboxMeta {
 export interface PersonEmailsResponse {
   emails: Email[];
   inboxes: InboxMeta[];
+  /** Pass it as `cursor` for the next older page; null on the last one. */
+  nextCursor: string | null;
 }
 
 export interface Attachment {
@@ -231,14 +243,17 @@ async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
     } catch {
       // Keep the status fallback when the server did not return JSON.
     }
-    throw new ApiError(message, res.status, code);
+    const error = new ApiError(message, res.status, code);
+    if (namesPageUser(options) && isOtherSignIn(error))
+      window.dispatchEvent(new Event(SIGN_IN_OVER_EVENT));
+    throw error;
   }
   return res.json();
 }
 
 /** The header that makes a retry of the same send return the first answer. */
-function idempotencyHeaders(key: string | undefined): HeadersInit | undefined {
-  return key ? { "Idempotency-Key": key } : undefined;
+function idempotencyHeaders(key: string | undefined): Record<string, string> {
+  return key ? { "Idempotency-Key": key } : {};
 }
 
 export interface AgentStatus {
@@ -587,6 +602,7 @@ function groupedQueryString(params: GroupedQuery): URLSearchParams {
   if (params.folder && params.folder !== "all") qs.set("folder", params.folder);
   if (params.hasAttachment) qs.set("hasAttachment", "1");
   if (params.from) qs.set("from", params.from);
+  if (params.personId) qs.set("personId", params.personId);
   if (params.category) qs.set("category", params.category);
   if (params.starred) qs.set("starred", "1");
   if (params.pinned) qs.set("pinned", "1");
@@ -617,6 +633,7 @@ export async function fetchGroupedIds(
     id: string;
     unread: boolean;
     pinned: boolean;
+    hasReceived?: boolean;
   }>;
   total: number;
   truncated: boolean;
@@ -649,6 +666,8 @@ export async function fetchGroupedPeople(params?: {
   hasAttachment?: boolean;
   /** Sender name or address contains this. */
   from?: string;
+  /** Only this person's own row. */
+  personId?: string;
   category?: MailCategory;
   starred?: boolean;
   pinned?: boolean;
@@ -698,6 +717,10 @@ export async function fetchPersonEmails(
     page?: number;
     limit?: number;
     allAddresses?: boolean;
+    /** The `nextCursor` of the page before. */
+    cursor?: string;
+    /** The person's trashed messages, in place of the others. */
+    trashed?: boolean;
   },
 ): Promise<PersonEmailsResponse> {
   const qs = new URLSearchParams();
@@ -706,6 +729,8 @@ export async function fetchPersonEmails(
   if (params?.page) qs.set("page", params.page.toString());
   if (params?.limit) qs.set("limit", params.limit.toString());
   if (params?.allAddresses) qs.set("allAddresses", "true");
+  if (params?.cursor) qs.set("cursor", params.cursor);
+  if (params?.trashed) qs.set("folder", "trash");
   return apiFetch(`/api/emails/by-person/${personId}?${qs}`);
 }
 
@@ -1097,15 +1122,17 @@ export async function deletePerson(id: string): Promise<{ success: boolean }> {
 }
 
 /** Mark all unread emails for the given people as read.
- *  Optional `recipient` narrows the scope to a single inbox. */
+ *  Optional `recipient` narrows the scope to a single inbox, `emailIds`
+ *  (at most 500) to these messages. */
 export async function markPeopleRead(
   personIds: string[],
   recipient?: string,
+  emailIds?: string[],
 ): Promise<{ success: boolean; affected: number }> {
   return apiFetch(`/api/people/mark-read`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ personIds, recipient }),
+    body: JSON.stringify({ personIds, recipient, emailIds }),
   });
 }
 
@@ -1135,6 +1162,7 @@ export async function sendEmail(data: {
   files?: AttachedFile[];
   /** The same on every attempt of one message (see `sendKeyFor`). */
   idempotencyKey?: string;
+  draft?: SentDraft;
 }): Promise<{ id: string; attachmentIds: string[]; status: string }> {
   const { files = [], idempotencyKey, ...payload } = data;
   const fd = new FormData();
@@ -1145,7 +1173,7 @@ export async function sendEmail(data: {
   for (const af of files) fd.append("files", af.file, af.file.name);
   return apiFetch("/api/send", {
     method: "POST",
-    headers: idempotencyHeaders(idempotencyKey),
+    headers: { ...idempotencyHeaders(idempotencyKey), ...asPageUser() },
     body: fd, // do not set Content-Type; the browser sets the multipart boundary
   });
 }
@@ -1174,6 +1202,7 @@ export async function replyToEmail(
     case?: { status: "open" | "waiting" | "done"; revision?: number };
     /** The same on every attempt of one reply (see `sendKeyFor`). */
     idempotencyKey?: string;
+    draft?: SentDraft;
   },
 ): Promise<{
   id: string;
@@ -1191,7 +1220,7 @@ export async function replyToEmail(
   for (const af of files) fd.append("files", af.file, af.file.name);
   return apiFetch(`/api/send/reply/${emailId}`, {
     method: "POST",
-    headers: idempotencyHeaders(idempotencyKey),
+    headers: { ...idempotencyHeaders(idempotencyKey), ...asPageUser() },
     body: fd,
   });
 }
@@ -1213,6 +1242,8 @@ export interface EmailTemplate {
   bodyHtml: string;
   format: "html" | "block";
   bodyJson: BlockDocument | null;
+  /** Its inbox; null when every inbox shares it. */
+  fromAddress: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -1232,6 +1263,8 @@ export async function createTemplate(data: {
   format?: "html" | "block";
   bodyHtml?: string;
   bodyJson?: BlockDocument;
+  /** Its inbox; null to share it with every inbox (admins only). */
+  fromAddress?: string | null;
 }): Promise<EmailTemplate> {
   return apiFetch("/api/email-templates", {
     method: "POST",
@@ -1248,6 +1281,7 @@ export async function updateTemplate(
     format?: "html" | "block";
     bodyHtml?: string;
     bodyJson?: BlockDocument;
+    fromAddress?: string | null;
   },
 ): Promise<EmailTemplate> {
   return apiFetch(`/api/email-templates/${slug}`, {
@@ -1332,7 +1366,12 @@ export interface Draft {
   bodyText: string | null;
   replyToEmailId: string | null;
   updatedAt: number;
+  /** What a send names as its draft. */
+  version?: string;
 }
+
+/** The draft a message was written in: the server deletes it on acceptance. */
+export type SentDraft = { contextKey: string; version: string };
 
 export interface DraftListItem {
   id: string;
@@ -1353,6 +1392,16 @@ export interface DraftInput {
   bodyHtml?: string;
   bodyText?: string;
   replyToEmailId?: string | null;
+  /**
+   * The draft this one replaces, null for none. When another text is there the
+   * save is refused with `DRAFT_CHANGED`. Unset: whatever is there.
+   */
+  replaces?: Draft | null;
+  /**
+   * The key that this very text was sent with. The save is refused with
+   * `MESSAGE_SENT` when that message was accepted, or is being sent.
+   */
+  sentWith?: string;
 }
 
 export async function fetchDraftList(params?: {
@@ -1368,12 +1417,15 @@ export async function fetchDraftList(params?: {
   if (params?.limit !== undefined) qs.set("limit", String(params.limit));
   if (params?.offset !== undefined) qs.set("offset", String(params.offset));
   const query = qs.toString();
-  return apiFetch(`/api/drafts/list${query ? `?${query}` : ""}`);
+  return apiFetch(`/api/drafts/list${query ? `?${query}` : ""}`, {
+    headers: asPageUser(),
+  });
 }
 
 export async function fetchDraft(contextKey: string): Promise<Draft | null> {
   const res = await apiFetch<{ draft: Draft | null }>(
     `/api/drafts?contextKey=${encodeURIComponent(contextKey)}`,
+    { headers: asPageUser() },
   );
   return res.draft;
 }
@@ -1381,16 +1433,36 @@ export async function fetchDraft(contextKey: string): Promise<Draft | null> {
 export async function saveDraft(data: DraftInput): Promise<Draft> {
   const res = await apiFetch<{ draft: Draft }>("/api/drafts", {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...asPageUser() },
     body: JSON.stringify(data),
   });
   return res.draft;
 }
 
-export async function deleteDraft(contextKey: string): Promise<void> {
+/**
+ * With `onlyIf`, only while the draft still is that version. False when it was
+ * not, and is still there.
+ */
+export async function deleteDraft(
+  contextKey: string,
+  onlyIf?: Draft,
+): Promise<boolean> {
+  if (onlyIf) {
+    const { deleted } = await apiFetch<{ deleted: boolean }>(
+      "/api/drafts/delete-version",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...asPageUser() },
+        body: JSON.stringify({ ...onlyIf, contextKey }),
+      },
+    );
+    return deleted;
+  }
   await apiFetch(`/api/drafts?contextKey=${encodeURIComponent(contextKey)}`, {
     method: "DELETE",
+    headers: asPageUser(),
   });
+  return true;
 }
 
 /** A draft written in a mail client, as the web shows it (read-only). */
@@ -1412,6 +1484,7 @@ export async function fetchJmapDraftPreview(
 ): Promise<JmapDraftPreview> {
   const res = await apiFetch<{ draft: JmapDraftPreview }>(
     `/api/drafts/jmap-preview?contextKey=${encodeURIComponent(contextKey)}`,
+    { headers: asPageUser() },
   );
   return res.draft;
 }
@@ -1432,7 +1505,7 @@ export async function publishDraft(
 ): Promise<{ status: PublishDraftStatus; reason?: string }> {
   return apiFetch("/api/drafts/publish", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...asPageUser() },
     body: JSON.stringify({ contextKey }),
   });
 }
@@ -1683,6 +1756,7 @@ export interface EnrollmentWithDetails extends SequenceEnrollment {
   personName: string | null;
   totalSteps: number;
   sentSteps: number;
+  unconfirmedSteps: number;
 }
 
 export interface PersonEnrollmentInfo {
@@ -2364,6 +2438,7 @@ export async function removeBlock(id: string): Promise<{ deleted: true }> {
 
 export async function purgeBlockedMail(): Promise<{
   emailsDeleted: number;
+  sentDeleted: number;
   peopleDeleted: number;
 }> {
   return apiFetch("/api/blocklist/mail", { method: "DELETE" });
@@ -2525,6 +2600,8 @@ export interface SubscriberList {
   archivedAt: number | null;
   createdAt: number;
   updatedAt: number;
+  /** Only when one list is read (`fetchList`). */
+  memberCounts?: { subscribed: number; unsubscribed: number };
 }
 
 export type MemberStatus = "subscribed" | "unsubscribed";
@@ -2553,6 +2630,8 @@ export interface ImportJob {
   processedRows: number;
   importedCount: number;
   skippedCount: number;
+  /** Rows left out because the list is full; also in `skippedCount`. */
+  listFullCount: number;
   errors: Array<{ row: number; reason: string }>;
 }
 
@@ -2602,7 +2681,11 @@ export interface CampaignStats {
   complaints: number;
 }
 
-export type CampaignDetail = Campaign & { stats: CampaignStats };
+export type CampaignDetail = Campaign & {
+  stats: CampaignStats;
+  /** Whether the server would delete it now. */
+  canDelete: boolean;
+};
 
 export interface CampaignTimeseriesPoint {
   hour: number;
@@ -2618,9 +2701,15 @@ export interface CampaignLinkStat {
 
 export async function fetchLists(params?: {
   includeArchived?: boolean;
+  cursor?: string | null;
+  limit?: number;
 }): Promise<{ items: SubscriberList[]; nextCursor: string | null }> {
-  const qs = params?.includeArchived ? "?includeArchived=true" : "";
-  return apiFetch(`/api/lists${qs}`);
+  const qs = new URLSearchParams();
+  if (params?.includeArchived) qs.set("includeArchived", "true");
+  if (params?.cursor) qs.set("cursor", params.cursor);
+  if (params?.limit) qs.set("limit", String(params.limit));
+  const query = qs.toString();
+  return apiFetch(`/api/lists${query ? `?${query}` : ""}`);
 }
 
 export async function fetchList(id: string): Promise<SubscriberList> {
@@ -2655,8 +2744,10 @@ export async function updateList(
 }
 
 /** Archives instead of deleting once the list has campaign history. */
-export async function deleteList(id: string): Promise<void> {
-  await apiFetch(`/api/lists/${id}`, { method: "DELETE" });
+export async function deleteList(
+  id: string,
+): Promise<{ outcome: "deleted" | "archived" }> {
+  return apiFetch(`/api/lists/${id}`, { method: "DELETE" });
 }
 
 export async function fetchListMembers(
@@ -2697,15 +2788,11 @@ export async function startListImport(
   id: string,
   file: File,
 ): Promise<{ jobId: string }> {
-  const form = new FormData();
-  form.append("file", file);
-  const res = await fetch(`/api/lists/${id}/members/import`, {
+  return apiFetch(`/api/lists/${id}/members/import`, {
     method: "POST",
-    credentials: "include",
-    body: form,
+    headers: { "Content-Type": "text/csv" },
+    body: file,
   });
-  if (!res.ok) throw new Error(`API error: ${res.status}`);
-  return res.json();
 }
 
 export async function fetchImportJob(
@@ -2724,11 +2811,13 @@ export async function cancelImportJob(
   });
 }
 
-export async function fetchCampaigns(): Promise<{
-  items: Campaign[];
-  nextCursor: string | null;
-}> {
-  return apiFetch("/api/campaigns");
+export async function fetchCampaigns(params?: {
+  cursor?: string | null;
+}): Promise<{ items: Campaign[]; nextCursor: string | null }> {
+  const qs = params?.cursor
+    ? `?cursor=${encodeURIComponent(params.cursor)}`
+    : "";
+  return apiFetch(`/api/campaigns${qs}`);
 }
 
 export async function fetchCampaign(id: string): Promise<CampaignDetail> {
@@ -2798,9 +2887,9 @@ export const scheduleCampaign = (id: string, scheduledAt: number) =>
 export const cancelCampaign = (id: string) =>
   campaignAction<{ status: string }>(id, "cancel");
 export const retryCampaign = (id: string) =>
-  campaignAction<{ requeued: number }>(id, "retry");
-export const testSendCampaign = (id: string) =>
-  campaignAction<{ sent: boolean }>(id, "test-send");
+  campaignAction<{ requeued: number; message: string }>(id, "retry");
+export const testSendCampaign = (id: string, to: string) =>
+  campaignAction<{ sent: boolean }>(id, "test-send", { to });
 
 export async function fetchCampaignPreview(
   id: string,

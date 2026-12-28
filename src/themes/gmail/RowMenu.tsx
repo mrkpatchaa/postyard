@@ -23,6 +23,8 @@ import type { ReactNode } from "react";
 import type { GroupedItem } from "@/lib/api";
 import { snoozePresets } from "@/hooks/useMailList";
 import { itemTitle } from "@/hooks/useMailList";
+import { canArchiveRow } from "@/lib/archive-rows";
+import { useKeyHint } from "@/lib/default-layout-settings";
 import { canMoveToTab, inInboxView, type RowActions } from "./actions";
 import { CATEGORIES, CATEGORY_LABELS } from "./lib";
 
@@ -44,15 +46,17 @@ function Item({
   children: ReactNode;
   onSelect: () => void;
   disabled?: boolean;
+  /** The key that does the same. */
   hint?: string;
 }) {
+  const key = useKeyHint()(hint);
   return (
     <Menu.Item className="gm-menu-item" onSelect={onSelect} disabled={disabled}>
       {icon}
       <span className="flex-1">{children}</span>
-      {hint && (
+      {key && (
         <kbd aria-hidden className="text-xs text-text-tertiary">
-          {hint}
+          {key}
         </kbd>
       )}
     </Menu.Item>
@@ -116,6 +120,7 @@ export function RowMenu({
   // In Trash, Delete means delete forever: admins only.
   const showDelete = !anyTrashed || act.canDeleteForever;
   const canMoveTab = canMoveToTab(items);
+  const canArchive = items.some(canArchiveRow);
   const run = (fn: () => void) => () => {
     onClose();
     fn();
@@ -193,7 +198,7 @@ export function RowMenu({
             >
               Move to inbox
             </Item>
-          ) : (
+          ) : !canArchive ? null : (
             <Item
               icon={<Archive size={18} />}
               onSelect={run(() => act.archive(items))}
@@ -229,32 +234,34 @@ export function RowMenu({
               Mark as unread
             </Item>
           )}
-          <Sub icon={<Clock size={18} />} label="Snooze">
-            {snoozePresets().map((p) => (
+          {canArchive && (
+            <Sub icon={<Clock size={18} />} label="Snooze">
+              {snoozePresets().map((p) => (
+                <Menu.Item
+                  key={p.id}
+                  className="gm-menu-item"
+                  onSelect={run(() => act.snooze(items, p.until))}
+                >
+                  <span className="flex-1">{p.label}</span>
+                  <span className="text-xs text-text-secondary">
+                    {new Date(p.until * 1000).toLocaleString(undefined, {
+                      weekday: "short",
+                      hour: "numeric",
+                      minute: "2-digit",
+                    })}
+                  </span>
+                </Menu.Item>
+              ))}
+              <Menu.Separator className="gm-menu-sep" />
               <Menu.Item
-                key={p.id}
                 className="gm-menu-item"
-                onSelect={run(() => act.snooze(items, p.until))}
+                onSelect={run(() => act.pickSnooze(items))}
               >
-                <span className="flex-1">{p.label}</span>
-                <span className="text-xs text-text-secondary">
-                  {new Date(p.until * 1000).toLocaleString(undefined, {
-                    weekday: "short",
-                    hour: "numeric",
-                    minute: "2-digit",
-                  })}
-                </span>
+                <CalendarClock size={18} />
+                <span>Pick date & time</span>
               </Menu.Item>
-            ))}
-            <Menu.Separator className="gm-menu-sep" />
-            <Menu.Item
-              className="gm-menu-item"
-              onSelect={run(() => act.pickSnooze(items))}
-            >
-              <CalendarClock size={18} />
-              <span>Pick date & time</span>
-            </Menu.Item>
-          </Sub>
+            </Sub>
+          )}
           {sep}
           <Item
             icon={
@@ -281,18 +288,22 @@ export function RowMenu({
             >
               <InboxIcon size={18} /> Inbox
             </Menu.Item>
-            <Menu.Item
-              className="gm-menu-item"
-              onSelect={run(() => act.archive(items))}
-            >
-              <Archive size={18} /> Archive
-            </Menu.Item>
-            <Menu.Item
-              className="gm-menu-item"
-              onSelect={run(() => act.pickSnooze(items))}
-            >
-              <Clock size={18} /> Snoozed…
-            </Menu.Item>
+            {canArchive && (
+              <>
+                <Menu.Item
+                  className="gm-menu-item"
+                  onSelect={run(() => act.archive(items))}
+                >
+                  <Archive size={18} /> Archive
+                </Menu.Item>
+                <Menu.Item
+                  className="gm-menu-item"
+                  onSelect={run(() => act.pickSnooze(items))}
+                >
+                  <Clock size={18} /> Snoozed…
+                </Menu.Item>
+              </>
+            )}
             <Menu.Item
               className="gm-menu-item"
               onSelect={run(() => act.star(items, true))}

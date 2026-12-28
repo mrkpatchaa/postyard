@@ -10,6 +10,7 @@ import {
 } from "@/lib/api";
 import { formatBytes } from "@/lib/format-bytes";
 import { onImportDone } from "@/lib/export-events";
+import { Button } from "@/components/ui/button";
 
 /** How often the list refreshes while an import runs. */
 const POLL_MS = 3_000;
@@ -269,21 +270,21 @@ export default function DataImports({ inboxes }: { inboxes: string[] }) {
       </label>
 
       <div className="mt-4 flex items-center gap-3">
-        <button
+        <Button
           type="button"
           onClick={onImport}
           disabled={busy || !file || !inbox}
-          className="rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background hover:bg-text-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
+          size="sm"
         >
           {busy ? "Uploading…" : "Import"}
-        </button>
+        </Button>
         {progress !== null && (
           <button
             type="button"
             onClick={() => {
               cancelled.current = true;
             }}
-            className="rounded-[6px] px-2 py-1 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary"
+            className="pointer-coarse:min-h-11 rounded-[6px] px-2 py-1 text-xs text-text-secondary hover:bg-bg-muted hover:text-text-primary"
           >
             Cancel upload
           </button>

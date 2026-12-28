@@ -81,7 +81,7 @@ describe("providers send data-URI images as inline CID parts", () => {
     const sent = binding.send.mock.calls[0][0];
     expect(sent.attachments).toHaveLength(1);
     expect(sent.attachments[0].disposition).toBe("inline");
-    expect(sent.attachments[0].contentId).toMatch(/@saasmail$/);
+    expect(sent.attachments[0].contentId).toMatch(/@postyard$/);
     expect(sent.html).toContain(`src="cid:${sent.attachments[0].contentId}"`);
     expect(JSON.stringify(sent)).not.toContain("data:image/png");
   });
@@ -95,7 +95,7 @@ describe("providers send data-URI images as inline CID parts", () => {
     });
 
     expect(raw).toContain("multipart/related");
-    expect(raw).toMatch(/Content-ID: <[^>]+@saasmail>/);
+    expect(raw).toMatch(/Content-ID: <[^>]+@postyard>/);
     expect(raw).toContain('src="cid:');
     expect(raw).not.toContain("data:image/png");
   });

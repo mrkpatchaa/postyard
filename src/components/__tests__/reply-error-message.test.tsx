@@ -85,10 +85,12 @@ beforeEach(() => {
   mSend.mockReset();
   mFetchEmail.mockReset().mockResolvedValue(original);
   mFetchTemplates.mockReset().mockResolvedValue([]);
-  mFetchPersonEmails.mockReset().mockResolvedValue({ emails: [], inboxes: [] });
+  mFetchPersonEmails
+    .mockReset()
+    .mockResolvedValue({ emails: [], inboxes: [], nextCursor: null });
   mFetchDraft.mockReset().mockResolvedValue(null);
   mSaveDraft.mockReset().mockResolvedValue({} as never);
-  mDeleteDraft.mockReset().mockResolvedValue(undefined);
+  mDeleteDraft.mockReset().mockResolvedValue(true);
 });
 
 function renderComposer() {

@@ -31,6 +31,33 @@ describe("OpenAPI /doc", () => {
     ]);
   });
 
+  it("documents the request limit on every operation that has it", async () => {
+    const res = await exports.default.fetch("http://localhost/doc");
+    const doc = (await res.json()) as {
+      components: { responses: Record<string, unknown> };
+      paths: Record<string, Record<string, { responses: object }>>;
+    };
+    const open = /^\/api\/(auth|unsubscribe|health$|config$)/;
+    const limited: string[] = [];
+    const undocumented: string[] = [];
+    for (const [path, operations] of Object.entries(doc.paths)) {
+      if (!path.startsWith("/api/") || open.test(path)) continue;
+      for (const [method, { responses }] of Object.entries(operations)) {
+        const answer = (responses as Record<string, { $ref?: string }>)["429"];
+        const shown = answer?.$ref
+          ? doc.components.responses[answer.$ref.split("/").pop()!]
+          : answer;
+        (JSON.stringify(shown ?? "").includes("RATE_LIMITED")
+          ? limited
+          : undocumented
+        ).push(`${method} ${path}`);
+      }
+    }
+    expect(undocumented).toEqual([]);
+    expect(limited).toContain("get /api/setup/status");
+    expect(limited).toContain("get /api/people/grouped");
+  });
+
   it("registers the recursive TemplateValue schema as a bounded $ref, not inline recursion", async () => {
     const res = await exports.default.fetch("http://localhost/doc");
     expect(res.status).toBe(200);

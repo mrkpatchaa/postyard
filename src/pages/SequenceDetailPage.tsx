@@ -9,17 +9,22 @@ import {
   Users,
   XCircle,
 } from "lucide-react";
+import { useSession } from "@/lib/auth-client";
 import PageHeader, { PageContainer } from "@/components/PageHeader";
 import { Button } from "@/components/ui/button";
 import { avatarColor } from "@/lib/avatar";
 import { SectionHeader } from "@/components/PageForm";
 import {
+  ApiError,
   fetchSequence,
   fetchSequenceEnrollments,
   cancelEnrollment,
   type Sequence,
   type EnrollmentWithDetails,
 } from "@/lib/api";
+import LoadError from "@/components/LoadError";
+import { failureMessage } from "@/lib/error-message";
+import { showToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
 /** Round delay-hours into a friendlier string for the step timeline. */
@@ -93,27 +98,56 @@ function StatusBadge({ status }: { status: string }) {
 }
 
 export default function SequenceDetailPage() {
+  const { data: session } = useSession();
+  const isAdmin = session?.user?.role === "admin";
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const [sequence, setSequence] = useState<Sequence | null>(null);
   const [enrollments, setEnrollments] = useState<EnrollmentWithDetails[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  // Asking again does not bring back a sequence that does not exist.
+  const [missing, setMissing] = useState(false);
+  // Bumped by "Try again".
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (!id) return;
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
     Promise.all([fetchSequence(id), fetchSequenceEnrollments(id)])
       .then(([seq, enrs]) => {
+        if (cancelled) return;
         setSequence(seq);
         setEnrollments(enrs);
       })
-      .finally(() => setLoading(false));
-  }, [id]);
+      .catch((e) => {
+        if (cancelled) return;
+        setMissing(e instanceof ApiError && e.status === 404);
+        setError(failureMessage(e, "This sequence could not be loaded."));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [id, attempt]);
 
   async function handleCancel(enrollmentId: string) {
     if (!confirm("Cancel this enrollment? Pending steps won't be sent.")) {
       return;
     }
-    await cancelEnrollment(enrollmentId);
+    try {
+      await cancelEnrollment(enrollmentId);
+    } catch (err) {
+      showToast({
+        kind: "error",
+        message: failureMessage(err, "The enrollment could not be cancelled."),
+      });
+      return;
+    }
     setEnrollments((prev) =>
       prev.map((e) =>
         e.id === enrollmentId ? { ...e, status: "cancelled" } : e,
@@ -135,6 +169,27 @@ export default function SequenceDetailPage() {
     }
     return buckets;
   }, [enrollments]);
+
+  if (error) {
+    return (
+      <PageContainer>
+        <Link
+          to="/sequences"
+          className="-mt-1 mb-2 inline-flex items-center gap-1 text-[13px] font-medium text-text-secondary transition-colors hover:text-text-primary"
+        >
+          <ArrowLeft size={14} />
+          Sequences
+        </Link>
+        {missing ? (
+          <p role="alert" className="text-sm text-text-secondary">
+            {error}
+          </p>
+        ) : (
+          <LoadError message={error} onRetry={() => setAttempt((n) => n + 1)} />
+        )}
+      </PageContainer>
+    );
+  }
 
   if (loading || !sequence) {
     return (
@@ -169,14 +224,16 @@ export default function SequenceDetailPage() {
           </>
         }
         action={
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => navigate(`/sequences/${sequence.id}/edit`)}
-          >
-            <Pencil />
-            Edit sequence
-          </Button>
+          isAdmin && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => navigate(`/sequences/${sequence.id}/edit`)}
+            >
+              <Pencil />
+              Edit sequence
+            </Button>
+          )
         }
       />
 
@@ -323,10 +380,19 @@ function EnrollmentGroup({
                 <p className="truncate text-[13px] text-text-secondary">
                   {enr.personEmail} · enrolled {relativeTime(enr.enrolledAt)}
                 </p>
+                {enr.unconfirmedSteps > 0 && (
+                  <p className="text-[13px] text-text-secondary">
+                    Not certain whether {enr.unconfirmedSteps} step
+                    {enr.unconfirmedSteps === 1 ? " was" : "s were"} sent, so
+                    Postyard does not send{" "}
+                    {enr.unconfirmedSteps === 1 ? "it" : "them"} again. Check
+                    with the contact or your email provider.
+                  </p>
+                )}
               </div>
 
               <div className="hidden shrink-0 items-center gap-3 sm:flex">
-                <div className="w-32">
+                <div className={enr.totalSteps ? "w-32" : "invisible w-32"}>
                   <div className="tabular flex items-center justify-between text-xs">
                     <span className="text-text-tertiary">
                       {enr.sentSteps}/{enr.totalSteps}

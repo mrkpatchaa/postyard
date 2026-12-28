@@ -16,6 +16,8 @@ const USER_AGENT_MAX = 200;
 const STRING_MAX = 500;
 
 export interface AuditEntry {
+  /** For an event that two paths may report: one id is stored once. */
+  id?: string;
   action: AuditAction;
   targetType?: AuditTargetType | null;
   /** Leave out for a bulk operation: put `count` and the refs in `details`. */
@@ -35,8 +37,8 @@ export interface AuditEntry {
 export async function recordAudit(db: Db, entry: AuditEntry): Promise<void> {
   try {
     const actor = currentAuditActor();
-    await db.insert(auditEvents).values({
-      id: nanoid(),
+    const insert = db.insert(auditEvents).values({
+      id: entry.id ?? nanoid(),
       at: Math.floor(Date.now() / 1000),
       actorType: actor.actorType,
       actorUserId: actor.actorUserId,
@@ -53,6 +55,7 @@ export async function recordAudit(db: Db, entry: AuditEntry): Promise<void> {
         ? actor.userAgent.slice(0, USER_AGENT_MAX)
         : null,
     });
+    await (entry.id ? insert.onConflictDoNothing() : insert);
   } catch (err) {
     console.warn(`[audit] ${entry.action} not recorded:`, err);
   }

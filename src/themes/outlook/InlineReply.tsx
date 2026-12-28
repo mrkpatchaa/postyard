@@ -4,7 +4,7 @@ import TiptapEditor from "@/components/TiptapEditor";
 import { replyCustomer } from "@/components/saved-replies/customer";
 import SavedRepliesButton from "@/components/saved-replies/SavedRepliesButton";
 import { useSavedReplies } from "@/components/saved-replies/useSavedReplies";
-import CcInput from "@/components/CcInput";
+import CcInput, { ccProblem, useCc } from "@/components/CcInput";
 import AttachmentPicker from "@/components/AttachmentPicker";
 import AttachmentChips from "@/components/AttachmentChips";
 import { replyToEmail, type CcEntry, type Email } from "@/lib/api";
@@ -17,10 +17,13 @@ import {
 } from "@/lib/send-key";
 import { useUndoSendSetting } from "./sendUndo";
 import { useDraftAutosave } from "@/lib/use-draft-autosave";
-import { holdDraft } from "@/lib/draft-hold";
+import { useCopyOwner } from "@/lib/use-copy-owner";
+import { dropSending } from "@/lib/draft-copy";
+import { returnText, type UnsentText } from "@/lib/unsent-text";
 import { dispatchEmailSent } from "@/lib/email-events";
 import { getFromLabel } from "@/lib/format";
 import { sanitizeEmailHtml } from "@/lib/sanitize-html";
+import MailHtml from "@/components/MailHtml";
 import { cn } from "@/lib/utils";
 import {
   inboxOfEmail,
@@ -42,6 +45,7 @@ export interface ReplyInitial {
   bodyText: string;
   files: File[];
   error?: string;
+  text?: UnsentText;
 }
 
 export interface ReplyState {
@@ -105,7 +109,7 @@ export default function InlineReply({
   const [fromAddress, setFromAddress] = useState(
     initial?.fromAddress ?? ownInbox ?? "",
   );
-  const [cc, setCc] = useState<CcEntry[]>(initial?.cc ?? []);
+  const [cc, setCc, ccInput] = useCc(initial?.cc);
   const [bodyHtml, setBodyHtml] = useState(initial?.bodyHtml ?? "");
   const [bodyText, setBodyText] = useState(initial?.bodyText ?? "");
   const [files, setFiles] = useState<File[]>(initial?.files ?? []);
@@ -154,13 +158,25 @@ export default function InlineReply({
   });
 
   const bodyIsEmpty = !bodyHtml || bodyHtml === "<p></p>";
-  const { clear: clearDraft, holdForSend } = useDraftAutosave({
-    contextKey: `reply:${email.id}`,
+  const copyOwner = useCopyOwner();
+  const contextKey = `reply:${email.id}`;
+  const draftValues = {
+    fromAddress,
+    to: replyCustomer(email, null)?.email,
+    cc,
+    bodyHtml,
+    bodyText,
+    replyToEmailId: email.id,
+  };
+  const { discard: discardDraft, holdForSend } = useDraftAutosave({
+    contextKey,
     enabled: true,
     isEmpty: bodyIsEmpty,
     restore: !initial,
-    values: { fromAddress, cc, bodyHtml, bodyText, replyToEmailId: email.id },
-    onRestore: (d) => {
+    text: initial?.text,
+    values: draftValues,
+    onRestore: (d, notice) => {
+      if (notice) setError(notice);
       restored.current = true;
       if (d.bodyHtml) setBodyHtml(d.bodyHtml);
       if (d.bodyText) setBodyText(d.bodyText);
@@ -178,6 +194,8 @@ export default function InlineReply({
       setError("Write a reply before sending.");
       return;
     }
+    const wrongCc = ccProblem(cc);
+    if (wrongCc) return setError(wrongCc);
     if (total > ATTACHMENT_CAP_BYTES) return;
     setSending(true);
     const finalBody = safeSignatureHtml
@@ -204,22 +222,30 @@ export default function InlineReply({
     // Close at once without saving the reply over its draft (a reply
     // opened meanwhile must not reopen it); the saved draft is kept until
     // the reply goes.
-    const hold = holdDraft(`reply:${emailId}`, { after: holdForSend() });
+    const hold = holdForSend(payload.idempotencyKey);
     onClose();
     sendWithUndo({
       seconds: undoSettings.undoSendSeconds,
       label: "Sending reply…",
       send: async () => {
-        await replyToEmail(emailId, payload);
+        await replyToEmail(emailId, { ...payload, draft: await hold.draft() });
         dispatchEmailSent({ fromAddress, to: counterpart, origin: "reply" });
       },
       onUndo: () => {
         finishSend(context, payload.idempotencyKey, "undone");
         hold.release();
-        reopenReply(itemKey, { email, mode, initial: snapshot });
+        const text = returnText(
+          copyOwner,
+          payload.idempotencyKey,
+          contextKey,
+          draftValues,
+          "undone",
+        );
+        reopenReply(itemKey, { email, mode, initial: { ...snapshot, text } });
       },
       onSent: () => {
         finishSend(context, payload.idempotencyKey, "sent");
+        dropSending(copyOwner, payload.idempotencyKey);
         onSent();
         // Drop the draft, unless a newer one took the slot meanwhile.
         void hold.deleteIfUnchanged();
@@ -227,11 +253,19 @@ export default function InlineReply({
       onError: (e) => {
         finishSend(context, payload.idempotencyKey, "failed");
         hold.release();
+        const text = returnText(
+          copyOwner,
+          payload.idempotencyKey,
+          contextKey,
+          draftValues,
+          { failed: e },
+        );
         reopenReply(itemKey, {
           email,
           mode,
           initial: {
             ...snapshot,
+            text,
             error:
               sendKeyProblem(e, context) ??
               (e instanceof Error ? e.message : "Reply not sent"),
@@ -243,8 +277,7 @@ export default function InlineReply({
 
   function discard() {
     if (!bodyIsEmpty && !window.confirm("Discard this reply?")) return;
-    clearDraft();
-    onClose();
+    discardDraft({ close: onClose, problem: setError });
   }
 
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -288,8 +321,7 @@ export default function InlineReply({
         <span className="ol-field-label ol-field-btn">Cc</span>
         <div className="min-w-0 flex-1">
           <CcInput
-            value={cc}
-            onChange={setCc}
+            {...ccInput}
             internalDomains={internalDomains}
             testId="ol-reply-cc"
           />
@@ -321,10 +353,10 @@ export default function InlineReply({
         onRemove={(i) => setFiles((p) => p.filter((_, j) => j !== i))}
       />
       {safeSignatureHtml && (
-        <div
+        <MailHtml
           data-signature
           className="mx-4 mt-3 border-t border-border pt-3 text-[13px] opacity-70"
-          dangerouslySetInnerHTML={{ __html: safeSignatureHtml }}
+          html={safeSignatureHtml}
         />
       )}
     </AttachmentPicker>
@@ -386,6 +418,7 @@ export default function InlineReply({
       className="ol-reply-card"
       onKeyDown={onKeyDown}
       data-testid="ol-inline-reply"
+      data-inline-reply
     >
       {fields}
       {editor}

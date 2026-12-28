@@ -3,6 +3,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type MouseEventHandler,
   type RefObject,
 } from "react";
 import {
@@ -27,7 +28,8 @@ import type { GroupedItem } from "@/lib/api";
 import { itemKey, itemTitle } from "@/hooks/useMailList";
 import { cn } from "@/lib/utils";
 import { AccountAvatar } from "./GmailShell";
-import { formatListDate, type GmailFolder } from "./lib";
+import { formatListDate, rowLabel, type GmailFolder } from "./lib";
+import { canArchiveRow, SENT_ONLY_HINT } from "@/lib/archive-rows";
 import { inInboxView, type RowActions } from "./actions";
 import type { SwipeAction } from "./state";
 import { Avatar, GmMenu, GmMenuItem } from "./ui";
@@ -73,8 +75,12 @@ function MobileRow({
   const title = itemTitle(item);
   const inView = inInboxView(item);
 
-  const actionFor = (dir: number): SwipeAction =>
-    dir > 0 ? swipeRight : swipeLeft;
+  const actionFor = (dir: number): SwipeAction => {
+    const a = dir > 0 ? swipeRight : swipeLeft;
+    return (a === "archive" || a === "snooze") && !canArchiveRow(item)
+      ? "none"
+      : a;
+  };
   /** Archive leaves the list; the others act and the row springs back. */
   const runSwipe = (a: SwipeAction) => {
     if (a === "archive") {
@@ -228,7 +234,7 @@ function MobileRow({
       >
         <button
           type="button"
-          className="relative flex-none self-start rounded-full"
+          className="tap relative flex-none self-start rounded-full"
           aria-label={selected ? `Deselect ${title}` : `Select ${title}`}
           aria-pressed={selected}
           onClick={(e) => {
@@ -291,9 +297,13 @@ function MobileRow({
           </div>
           <div className="flex items-start gap-2">
             <div className="min-w-0 flex-1">
-              <p
+              {/* Its press ends at the row, which opens or selects. */}
+              <button
+                type="button"
+                data-open-row
+                aria-label={rowLabel(item)}
                 className={cn(
-                  "truncate text-sm",
+                  "block w-full truncate rounded-sm text-left text-sm",
                   unread ? "font-bold text-text-primary" : "text-text-primary",
                 )}
               >
@@ -305,7 +315,7 @@ function MobileRow({
                   />
                 )}
                 {item.latestSubject || "(no subject)"}
-              </p>
+              </button>
               <p className="truncate text-sm text-text-secondary">
                 {item.hasAttachment > 0 && (
                   <Paperclip
@@ -319,7 +329,7 @@ function MobileRow({
             </div>
             <button
               type="button"
-              className="-mr-2 -mt-1 flex h-9 w-9 flex-none items-center justify-center text-text-secondary"
+              className="-mr-2 -mt-1 flex h-9 w-9 flex-none items-center justify-center text-text-secondary pointer-coarse:size-11"
               aria-label={item.starred ? "Starred" : "Not starred"}
               aria-pressed={item.starred}
               onClick={(e) => {
@@ -454,6 +464,7 @@ export function MobileSelectionBar({
   const allPinned = selected.every((s) => s.pinned);
   const inTrash = folder === "trash" || selected.some((s) => !!s.trashedAt);
   const canDelete = !inTrash || selected.some((s) => s.type === "person");
+  const archiveOff = !selected.some(canArchiveRow);
   const done = (fn: () => void) => () => {
     fn();
     onClear();
@@ -499,6 +510,9 @@ export function MobileSelectionBar({
           className="gm-icon-btn"
           style={{ width: 48, height: 48 }}
           aria-label="Archive"
+          title={archiveOff ? SENT_ONLY_HINT : undefined}
+          disabled={archiveOff}
+          data-off={archiveOff ? "" : undefined}
           onClick={done(() => act.archive(selected))}
         >
           <Archive size={22} />
@@ -554,6 +568,7 @@ export function MobileSelectionBar({
         <GmMenuItem
           icon={<Clock size={20} />}
           onSelect={() => act.pickSnooze(selected, onClear)}
+          disabled={archiveOff}
         >
           Snooze
         </GmMenuItem>
@@ -593,7 +608,9 @@ export function MobileRows({
   onToggleSelect,
   swipeLeft,
   swipeRight,
+  onClickCapture,
 }: {
+  onClickCapture: MouseEventHandler;
   swipeLeft: SwipeAction;
   swipeRight: SwipeAction;
   items: GroupedItem[];
@@ -605,7 +622,7 @@ export function MobileRows({
 }) {
   const selecting = selectedKeys.size > 0;
   return (
-    <div role="list">
+    <div role="list" onClickCapture={onClickCapture}>
       {items.map((it) => (
         <MobileRow
           key={itemKey(it)}

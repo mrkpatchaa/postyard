@@ -40,6 +40,7 @@ import { STATUS_LABEL, STATUS_TONE, dateTime, ownerLabel } from "./case-text";
 import { buildTimeline } from "./case-timeline";
 import CaseHistoryLine from "./CaseHistoryLine";
 import CaseMessageCard from "./CaseMessageCard";
+import { Button } from "@/components/ui/button";
 
 /** How many of the newest messages start open; the older ones are one line. */
 const OPEN_AT_FIRST = 3;
@@ -500,17 +501,13 @@ export default function CaseDetail({
                     className="mt-1 block rounded-[6px] border border-border bg-card px-2 py-1.5 text-xs text-text-primary outline-none focus:border-text-tertiary"
                   />
                 </label>
-                <button
-                  type="button"
-                  onClick={submitCustomSnooze}
-                  className="rounded-[6px] bg-text-primary px-3 py-1.5 text-xs font-medium text-background"
-                >
+                <Button type="button" onClick={submitCustomSnooze} size="sm">
                   Snooze
-                </button>
+                </Button>
                 <button
                   type="button"
                   onClick={() => setCustomSnooze(null)}
-                  className="rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted"
+                  className="pointer-coarse:min-h-11 rounded-[6px] px-2 py-1.5 text-xs text-text-secondary hover:bg-bg-muted"
                 >
                   Cancel
                 </button>
@@ -518,7 +515,7 @@ export default function CaseDetail({
             )}
 
             <div className="p-5 md:p-7">
-              <header className="border-b border-border pb-5">
+              <header className="wrap-anywhere border-b border-border pb-5">
                 <h2 className="text-lg font-semibold text-text-primary">
                   {item.subject || "(no subject)"}
                 </h2>
@@ -544,7 +541,7 @@ export default function CaseDetail({
                   >
                     {STATUS_LABEL[item.status]}
                   </span>
-                  <span data-testid="case-owner" className="pt-chip">
+                  <span data-testid="case-owner" className="pt-chip wrap">
                     {ownerLabel(item.assignedUserId, people) ?? "Unassigned"}
                   </span>
                   {item.snoozedUntil && (

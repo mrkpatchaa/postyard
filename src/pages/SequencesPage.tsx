@@ -2,7 +2,9 @@ import { useState, useEffect } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Plus, ListOrdered, Pencil, Trash2, Clock } from "lucide-react";
 import { fetchSequences, deleteSequence, type Sequence } from "@/lib/api";
+import { useSession } from "@/lib/auth-client";
 import PageHeader, { PageContainer } from "@/components/PageHeader";
+import LoadError from "@/components/LoadError";
 import { Button } from "@/components/ui/button";
 
 /** Round delay-hours into a friendlier string for the row chip. */
@@ -18,15 +20,23 @@ function totalDurationHours(seq: Sequence): number {
 }
 
 export default function SequencesPage() {
+  const { data: session } = useSession();
+  const isAdmin = session?.user?.role === "admin";
   const [sequences, setSequences] = useState<Sequence[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const navigate = useNavigate();
 
-  useEffect(() => {
+  function load() {
+    setLoading(true);
+    setLoadFailed(false);
     fetchSequences()
       .then(setSequences)
+      .catch(() => setLoadFailed(true))
       .finally(() => setLoading(false));
-  }, []);
+  }
+
+  useEffect(load, []);
 
   async function handleDelete(id: string) {
     if (!confirm("Delete this sequence?")) return;
@@ -44,10 +54,12 @@ export default function SequencesPage() {
         title="Sequences"
         subtitle="Multi-step drip campaigns. Enroll a contact and templated emails go out on a schedule."
         action={
-          <Button onClick={() => navigate("/sequences/new")}>
-            <Plus />
-            New sequence
-          </Button>
+          isAdmin && (
+            <Button onClick={() => navigate("/sequences/new")}>
+              <Plus />
+              New sequence
+            </Button>
+          )
         }
       />
 
@@ -67,22 +79,31 @@ export default function SequencesPage() {
               </div>
             ))}
           </div>
+        ) : loadFailed ? (
+          <LoadError
+            message="The sequences could not be loaded."
+            onRetry={load}
+            className="pt-card"
+          />
         ) : sequences.length === 0 ? (
           <div className="pt-card pt-empty">
             <span className="ic">
               <ListOrdered size={18} />
             </span>
             <p>
-              No sequences yet. Build one to follow up with contacts
-              automatically.
+              {isAdmin
+                ? "No sequences yet. Build one to follow up with contacts automatically."
+                : "No sequences yet. An admin creates sequences; the ones you can use show up here."}
             </p>
-            <Button
-              variant="outline"
-              onClick={() => navigate("/sequences/new")}
-            >
-              <Plus />
-              Create a sequence
-            </Button>
+            {isAdmin && (
+              <Button
+                variant="outline"
+                onClick={() => navigate("/sequences/new")}
+              >
+                <Plus />
+                Create a sequence
+              </Button>
+            )}
           </div>
         ) : (
           <div className="pt-card overflow-hidden">
@@ -93,7 +114,7 @@ export default function SequencesPage() {
               <span className="font-label w-24 text-right text-text-secondary">
                 Steps
               </span>
-              <span className="w-[104px]" />
+              {isAdmin && <span className="w-[104px]" />}
             </div>
             <ul className="divide-y divide-border-subtle">
               {sequences.map((seq) => {
@@ -134,25 +155,27 @@ export default function SequencesPage() {
                         {seq.steps.length === 1 ? "" : "s"}
                       </span>
                     </span>
-                    <div className="flex shrink-0 items-center justify-end sm:w-[104px] gap-0.5 opacity-70 transition-opacity group-hover:opacity-100">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => navigate(`/sequences/${seq.id}/edit`)}
-                      >
-                        <Pencil />
-                        <span className="max-sm:sr-only">Edit</span>
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        onClick={() => handleDelete(seq.id)}
-                        aria-label="Delete"
-                        className="h-8 w-8 hover:bg-destructive-subtle hover:text-destructive"
-                      >
-                        <Trash2 />
-                      </Button>
-                    </div>
+                    {isAdmin && (
+                      <div className="flex shrink-0 items-center justify-end sm:w-[104px] gap-0.5">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => navigate(`/sequences/${seq.id}/edit`)}
+                        >
+                          <Pencil />
+                          <span className="max-sm:sr-only">Edit</span>
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          onClick={() => handleDelete(seq.id)}
+                          aria-label="Delete"
+                          className="h-8 w-8 hover:bg-destructive-subtle hover:text-destructive"
+                        >
+                          <Trash2 />
+                        </Button>
+                      </div>
+                    )}
                   </li>
                 );
               })}

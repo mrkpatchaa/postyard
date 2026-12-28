@@ -8,51 +8,22 @@
     />
     <meta name="theme-color" content="#16203a" />
     <meta name="color-scheme" content="light dark" />
-    <!-- Apply the saved mail theme / colour mode before first paint so the
-         page never flashes in the wrong theme. Mirrors
-         applyPreferencesToDocument in src/lib/preferences.tsx. -->
-    <script>
-      (function () {
-        var p = {};
-        try {
-          p = JSON.parse(localStorage.getItem("saasmail.preferences") || "{}");
-        } catch (e) {}
-        var ui =
-          ["gmail", "outlook"].indexOf(p.uiTheme) >= 0 ? p.uiTheme : "default";
-        var mode =
-          p.colorMode === "light" || p.colorMode === "dark"
-            ? p.colorMode
-            : window.matchMedia &&
-                window.matchMedia("(prefers-color-scheme: dark)").matches
-              ? "dark"
-              : "light";
-        var r = document.documentElement;
-        r.setAttribute("data-ui", ui);
-        r.setAttribute("data-mode", mode);
-        r.setAttribute(
-          "data-density",
-          p.density === "compact" ? "compact" : "comfortable",
-        );
-        var palettes = ["ink", "slate", "indigo", "forest", "claret", "paper"];
-        r.setAttribute(
-          "data-palette",
-          palettes.indexOf(p.palette) >= 0 ? p.palette : "navy",
-        );
-      })();
-    </script>
+    <!-- Sets the saved theme before the first paint: no `defer`, no `async`.
+         Every script of the app is a file, as its Content-Security-Policy asks
+         (worker/src/index.ts). -->
+    <script src="/theme.js"></script>
 
-    <!-- Primary SEO -->
-    <title>Postyard · The centralized inbox for SaaS teams</title>
+    <!-- The app sets the title of each page (src/lib/page-title.ts). -->
+    <title>Postyard</title>
     <meta
       name="description"
       content="One unified timeline per customer — marketing, notifications, and support emails collapsed into a single view. Self-hosted on Cloudflare Workers, open source under Apache 2.0."
     />
-    <meta
-      name="keywords"
-      content="Postyard, shared inbox, customer email, support inbox, sales inbox, cloudflare workers, self-hosted email, email infrastructure, multi-inbox, customer timeline, open source email"
-    />
     <meta name="author" content="Postyard" />
-    <meta name="robots" content="index, follow, max-image-preview:large" />
+    <!-- An install is somebody's mailbox, not a website to be found. The
+         Worker sends the same rule as a header (worker/src/index.ts), and
+         public/robots.txt lets search engines in so that they can read it. -->
+    <meta name="robots" content="noindex, nofollow" />
 
     <!-- Favicons. apple-touch-icon MUST be PNG — iOS Safari ignores SVG for
          home-screen icons and renders a blank tile instead. -->
@@ -76,69 +47,6 @@
       href="/favicon/apple-touch-icon.png"
     />
     <link rel="manifest" href="/site.webmanifest" />
-
-    <!-- Open Graph -->
-    <meta property="og:type" content="website" />
-    <meta property="og:site_name" content="Postyard" />
-    <meta
-      property="og:title"
-      content="Postyard · The centralized inbox for SaaS teams"
-    />
-    <meta
-      property="og:description"
-      content="One unified timeline per customer. Self-hosted on Cloudflare Workers, open source under Apache 2.0."
-    />
-    <meta property="og:image" content="/og-image.png" />
-    <meta property="og:image:width" content="1200" />
-    <meta property="og:image:height" content="630" />
-    <meta
-      property="og:image:alt"
-      content="Postyard — the centralized inbox for SaaS teams"
-    />
-    <meta property="og:locale" content="en_US" />
-
-    <!-- Twitter / X -->
-    <meta name="twitter:card" content="summary_large_image" />
-    <meta
-      name="twitter:title"
-      content="Postyard · The centralized inbox for SaaS teams"
-    />
-    <meta
-      name="twitter:description"
-      content="One unified timeline per customer. Self-hosted on Cloudflare Workers, open source under Apache 2.0."
-    />
-    <meta name="twitter:image" content="/og-image.png" />
-    <meta
-      name="twitter:image:alt"
-      content="Postyard — the centralized inbox for SaaS teams"
-    />
-
-    <!-- Structured data — SoftwareApplication -->
-    <script type="application/ld+json">
-      {
-        "@context": "https://schema.org",
-        "@type": "SoftwareApplication",
-        "name": "Postyard",
-        "description": "Self-managed email server for SaaS teams on Cloudflare Workers. One unified timeline per customer.",
-        "applicationCategory": "BusinessApplication",
-        "operatingSystem": "Cloudflare Workers",
-        "license": "https://www.apache.org/licenses/LICENSE-2.0",
-        "codeRepository": "https://github.com/mrkpatchaa/postyard",
-        "offers": {
-          "@type": "Offer",
-          "price": "0",
-          "priceCurrency": "USD"
-        }
-      }
-    </script>
-
-    <!-- Fonts -->
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@800&family=IBM+Plex+Mono:wght@400;500;600&family=Roboto:wght@400;500;700&family=Caveat:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
-    />
   </head>
   <body>
     <div id="root"></div>

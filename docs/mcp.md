@@ -162,8 +162,10 @@ try to instruct the assistant to mail your data somewhere or delete it. The
 consent screen flags those two scopes for this reason, and `delete_email` is
 permanent (it skips Trash). Grant them only to clients you actually trust.
 
-**Revoking access.** Admins can list connected OAuth clients and cut them off at
-**Settings → OAuth apps** (`GET /api/oauth-apps`, `DELETE /api/oauth-apps/{clientId}`).
+**Revoking access.** Admins can list connected OAuth clients and cut them off
+through the API, with their [API key](users-and-api-keys.md#api-keys):
+`GET /api/oauth-apps` lists them, `DELETE /api/oauth-apps/{clientId}` revokes
+one. The web app has no screen for this.
 Revocation takes effect on the client's next call: the MCP endpoint checks the
 client on every request, so a revoked connection cannot keep working until its
 token expires. Banning a user has the same immediate effect.

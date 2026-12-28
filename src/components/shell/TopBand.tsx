@@ -11,7 +11,6 @@ import {
 import { useNavigate } from "react-router-dom";
 import { useBranding } from "@/lib/branding";
 import { WebMcpStatusBadge } from "@/webmcp/WebMcpStatusBadge";
-import { WEBMCP_TOOL_COUNT } from "@/webmcp/registerTools";
 import { AgentToggleButton } from "@/agent/AgentPanelToggle";
 import { crumbsFor } from "./nav";
 import { shellStore } from "./shellStore";
@@ -26,9 +25,11 @@ const isMac =
  * notifications and a compose button. Hamburger opens the rail on mobile.
  */
 export default function TopBand({
+  navOpen,
   onMenu,
   onCompose,
 }: {
+  navOpen: boolean;
   onMenu: () => void;
   onCompose: () => void;
 }) {
@@ -45,6 +46,7 @@ export default function TopBand({
         className="icb menu-btn"
         onClick={onMenu}
         aria-label="Open navigation"
+        aria-expanded={navOpen}
       >
         <Menu size={17} />
       </button>
@@ -72,7 +74,7 @@ export default function TopBand({
         <span>Search, or run a command…</span>
         <kbd>{isMac ? "⌘K" : "Ctrl K"}</kbd>
       </button>
-      {webmcpEnabled && <WebMcpStatusBadge toolCount={WEBMCP_TOOL_COUNT} />}
+      {webmcpEnabled && <WebMcpStatusBadge />}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <button type="button" className="icb" aria-label="Notifications">
