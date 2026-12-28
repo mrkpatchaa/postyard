@@ -56,6 +56,28 @@ describe("drafts router", () => {
       expect(draft.replyToEmailId).toBeNull();
     });
 
+    it("tells an emptied Cc from one that nobody chose", async () => {
+      const draft = async () => {
+        const [row] = await getDb().select().from(drafts);
+        return row;
+      };
+      const reply = { contextKey: "reply:email-1", bodyText: "Hi" };
+      const ccAfter = async (body: object) => {
+        const res = await save(apiKey, { ...reply, ...body });
+        return ((await res.json()) as { draft: { cc: unknown } }).draft.cc;
+      };
+      expect(await ccAfter({})).toBeNull();
+      await getDb().update(drafts).set({ dirty: 0 });
+      expect(await ccAfter({ cc: [] })).toEqual([]);
+      // Nobody was added or removed: mail clients need no new revision.
+      expect((await draft()).dirty).toBe(0);
+      expect(
+        await ccAfter({ cc: [{ email: "carol@example.com" }] }),
+      ).toHaveLength(1);
+      expect((await draft()).dirty).toBe(1);
+      expect(await ccAfter({ cc: [] })).toEqual([]);
+    });
+
     it("upserts by (user, contextKey) — a second save updates, not duplicates", async () => {
       await save(apiKey, { contextKey: "compose", subject: "First" });
       await save(apiKey, { contextKey: "compose", subject: "Second" });

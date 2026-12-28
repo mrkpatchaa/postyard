@@ -163,9 +163,9 @@ export default function ComposeForm({
     onRestore: (d, notice) => {
       if (notice) setError(notice);
       if (d.toAddress) setTo(d.toAddress);
-      if (d.cc?.length) {
+      if (d.cc) {
         setCc(d.cc);
-        setShowCc(true);
+        setShowCc(d.cc.length > 0);
       }
       if (d.subject) setSubject(d.subject);
       if (d.bodyHtml) setBodyHtml(d.bodyHtml);

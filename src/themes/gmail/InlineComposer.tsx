@@ -216,9 +216,9 @@ export function InlineComposer({
       if (notice) setError(notice);
       if (d.bodyHtml) setBodyHtml(d.bodyHtml);
       if (d.bodyText) setBodyText(d.bodyText);
-      if (d.cc?.length) {
+      if (d.cc) {
         setCc(d.cc);
-        setShowCc(true);
+        setShowCc(d.cc.length > 0);
       }
       if (d.fromAddress) setFromAddress(d.fromAddress);
       if (isForward && d.toAddress) setTo(d.toAddress);

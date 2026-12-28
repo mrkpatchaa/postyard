@@ -142,7 +142,9 @@ layout:
   stays. Until the server confirms it, a copy is kept in the browser tab. It
   comes back when you open that message or reply again, also after a reload,
   and it wins over the draft on the server. An address typed in To or Cc counts
-  as text, also before you write the message.
+  as text, also before you write the message. A saved reply comes back with
+  exactly the people it was saved with: when you removed everyone from Cc, it
+  opens with an empty Cc, with **Reply all** too.
 - The chat quick reply keeps its text in the tab too, per conversation. It is
   not saved as a server draft while you type.
 - If a send fails, the message opens again with everything you wrote. A quick

@@ -44,7 +44,9 @@ function storedAs(input: DraftUpsertInput) {
   return {
     from: textOrNull(input.fromAddress?.trim().toLowerCase()),
     to: textOrNull(input.to),
-    cc: input.cc && input.cc.length > 0 ? JSON.stringify(input.cc) : null,
+    // `[]` is a Cc that somebody emptied; null is one that nobody chose, as in
+    // a reply that the assistant drafted, which opens with the message's own.
+    cc: input.cc ? JSON.stringify(input.cc) : null,
     subject: textOrNull(input.subject),
     html: textOrNull(input.bodyHtml),
     text: textOrNull(input.bodyText),
@@ -177,7 +179,7 @@ export async function upsertDraft(
   over?: DraftRow | null,
 ): Promise<DraftRow | null> {
   const now = Math.floor(Date.now() / 1000);
-  // Normalised ('' and [] store as null), so a save that repeats what the
+  // Normalised ('' stores as null), so a save that repeats what the
   // draft already holds changes nothing.
   const row = storedAs(input);
 
@@ -208,7 +210,7 @@ export async function upsertDraft(
       reply_to_email_id = excluded.reply_to_email_id,
       dirty = CASE WHEN drafts.from_address IS excluded.from_address
                     AND drafts.to_address IS excluded.to_address
-                    AND drafts.cc IS excluded.cc
+                    AND NULLIF(drafts.cc, '[]') IS NULLIF(excluded.cc, '[]')
                     AND drafts.subject IS excluded.subject
                     AND drafts.body_html IS excluded.body_html
                     AND drafts.body_text IS excluded.body_text
