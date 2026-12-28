@@ -419,6 +419,28 @@ describe("a step an older version left in the queue", () => {
     expect(await db.select().from(outboxEmails)).toEqual([]);
   });
 
+  it("is not sent again by a retry once its message was accepted", async () => {
+    const db = getDb();
+    const { apiKey } = await createTestUser({ id: "admin", email: "a@x.test" });
+    await deliver(refusing("quota"));
+    await db.update(sentEmails).set({ status: "sent" });
+    await db.update(outboxEmails).set({ nextRetryAt: 1 });
+    const [row] = await db.select().from(outboxEmails);
+
+    const res = await authFetch(`/api/outbox/${row.id}/retry`, {
+      apiKey,
+      method: "POST",
+    });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({
+      error: expect.stringContaining("already accepted"),
+    });
+    const { sender, keys } = fakeSender();
+    expect(await attemptOutboxRow(db, testEnv, sender, row.id)).toBeNull();
+    expect(keys).toEqual([]);
+    expect(await db.select().from(outboxEmails)).toEqual([row]);
+  });
+
   it.each([
     ["hourly run", () => hourly()],
     ["message", () => deliver(refusing("never called"))],

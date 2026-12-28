@@ -112,6 +112,24 @@ describe("PersonDetail identity graph", () => {
     api.unlinkCustomerPerson.mockResolvedValue({ success: true });
   });
 
+  it.each(["fetchCustomerByPerson", "fetchPersonEmails"] as const)(
+    "says that the messages could not load after a failed %s, and loads them on Try again",
+    async (request) => {
+      api[request].mockRejectedValueOnce(new Error("offline"));
+      renderDetail();
+      expect(
+        await screen.findByText("Couldn't load these messages."),
+      ).toBeTruthy();
+      expect(screen.queryByText(/No messages with this person/)).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+      expect(
+        await screen.findByText("No messages with this person yet."),
+      ).toBeTruthy();
+      expect(screen.queryByText("Couldn't load these messages.")).toBeNull();
+    },
+  );
+
   it("shows linked chips and defaults the customer timeline to all addresses", async () => {
     renderDetail();
 

@@ -27,6 +27,7 @@ import { deleteMessageState, deletePersonRowPins } from "../lib/messages/state";
 import { buildMessageQuerySql } from "../lib/messages/query";
 import {
   markSeenForViewer,
+  unseenForViewer,
   rowKey,
   rowMailState,
 } from "../lib/messages/row-state";
@@ -1453,6 +1454,10 @@ const bulkMarkReadRoute = createRoute({
       z.object({
         success: z.boolean(),
         affected: z.number(),
+        emailIds: z.array(z.string()).openapi({
+          description:
+            "The messages that were unread for you before. Mark these unread to undo.",
+        }),
       }),
       "Marked unread emails as read",
     ),
@@ -1465,7 +1470,7 @@ peopleRouter.openapi(bulkMarkReadRoute, async (c) => {
   const allowed = c.get("allowedInboxes")!;
 
   if (personIds.length === 0) {
-    return c.json({ success: true, affected: 0 }, 200);
+    return c.json({ success: true, affected: 0, emailIds: [] }, 200);
   }
 
   // Build the recipient scope (admin sees all; member is gated by permitted
@@ -1483,7 +1488,7 @@ peopleRouter.openapi(bulkMarkReadRoute, async (c) => {
   })();
 
   if (recipientScope && recipientScope.length === 0) {
-    return c.json({ success: true, affected: 0 }, 200);
+    return c.json({ success: true, affected: 0, emailIds: [] }, 200);
   }
 
   // Update emails. We compute the affected count via a SELECT first so we
@@ -1499,6 +1504,24 @@ peopleRouter.openapi(bulkMarkReadRoute, async (c) => {
     conditions.push(sql`${emails.id} IN ${jsonList(emailIds)}`);
   }
   const where = and(...conditions)!;
+
+  // The inbox list reads the caller's own seen state (docs/mailbox-state.md).
+  const user = c.get("user");
+  const seenFilter = {
+    personIds,
+    ...(recipientScope ? { inboxes: recipientScope } : {}),
+    ...(emailIds
+      ? {
+          messageRefs: emailIds.map((id) => ({
+            kind: "received" as const,
+            id,
+          })),
+        }
+      : {}),
+  };
+  const unseen = user
+    ? await unseenForViewer(db, user.id, allowed, seenFilter)
+    : [];
 
   const affectedRows = await db
     .select({ id: emails.id, personId: emails.personId })
@@ -1524,17 +1547,7 @@ peopleRouter.openapi(bulkMarkReadRoute, async (c) => {
         .where(eq(people.id, pid));
     }
   }
-  // The inbox list reads the caller's own seen state (docs/mailbox-state.md).
-  const user = c.get("user");
-  if (user) {
-    await markSeenForViewer(db, user.id, allowed, {
-      personIds,
-      ...(recipientScope ? { inboxes: recipientScope } : {}),
-      ...(emailIds
-        ? { messageRefs: emailIds.map((id) => ({ kind: "received", id })) }
-        : {}),
-    });
-  }
+  if (user) await markSeenForViewer(db, user.id, allowed, seenFilter);
 
-  return c.json({ success: true, affected }, 200);
+  return c.json({ success: true, affected, emailIds: unseen }, 200);
 });

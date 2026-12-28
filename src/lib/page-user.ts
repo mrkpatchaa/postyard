@@ -11,8 +11,9 @@ export function setPageUser(id: string | undefined): void {
   userId = id;
 }
 
-export const asPageUser = (): Record<string, string> =>
-  userId ? { [HEADER]: userId } : {};
+/** `author`: who wrote it, when the page can have changed hands since. */
+export const asPageUser = (author = userId): Record<string, string> =>
+  author ? { [HEADER]: author } : {};
 
 export const namesPageUser = (init?: RequestInit): boolean =>
   new Headers(init?.headers).has(HEADER);

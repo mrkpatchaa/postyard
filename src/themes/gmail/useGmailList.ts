@@ -486,7 +486,8 @@ export function useGmailList(query: GmailListQuery) {
               : `${targets.length} conversations unsnoozed`,
         },
       ),
-    markRead: async (targets: GroupedItem[], opts?: { quiet?: boolean }) => {
+    /** Resolves with the messages that were unread (for Undo). */
+    markRead: async (targets: GroupedItem[]): Promise<string[]> => {
       const people = targets
         .filter((t) => t.type === "person")
         .map((t) => t.id);
@@ -499,40 +500,48 @@ export function useGmailList(query: GmailListQuery) {
         ),
       );
       try {
-        await Promise.all([
+        const answers = await Promise.all([
           people.length ? markPeopleRead(people) : null,
           groups.length ? markConversationsRead(groups) : null,
         ]);
-        if (!opts?.quiet && targets.length > 1)
+        if (targets.length > 1)
           showToast({
             kind: "info",
             message: `${targets.length} conversations marked as read`,
           });
         loadStats();
+        return answers.flatMap((answer) => answer?.emailIds ?? []);
       } catch (e) {
         showToast({
           kind: "error",
           message: e instanceof Error ? e.message : "Could not mark read",
         });
         void load({ silent: true });
+        return [];
       }
     },
     /**
      * Mark only these messages of a person read: the ones the open
      * conversation shows. The row then shows what is left, so its count is
-     * read again; resolves with it (null: unknown).
+     * read again; resolves with it (null: unknown). `changed` gets the
+     * messages that were unread (for Undo) as soon as they are marked.
      */
     markShown: async (
       item: GroupedPerson,
       emailIds: string[],
+      changed?: (emailIds: string[]) => void,
     ): Promise<number | null> => {
-      if (!emailIds.length) return null;
+      if (!emailIds.length) {
+        changed?.([]);
+        return null;
+      }
       const count = startCount(item);
-      const { error: failed } = await markMessagesRead(
+      const { error: failed, changed: were } = await markMessagesRead(
         [item.id],
         emailIds,
         100,
       );
+      changed?.(were);
       if (failed)
         showToast({
           kind: "error",

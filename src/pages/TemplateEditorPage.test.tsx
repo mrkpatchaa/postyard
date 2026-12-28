@@ -176,3 +176,18 @@ it("offers a member without an inbox no form", async () => {
   );
   expect(screen.queryByLabelText(/^Name/)).toBeNull();
 });
+
+it("takes no typing while a save runs, and gives the form back if it fails", async () => {
+  api.fetchTemplate.mockResolvedValue(template("a", "Welcome"));
+  let fail = (_: Error) => {};
+  api.updateTemplate.mockReturnValue(
+    new Promise((_, reject) => (fail = reject)),
+  );
+  renderPage();
+  const name = await screen.findByLabelText(/^Name/);
+  fireEvent.click(saveButton()!);
+  expect(name.closest("[inert]")).not.toBeNull();
+
+  await act(async () => fail(serverError()));
+  expect(name.closest("[inert]")).toBeNull();
+});

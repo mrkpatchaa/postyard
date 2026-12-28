@@ -1,9 +1,14 @@
 import {
+  fetchConversationEmails,
   fetchGroupedIds,
+  fetchPersonEmails,
   markConversationsRead,
+  markEmailRead,
+  markEmailsRead,
   markPeopleRead,
   undoMailState,
   updateMailState,
+  type GroupedItem,
   type GroupedQuery,
   type MailItemRef,
   type MailStateUndoStep,
@@ -37,23 +42,72 @@ export async function markFolderRead(
 /**
  * Mark these messages of some people read, and no others: `size` ids per call,
  * one call after the other. Stops at the first failure; `marked` says how many
- * of the ids were done by then.
+ * of the ids were done by then, and `changed` which messages were unread.
  */
 export async function markMessagesRead(
   personIds: string[],
   emailIds: string[],
   size = 500,
-): Promise<{ marked: number; error?: unknown }> {
+): Promise<{ marked: number; changed: string[]; error?: unknown }> {
   let marked = 0;
+  const changed: string[] = [];
   for (const ids of chunks(emailIds, size)) {
     try {
-      await markPeopleRead(personIds, undefined, ids);
+      const { emailIds: were } = await markPeopleRead(
+        personIds,
+        undefined,
+        ids,
+      );
+      changed.push(...were);
     } catch (error) {
-      return { marked, error };
+      return { marked, changed, error };
     }
     marked += ids.length;
   }
-  return { marked };
+  return { marked, changed };
+}
+
+/** Undo of a read state: these messages, and no others. */
+export async function setMessagesRead(
+  emailIds: string[],
+  isRead: boolean,
+): Promise<void> {
+  for (const ids of chunks(emailIds, 50)) await markEmailsRead(ids, isRead);
+}
+
+/**
+ * "Mark unread" of whole rows: the newest message received in each, and only
+ * in this inbox when the list shows one. Returns the messages that were read
+ * before (for Undo).
+ */
+export async function markRowsUnread(
+  rows: Array<
+    MailItemRef & Partial<Pick<GroupedItem, "trashedAt" | "unreadCount">>
+  >,
+  list: { recipient?: string; trashed: boolean },
+): Promise<string[]> {
+  const changed: string[] = [];
+  for (const batch of chunks(rows, 8))
+    await Promise.all(
+      batch.map(async (row) => {
+        const { emails } =
+          row.type === "person"
+            ? await fetchPersonEmails(row.id, {
+                recipient: list.recipient,
+                limit: 50,
+                trashed: list.trashed || !!row.trashedAt,
+              })
+            : await fetchConversationEmails(row.id);
+        const [latest] = emails
+          .filter((e) => e.type === "received")
+          .sort((a, b) => b.timestamp - a.timestamp);
+        if (!latest) return;
+        await markEmailRead(latest.id, false);
+        if (row.unreadCount === 0 || latest.isRead === 1)
+          changed.push(latest.id);
+      }),
+    );
+  return changed;
 }
 
 /** The pins a whole-folder change flipped, and the value to put back. */

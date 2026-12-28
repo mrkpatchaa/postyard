@@ -19,7 +19,7 @@ import { sanitizeEmailHtml } from "@/lib/sanitize-html";
 import MailHtml from "@/components/MailHtml";
 import { useDraftAutosave } from "@/lib/use-draft-autosave";
 import { useCopyOwner } from "@/lib/use-copy-owner";
-import { dropSending, hasSignedOut } from "@/lib/draft-copy";
+import { dropSending, hasSignedOut, sameCc } from "@/lib/draft-copy";
 import { keepAsDraft, returnText, type UnsentText } from "@/lib/unsent-text";
 import { sendWithUndo } from "@/lib/undo-send";
 import { showToast } from "@/lib/toast";
@@ -30,6 +30,7 @@ import {
   sendKeyProblem,
 } from "@/lib/send-key";
 import { cn } from "@/lib/utils";
+import type { ComposePrefill } from "@/pages/ComposeModal";
 import { Avatar } from "./ui";
 
 export type InlineMode = "reply" | "replyAll" | "forward";
@@ -106,7 +107,8 @@ export function InlineComposer({
   onModeChange: (m: InlineMode) => void;
   onClose: () => void;
   onSent: () => void;
-  onPopOut: (current: { bodyHtml: string; to: string; cc: CcEntry[] }) => void;
+  /** A forward goes on in the window it opens, with its draft (`text`). */
+  onPopOut: (current: ComposePrefill) => void;
 }) {
   const isForward = mode === "forward";
   const ours = useMemo(
@@ -133,6 +135,10 @@ export function InlineComposer({
   const [cc, setCc, ccInput] = useCc(
     () => initial?.cc ?? (mode === "replyAll" ? replyAllCc : []),
   );
+  // The Cc that this reply type opens with.
+  const [openedCc, setOpenedCc] = useState(() =>
+    mode === "replyAll" ? replyAllCc : [],
+  );
   const [showCc, setShowCc] = useState(
     initial?.showCc ?? (mode === "replyAll" && cc.length > 0),
   );
@@ -156,6 +162,7 @@ export function InlineComposer({
     const added = cc.filter((c) => !replyAll.has(c.email.toLowerCase()));
     const next = mode === "replyAll" ? [...replyAllCc, ...added] : added;
     setCc(next);
+    setOpenedCc(mode === "replyAll" ? replyAllCc : []);
     setShowCc(next.length > 0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
@@ -194,10 +201,14 @@ export function InlineComposer({
         bodyText,
         replyToEmailId: target.id,
       };
-  const { discard, holdForSend } = useDraftAutosave({
+  const ccChanged = !sameCc(cc, openedCc);
+  const { discard, handOff, holdForSend } = useDraftAutosave({
     contextKey,
     enabled: true,
-    isEmpty: isForward ? bodyHtml === forwardHtml || empty : empty,
+    isEmpty:
+      !(ccChanged && cc.length > 0) &&
+      (isForward ? !to.trim() && (bodyHtml === forwardHtml || empty) : empty),
+    touched: () => ccChanged,
     restore,
     text: initial?.text,
     values: draftValues,
@@ -286,6 +297,7 @@ export function InlineComposer({
               throw new Error("You signed out before it was sent to everyone.");
             await sendEmail({
               idempotencyKey: keyFor(r),
+              author: copyOwner?.userId,
               // It is a draft until everyone was sent to.
               ...(r === recipients.at(-1) ? { draft } : {}),
               to: r,
@@ -306,6 +318,7 @@ export function InlineComposer({
             recipient: "sender",
             idempotencyKey,
             draft,
+            author: copyOwner?.userId,
           });
         }
       },
@@ -416,7 +429,16 @@ export function InlineComposer({
             className="gm-icon-btn gm-sm"
             aria-label="Pop out reply"
             title="Pop out reply"
-            onClick={() => onPopOut({ bodyHtml, to, cc })}
+            onClick={() =>
+              onPopOut({
+                from: fromAddress || undefined,
+                to: to || undefined,
+                cc,
+                bodyHtml,
+                bodyText,
+                text: isForward ? handOff() : undefined,
+              })
+            }
             data-testid="gmail-inline-popout"
           >
             <Maximize2 size={16} />

@@ -91,6 +91,10 @@ export function textId(text: DraftValues | Draft): string {
   return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
 }
 
+/** The same people in the same order: a missing name is an empty one. */
+export const sameCc = (a?: CcEntry[] | null, b?: CcEntry[] | null) =>
+  textId({ cc: a ?? [] }) === textId({ cc: b ?? [] });
+
 let signIn = Symbol();
 // Settles with the sign-out that is under way.
 let signingOut: Promise<void> | null = null;

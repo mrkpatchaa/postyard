@@ -16,6 +16,10 @@ any other inbox answers `404`, as if it did not exist: on every template route,
 in a send or a reply, over [MCP](mcp.md), and in a [sequence](sequences.md) that
 uses it.
 
+**Two changes at the same moment.** An update or a delete applies to the version
+that the request read. When the template was changed, deleted or replaced
+meanwhile, nothing is done and the answer is `409`.
+
 **The inbox field.** The web editor sets it under **Inbox**. An admin picks
 **All inboxes** (shared, the default for a new template) or one inbox; a member
 picks one of their own inboxes, and cannot create a template without one.

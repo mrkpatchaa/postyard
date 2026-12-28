@@ -30,6 +30,7 @@ import {
 import { messageDomId, readMessageHash } from "@/lib/message-link";
 import { markMessagesRead } from "@/lib/folder-actions";
 import { useTimeline } from "@/hooks/useTimeline";
+import LoadError from "@/components/LoadError";
 import OlderMessages from "@/components/OlderMessages";
 import EnrollSequenceModal from "@/components/EnrollSequenceModal";
 import PersonListMemberships from "@/components/PersonListMemberships";
@@ -173,6 +174,8 @@ export default function PersonDetail({
     onOlder: (pages) => pages.forEach(addInboxModes),
   });
   const [loading, setLoading] = useState(true);
+  // The last load failed: what is on screen, if anything, is older.
+  const [loadFailed, setLoadFailed] = useState(false);
   const [enrollModalOpen, setEnrollModalOpen] = useState(false);
   const [enrollmentInfo, setEnrollmentInfo] =
     useState<PersonEnrollmentInfo | null>(null);
@@ -262,21 +265,45 @@ export default function PersonDetail({
     const forId = person.id;
     // Asked late (a reply that went after an undo delay): someone else is open.
     if (currentPersonRef.current !== forId) return;
-    const res = await loadFirst(
-      (cursor) =>
-        fetchPersonEmails(forId, {
-          allAddresses: useAllAddresses,
-          cursor,
-          trashed,
-        }),
-      opts,
-    );
-    if (res) addInboxModes(res);
+    try {
+      const res = await loadFirst(
+        (cursor) =>
+          fetchPersonEmails(forId, {
+            allAddresses: useAllAddresses,
+            cursor,
+            trashed,
+          }),
+        opts,
+      );
+      if (!res) return;
+      addInboxModes(res);
+      setLoadFailed(false);
+    } catch {
+      if (currentPersonRef.current === forId) setLoadFailed(true);
+    }
+  }
+
+  /** Who the person is linked to, and with that which messages to show. */
+  const loadId = useRef(0);
+  async function loadPerson() {
+    const id = ++loadId.current;
+    setLoading(true);
+    setLoadFailed(false);
+    try {
+      const identity = await fetchCustomerByPerson(person.id);
+      if (id !== loadId.current) return;
+      setCustomer(identity.customer);
+      const useAllAddresses = identity.customer !== null;
+      setAllAddresses(useAllAddresses);
+      await refetchEmails(useAllAddresses, { replace: true });
+    } catch {
+      if (id === loadId.current) setLoadFailed(true);
+    } finally {
+      if (id === loadId.current) setLoading(false);
+    }
   }
 
   useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
     reset();
     setReplyToEmailId(null);
     setExpandedOlder({});
@@ -285,21 +312,9 @@ export default function PersonDetail({
     setLinkQuery("");
     setLinkError(null);
 
-    void (async () => {
-      try {
-        const identity = await fetchCustomerByPerson(person.id);
-        if (cancelled) return;
-        setCustomer(identity.customer);
-        const useAllAddresses = identity.customer !== null;
-        setAllAddresses(useAllAddresses);
-        await refetchEmails(useAllAddresses, { replace: true });
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-
+    void loadPerson();
     return () => {
-      cancelled = true;
+      loadId.current++;
     };
   }, [person.id, trashed]);
 
@@ -893,68 +908,76 @@ export default function PersonDetail({
             />
           </div>
         )}
-        {activeGroup ? (
-          (() => {
-            const mode = inboxModeMap.get(activeGroup.inbox) ?? "chat";
-            const older = hasOlder && (
-              <OlderMessages
-                state={olderState}
-                onLoad={() => {
-                  setExpandedOlder((prev) => ({
-                    ...prev,
-                    [activeGroup.inbox]: true,
-                  }));
-                  void loadOlder();
-                }}
-              />
-            );
-            if (mode === "chat") {
-              return (
-                <ChatInboxSection
-                  key={activeGroup.inbox}
-                  group={activeGroup}
-                  personEmail={activePersonEmail}
-                  people={customer?.people ?? [person]}
-                  conversationKey={person.email}
-                  internalDomains={internalDomains}
-                  onOpenHtml={setHtmlPreviewEmail}
-                  onMarkRead={handleMarkRead}
-                  onDelete={handleDelete}
-                  onReassign={setReassignEmail}
-                  onSent={refetchEmails}
-                  onOpenCompose={onOpenCompose}
-                  older={older}
-                />
-              );
-            }
-            return (
-              <ThreadPaneScroller key={activeGroup.inbox}>
-                <ThreadInboxSection
-                  group={activeGroup}
-                  personEmail={activePersonEmail}
-                  internalDomains={internalDomains}
-                  isOlderExpanded={!!expandedOlder[activeGroup.inbox]}
-                  onToggleOlder={() =>
+        {loadFailed && (
+          <LoadError
+            message="Couldn't load these messages."
+            onRetry={() => void (activeGroup ? refetchEmails() : loadPerson())}
+            inline={!!activeGroup}
+            className={activeGroup ? undefined : "flex-1"}
+          />
+        )}
+        {activeGroup
+          ? (() => {
+              const mode = inboxModeMap.get(activeGroup.inbox) ?? "chat";
+              const older = hasOlder && (
+                <OlderMessages
+                  state={olderState}
+                  onLoad={() => {
                     setExpandedOlder((prev) => ({
                       ...prev,
-                      [activeGroup.inbox]: !prev[activeGroup.inbox],
-                    }))
-                  }
-                  onOpenHtml={setHtmlPreviewEmail}
-                  onMarkRead={handleMarkRead}
-                  onReply={setReplyToEmailId}
-                  onDelete={handleDelete}
-                  onReassign={setReassignEmail}
-                  older={older}
+                      [activeGroup.inbox]: true,
+                    }));
+                    void loadOlder();
+                  }}
                 />
-              </ThreadPaneScroller>
-            );
-          })()
-        ) : (
-          <div className="pt-empty flex-1">
-            No messages with this person yet.
-          </div>
-        )}
+              );
+              if (mode === "chat") {
+                return (
+                  <ChatInboxSection
+                    key={activeGroup.inbox}
+                    group={activeGroup}
+                    personEmail={activePersonEmail}
+                    people={customer?.people ?? [person]}
+                    conversationKey={person.email}
+                    internalDomains={internalDomains}
+                    onOpenHtml={setHtmlPreviewEmail}
+                    onMarkRead={handleMarkRead}
+                    onDelete={handleDelete}
+                    onReassign={setReassignEmail}
+                    onSent={refetchEmails}
+                    onOpenCompose={onOpenCompose}
+                    older={older}
+                  />
+                );
+              }
+              return (
+                <ThreadPaneScroller key={activeGroup.inbox}>
+                  <ThreadInboxSection
+                    group={activeGroup}
+                    personEmail={activePersonEmail}
+                    internalDomains={internalDomains}
+                    isOlderExpanded={!!expandedOlder[activeGroup.inbox]}
+                    onToggleOlder={() =>
+                      setExpandedOlder((prev) => ({
+                        ...prev,
+                        [activeGroup.inbox]: !prev[activeGroup.inbox],
+                      }))
+                    }
+                    onOpenHtml={setHtmlPreviewEmail}
+                    onMarkRead={handleMarkRead}
+                    onReply={setReplyToEmailId}
+                    onDelete={handleDelete}
+                    onReassign={setReassignEmail}
+                    older={older}
+                  />
+                </ThreadPaneScroller>
+              );
+            })()
+          : !loadFailed && (
+              <div className="pt-empty flex-1">
+                No messages with this person yet.
+              </div>
+            )}
 
         {/* Reply composer (thread mode) */}
         {replyToEmailId && (

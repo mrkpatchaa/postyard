@@ -53,7 +53,7 @@ import { useCommonSettings } from "@/lib/default-layout-settings";
 import { serverErrorMessage } from "@/lib/error-message";
 import { useDraftAutosave } from "@/lib/use-draft-autosave";
 import { useCopyOwner } from "@/lib/use-copy-owner";
-import { dropSending } from "@/lib/draft-copy";
+import { dropSending, sameCc } from "@/lib/draft-copy";
 import { keepAsDraft, returnText, type UnsentText } from "@/lib/unsent-text";
 import { getFromLabel } from "@/lib/format";
 import { sanitizeEmailHtml } from "@/lib/sanitize-html";
@@ -154,11 +154,16 @@ export default function ReplyComposer({
     bodyText,
     replyToEmailId: emailId,
   };
+  // The Cc it opens with ("Reply all"), once the message has loaded: without
+  // our own inboxes, we don't want to CC ourselves on a reply we're sending.
+  const [openedCc, setOpenedCc] = useState<CcEntry[]>([]);
+  const ccChanged = !sameCc(cc, openedCc);
   const { holdForSend } = useDraftAutosave({
     contextKey: draftSlot,
     // A template goes out without the typed reply, which stays a draft.
     enabled: !held || tab === "template",
-    isEmpty: bodyIsEmpty,
+    isEmpty: bodyIsEmpty && !(ccChanged && cc.length > 0),
+    touched: () => ccChanged,
     // After an Undo or a failed send the tray already holds the content;
     // don't let an older copy of the draft overwrite it.
     restore: !cameBack,
@@ -255,20 +260,15 @@ export default function ReplyComposer({
       .then(async (email) => {
         if (cancelled) return;
         setOriginalEmail(email);
-        if (
-          replyAll &&
-          email.cc &&
-          email.cc.length > 0 &&
-          !draftRestoredRef.current
-        ) {
-          // Drop our own inbox addresses from the suggested CC list — we
-          // don't want to CC ourselves on a reply we're sending.
+        if (replyAll && email.cc && email.cc.length > 0) {
           const ours = new Set(recipients.map((r) => r.toLowerCase()));
           const others = email.cc.filter(
             (c) => !ours.has(c.email.toLowerCase()),
           );
+          setOpenedCc(others);
           // An address can be typed already.
-          setCc((typed) => [...others, ...typed]);
+          if (!draftRestoredRef.current)
+            setCc((typed) => [...others, ...typed]);
         }
         // If we have a personId, fetch the person's recent emails in this inbox.
         if (email.personId) {
@@ -443,6 +443,7 @@ export default function ReplyComposer({
           ...casePayload,
           idempotencyKey,
           draft,
+          author: copyOwner?.userId,
         });
       },
       onUndo: () => {

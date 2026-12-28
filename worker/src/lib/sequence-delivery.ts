@@ -42,6 +42,15 @@ const enrollmentStatus = sql`(SELECT e.status
  */
 export const sequenceMailMaySend = sql`COALESCE(${enrollmentStatus}, 'active') = 'active'`;
 
+/**
+ * Whether an outbox row is no step that the provider accepted already: its Sent
+ * row is `sent` then, and `recordOlderRetries` ends the row. Goes in the same
+ * statement as the claim.
+ */
+export const sequenceMailUnsent = sql`(${outboxEmails.sequenceEmailId} IS NULL OR NOT EXISTS (
+  SELECT 1 FROM sent_emails s
+  WHERE s.id = ${outboxEmails.sentEmailId} AND s.status = 'sent'))`;
+
 /** Kept on the row, and answered to a manual retry, once that is so. */
 const stoppedMessage = sql<string>`'This message''s sequence enrollment is ' || ${enrollmentStatus} || ', so it is not sent.'`;
 

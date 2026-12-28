@@ -224,7 +224,12 @@ export default function ComposeForm({
       seconds: undoSettings.undoSendSeconds,
       send: async () => {
         const draft = await hold.draft();
-        await sendEmail({ ...payload, idempotencyKey, draft });
+        await sendEmail({
+          ...payload,
+          idempotencyKey,
+          draft,
+          author: copyOwner?.userId,
+        });
         dispatchEmailSent({ fromAddress, to: payload.to, origin: "compose" });
       },
       onUndo: () => {

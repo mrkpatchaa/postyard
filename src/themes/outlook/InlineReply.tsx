@@ -18,7 +18,7 @@ import {
 import { useUndoSendSetting } from "./sendUndo";
 import { useDraftAutosave } from "@/lib/use-draft-autosave";
 import { useCopyOwner } from "@/lib/use-copy-owner";
-import { dropSending } from "@/lib/draft-copy";
+import { dropSending, sameCc, thisSignIn } from "@/lib/draft-copy";
 import { returnText, type UnsentText } from "@/lib/unsent-text";
 import { dispatchEmailSent } from "@/lib/email-events";
 import { getFromLabel } from "@/lib/format";
@@ -56,18 +56,24 @@ export interface ReplyState {
 
 /**
  * Reopen a reply after Undo send: the reading pane for that conversation
- * picks it up (opening the conversation first if the user moved on).
+ * picks it up (opening the conversation first if the user moved on). It is for
+ * the person who wrote it: once their sign-in is over, nothing opens with it.
  */
-let pendingReopen: { itemKey: string; state: ReplyState } | null = null;
+let pendingReopen: {
+  itemKey: string;
+  state: ReplyState;
+  signIn: ReturnType<typeof thisSignIn>;
+} | null = null;
 export const REPLY_REOPEN_EVENT = "ol:reply-reopen";
 export function reopenReply(itemKey: string, state: ReplyState) {
-  pendingReopen = { itemKey, state };
+  pendingReopen = { itemKey, state, signIn: thisSignIn() };
   window.dispatchEvent(
     new CustomEvent(REPLY_REOPEN_EVENT, { detail: itemKey }),
   );
 }
 export function takePendingReopen(itemKey: string): ReplyState | null {
-  if (!pendingReopen || pendingReopen.itemKey !== itemKey) return null;
+  if (pendingReopen?.itemKey !== itemKey || pendingReopen.signIn.ended())
+    return null;
   const s = pendingReopen.state;
   pendingReopen = null;
   return s;
@@ -109,7 +115,13 @@ export default function InlineReply({
   const [fromAddress, setFromAddress] = useState(
     initial?.fromAddress ?? ownInbox ?? "",
   );
-  const [cc, setCc, ccInput] = useCc(initial?.cc);
+  // Reply all: copy the original Cc minus our own inboxes.
+  const openedCc = useMemo(() => {
+    if (mode !== "replyAll") return [];
+    const ours = new Set(recipients.map((r) => r.toLowerCase()));
+    return (email.cc ?? []).filter((c) => !ours.has(c.email.toLowerCase()));
+  }, [mode, email, recipients]);
+  const [cc, setCc, ccInput] = useCc(initial?.cc ?? openedCc);
   const [bodyHtml, setBodyHtml] = useState(initial?.bodyHtml ?? "");
   const [bodyText, setBodyText] = useState(initial?.bodyText ?? "");
   const [files, setFiles] = useState<File[]>(initial?.files ?? []);
@@ -122,12 +134,18 @@ export default function InlineReply({
     if (!fromAddress && fromOptions[0]) setFromAddress(fromOptions[0]);
   }, [fromOptions, fromAddress]);
 
-  // Reply all: copy the original Cc minus our own inboxes.
+  // Our inboxes can load after the reply has opened: only they go then, and
+  // what was typed meanwhile stays.
+  const shownCc = useRef(openedCc);
   useEffect(() => {
-    if (mode !== "replyAll" || restored.current || initial) return;
-    const ours = new Set(recipients.map((r) => r.toLowerCase()));
-    setCc((email.cc ?? []).filter((c) => !ours.has(c.email.toLowerCase())));
-  }, [mode, email, recipients]);
+    const left = new Set(openedCc.map((c) => c.email));
+    const ours = new Set(
+      shownCc.current.map((c) => c.email).filter((e) => !left.has(e)),
+    );
+    shownCc.current = openedCc;
+    if (!ours.size || restored.current || initial) return;
+    setCc((now) => now.filter((c) => !ours.has(c.email)));
+  }, [openedCc]);
 
   useEffect(() => {
     cardRef.current?.scrollIntoView({ block: "nearest" });
@@ -160,6 +178,7 @@ export default function InlineReply({
   const bodyIsEmpty = !bodyHtml || bodyHtml === "<p></p>";
   const copyOwner = useCopyOwner();
   const contextKey = `reply:${email.id}`;
+  const ccChanged = !sameCc(cc, openedCc);
   const draftValues = {
     fromAddress,
     to: replyCustomer(email, null)?.email,
@@ -171,7 +190,8 @@ export default function InlineReply({
   const { discard: discardDraft, holdForSend } = useDraftAutosave({
     contextKey,
     enabled: true,
-    isEmpty: bodyIsEmpty,
+    isEmpty: bodyIsEmpty && !(ccChanged && cc.length > 0),
+    touched: () => ccChanged,
     restore: !initial,
     text: initial?.text,
     values: draftValues,
@@ -228,7 +248,11 @@ export default function InlineReply({
       seconds: undoSettings.undoSendSeconds,
       label: "Sending reply…",
       send: async () => {
-        await replyToEmail(emailId, { ...payload, draft: await hold.draft() });
+        await replyToEmail(emailId, {
+          ...payload,
+          draft: await hold.draft(),
+          author: copyOwner?.userId,
+        });
         dispatchEmailSent({ fromAddress, to: counterpart, origin: "reply" });
       },
       onUndo: () => {

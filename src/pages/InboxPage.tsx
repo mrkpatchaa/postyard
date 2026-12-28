@@ -310,12 +310,6 @@ export default function InboxPage() {
     sortSpec.key,
   ]);
 
-  // Switching folder starts a fresh selection.
-  useEffect(() => {
-    setSelectedIds(new Set());
-    setSelectedConversationIds(new Set());
-  }, [queryFolder, filters.drafts, filters.sequenced]);
-
   // The current people query, derived from search + filters + sort + page.
   // Shared by the debounced auto-load below and the manual refresh path so
   // both always hit the same parameters.
@@ -354,6 +348,12 @@ export default function InboxPage() {
   // "Select all N": the selection is every row matching folderQuery.
   const [allMatching, setAllMatching] = useState(false);
   useEffect(() => setAllMatching(false), [folderQuery]);
+  // The rows checked by hand are rows on the screen: another page, search,
+  // filter or order starts a fresh selection.
+  useEffect(() => {
+    setSelectedIds(new Set());
+    setSelectedConversationIds(new Set());
+  }, [peopleQuery]);
 
   // Fetch the people list at the InboxPage level so both Table view
   // (PeopleTable) and List view (PersonList sidebar) see the same data.

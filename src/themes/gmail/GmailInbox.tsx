@@ -15,8 +15,6 @@ import {
   deletePerson,
   setCategoryOverride,
   fetchPerson,
-  fetchPersonEmails,
-  markEmailRead,
   type Email,
   type GroupedItem,
   type MailCategory,
@@ -32,6 +30,7 @@ import {
   canArchiveRow,
   fetchHasReceived,
 } from "@/lib/archive-rows";
+import { markRowsUnread, setMessagesRead } from "@/lib/folder-actions";
 import { createRowClickGuard } from "@/lib/row-click-guard";
 import { useAnnounceResults, useAnnounceSelected } from "@/lib/announce";
 import { useBranding } from "@/lib/branding";
@@ -129,25 +128,6 @@ function dedupe(list: GroupedItem[]): GroupedItem[] {
     out.push(it);
   }
   return out;
-}
-
-async function latestReceivedId(
-  item: GroupedItem,
-  inTrash: boolean,
-): Promise<string | null> {
-  const emails: Email[] =
-    item.type === "person"
-      ? (
-          await fetchPersonEmails(item.id, {
-            limit: 50,
-            trashed: inTrash || !!item.trashedAt,
-          })
-        ).emails
-      : (await fetchConversationEmails(item.id)).emails;
-  const received = emails
-    .filter((e) => e.type === "received")
-    .sort((a, b) => b.timestamp - a.timestamp);
-  return received[0]?.id ?? null;
 }
 
 const ACTIONS: InlineMode[] = ["reply", "replyAll", "forward"];
@@ -416,15 +396,22 @@ export default function GmailInbox() {
   // "Select all N conversations": refs for every matching row (server).
   const [allRefs, setAllRefs] = useState<MailItemRef[] | null>(null);
   const [allLoading, setAllLoading] = useState(false);
+  // Counts the selections: "all" is answered late, and only for its own one.
+  const selection = useRef(0);
+  const endAll = useCallback(() => {
+    selection.current++;
+    setAllRefs(null);
+    setAllLoading(false);
+  }, []);
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
   // The row cursor only shows once the keyboard is used, like Gmail.
   const [kbdNav, setKbdNav] = useState(false);
   const anchorRef = useRef<number | null>(null);
   useEffect(() => {
     setSelectedKeys(new Set());
-    setAllRefs(null);
+    endAll();
     anchorRef.current = null;
-  }, [queryKey, list.page]);
+  }, [queryKey, list.page, endAll]);
   const pageSelected = displayed.filter((it) => selectedKeys.has(itemKey(it)));
   const selected = pageSelected;
   useAnnounceSelected(allRefs?.length ?? selected.length);
@@ -476,7 +463,7 @@ export default function GmailInbox() {
 
   const toggleSelect = useCallback(
     (item: GroupedItem, range = false) => {
-      setAllRefs(null);
+      endAll();
       const idx = displayed.findIndex((it) => itemKey(it) === itemKey(item));
       setSelectedKeys((prev) => {
         const next = new Set(prev);
@@ -495,12 +482,12 @@ export default function GmailInbox() {
       });
       anchorRef.current = idx;
     },
-    [displayed],
+    [displayed, endAll],
   );
 
   const selectPreset = useCallback(
     (p: SelectPreset) => {
-      setAllRefs(null);
+      endAll();
       const pick = (f: (it: GroupedItem) => boolean) =>
         setSelectedKeys(new Set(displayed.filter(f).map(itemKey)));
       switch (p) {
@@ -518,12 +505,12 @@ export default function GmailInbox() {
           return pick((it) => !it.starred);
       }
     },
-    [displayed],
+    [displayed, endAll],
   );
 
   const clearSelection = () => {
     setSelectedKeys(new Set());
-    setAllRefs(null);
+    endAll();
   };
 
   /* ── dialogs & menus ── */
@@ -580,7 +567,7 @@ export default function GmailInbox() {
         keys.forEach((k) => next.delete(k));
         return next;
       });
-      setAllRefs(null);
+      endAll();
     }
   };
 
@@ -611,6 +598,31 @@ export default function GmailInbox() {
       leavesInbox ? "remove" : { archivedAt: Math.floor(Date.now() / 1000) },
     );
     leaveIfOpen(its);
+  };
+
+  /** Undo of read or unread: only the messages that the change was made to. */
+  const setReadUndo = (
+    rows: GroupedItem[],
+    changed: Promise<string[]>,
+    isRead: boolean,
+  ) =>
+    list.setUndo(async () => {
+      list.setUndo(null);
+      try {
+        await setMessagesRead(await changed, isRead);
+        list.readStateChanged(rows);
+        for (const row of rows)
+          patchLocal([row], { unreadCount: row.unreadCount });
+        list.refresh();
+      } catch {
+        showToast({ kind: "error", message: "Couldn't undo" });
+      }
+    });
+
+  /** The rows that "mark unread" is for, as the list shows them. */
+  const unreadScope = {
+    recipient: state.label ?? undefined,
+    trashed: state.folder === "trash",
   };
 
   const act: RowActions = {
@@ -705,32 +717,26 @@ export default function GmailInbox() {
     markRead: (its) => {
       const unread = its.filter((i) => i.unreadCount > 0);
       if (!unread.length) return;
-      void list.actions.markRead(unread);
+      const changed = list.actions.markRead(unread);
       patchLocal(unread, { unreadCount: 0 });
-      list.setUndo(() => void act.markUnread(unread));
+      setReadUndo(unread, changed, false);
     },
     markShown: (item, emailIds, opts) => {
-      void list.actions.markShown(item, emailIds).then((unreadCount) => {
-        if (unreadCount !== null) patchLocal([item], { unreadCount });
+      const changed = new Promise<string[]>((resolve) => {
+        void list.actions
+          .markShown(item, emailIds, resolve)
+          .then((unreadCount) => {
+            if (unreadCount !== null) patchLocal([item], { unreadCount });
+          });
       });
-      if (opts?.opened) list.setUndo(() => void act.markUnread([item]));
+      if (opts?.opened) setReadUndo([item], changed, false);
     },
     markUnread: async (its) => {
       try {
-        const ids = await Promise.all(
-          its.map((it) => latestReceivedId(it, state.folder === "trash")),
-        );
-        await Promise.all(
-          ids
-            .filter((x): x is string => !!x)
-            .map((id) => markEmailRead(id, false)),
-        );
+        const changed = await markRowsUnread(its, unreadScope);
         list.readStateChanged(its);
         patchLocal(its, { unreadCount: 1 });
-        list.setUndo(() => {
-          void list.actions.markRead(its, { quiet: true });
-          patchLocal(its, { unreadCount: 0 });
-        });
+        setReadUndo(its, Promise.resolve(changed), true);
         showToast({
           kind: "info",
           message:
@@ -858,23 +864,7 @@ export default function GmailInbox() {
     markUnread: async () => {
       const refs = allRefs ?? [];
       try {
-        for (let i = 0; i < refs.length; i += 8) {
-          const ids = await Promise.all(
-            refs
-              .slice(i, i + 8)
-              .map((r) =>
-                latestReceivedId(
-                  r as unknown as GroupedItem,
-                  state.folder === "trash",
-                ),
-              ),
-          );
-          await Promise.all(
-            ids
-              .filter((x): x is string => !!x)
-              .map((id) => markEmailRead(id, false)),
-          );
-        }
+        await markRowsUnread(refs, unreadScope);
         showToast({
           kind: "info",
           message: `${refs.length} conversations marked as unread`,
@@ -1698,14 +1688,18 @@ export default function GmailInbox() {
           allSelected={!!allRefs}
           loading={allLoading}
           onSelectAll={() => {
+            const asked = ++selection.current;
+            const current = () => asked === selection.current;
             setAllLoading(true);
             list
               .fetchAll()
-              .then((all) => setAllRefs(all))
-              .catch(() =>
-                showToast({ kind: "error", message: "Could not select all" }),
+              .then((all) => current() && setAllRefs(all))
+              .catch(
+                () =>
+                  current() &&
+                  showToast({ kind: "error", message: "Could not select all" }),
               )
-              .finally(() => setAllLoading(false));
+              .finally(() => current() && setAllLoading(false));
           }}
           onClear={clearSelection}
         />

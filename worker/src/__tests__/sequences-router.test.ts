@@ -925,9 +925,9 @@ describe("sequences router", () => {
       const db = getDb();
       const member = await seedMember();
       const sequenceId = await createSequence(apiKey, "Welcome", "shared");
-      const enroll = (personEmail: string) =>
+      const enroll = (personEmail: string, key = member) =>
         authFetch(`/api/sequences/${sequenceId}/enroll`, {
-          apiKey: member,
+          apiKey: key,
           method: "POST",
           body: JSON.stringify({ personEmail, fromAddress: MINE }),
         });
@@ -947,12 +947,28 @@ describe("sequences router", () => {
       }
 
       await db.delete(emailTemplates).where(eq(emailTemplates.slug, "shared"));
-      const refused = await enroll("b@test.com");
+      // Only an admin still sees the sequence, and what is wrong with it.
+      expect((await enroll("b@test.com")).status).toBe(404);
+      const refused = await enroll("b@test.com", apiKey);
       expect(refused.status).toBe(400);
       expect(await refused.json()).toEqual({
         error: 'Template "shared" not found',
       });
       expect(await db.select().from(sequenceEnrollments)).toHaveLength(1);
+
+      const ask = (path: string, key: string) =>
+        authFetch(`/api/sequences${path}`, { apiKey: key });
+      expect(await (await ask("", member)).json()).toEqual([]);
+      expect(await (await ask("", apiKey)).json()).toHaveLength(1);
+      const hidden = await ask(
+        `/people/${created.enrollment.personId}/enrollment`,
+        member,
+      );
+      expect(await hidden.json()).toMatchObject({
+        enrollment: { variables: {} },
+        sequenceName: null,
+        scheduledEmails: [],
+      });
     });
   });
 

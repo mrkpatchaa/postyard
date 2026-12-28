@@ -9,6 +9,7 @@ import {
 import { useState } from "react";
 import { InlineComposer, type InlineMode } from "@/themes/gmail/InlineComposer";
 import OutlookInlineReply, {
+  reopenReply,
   takePendingReopen,
   type ReplyInitial,
 } from "@/themes/outlook/InlineReply";
@@ -23,6 +24,7 @@ import {
   deleteDraft,
   type Email,
 } from "@/lib/api";
+import { endOtherSignIn } from "@/lib/draft-copy";
 import { showToast } from "@/lib/toast";
 
 /**
@@ -268,6 +270,16 @@ describe("Outlook layout: the send key", () => {
     expect(keyOf(mReply.mock.calls[1])).toBe(key);
     expect(mReply.mock.calls[0]![1]).toMatchObject({ recipient: "sender" });
     expect(mReply.mock.calls[1]![1]).toMatchObject({ recipient: "sender" });
+  });
+
+  it("a reply that comes back opens only for the person who wrote it", () => {
+    const reply = { email: original, mode: "reply" as const };
+    reopenReply("item_1", reply);
+    expect(takePendingReopen("item_1")).toBe(reply);
+
+    reopenReply("item_1", reply);
+    endOtherSignIn();
+    expect(takePendingReopen("item_1")).toBeNull();
   });
 
   it("a new message's retry after a failure reuses the key", async () => {

@@ -14,6 +14,7 @@ import {
 import {
   sequenceMailMaySend,
   sequenceMailStopped,
+  sequenceMailUnsent,
 } from "../lib/sequence-delivery";
 import {
   assertInboxAllowed,
@@ -470,6 +471,7 @@ outboxRouter.openapi(retryRoute, async (c) => {
         eq(outboxEmails.id, id),
         outboxRowMaySend,
         sequenceMailMaySend,
+        sequenceMailUnsent,
         // The status guard also covers a row that became held since the read.
         row.status === "failed"
           ? eq(outboxEmails.status, "failed")
@@ -486,6 +488,11 @@ outboxRouter.openapi(retryRoute, async (c) => {
       .from(outboxEmails)
       .where(and(eq(outboxEmails.id, id), sql`NOT ${outboxRowMaySend}`));
     if (stopped) return c.json({ error: CAMPAIGN_STOPPED_MESSAGE }, 409);
+    const [accepted] = await db
+      .select({ id: outboxEmails.id })
+      .from(outboxEmails)
+      .where(and(eq(outboxEmails.id, id), sql`NOT ${sequenceMailUnsent}`));
+    if (accepted) return c.json({ error: ALREADY_ACCEPTED }, 409);
     const stoppedStep = await sequenceMailStopped(db, id);
     if (stoppedStep) return c.json({ error: stoppedStep }, 409);
     return c.json({ outcome: "pending" as const }, 200);

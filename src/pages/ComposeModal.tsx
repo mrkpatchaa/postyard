@@ -39,7 +39,7 @@ import { answerOf, sendWithUndo } from "@/lib/undo-send";
 import { useCommonSettings } from "@/lib/default-layout-settings";
 import { useDraftAutosave } from "@/lib/use-draft-autosave";
 import { useCopyOwner } from "@/lib/use-copy-owner";
-import { dropSending, keepSending } from "@/lib/draft-copy";
+import { dropSending, keepSending, sameCc } from "@/lib/draft-copy";
 import { returnText, takeFiles, type UnsentText } from "@/lib/unsent-text";
 import { replySubject } from "@/lib/subject";
 import { dispatchEmailSent } from "@/lib/email-events";
@@ -406,9 +406,12 @@ export default function ComposeModal({
   // Restore only on a plain open — an explicit prefill (e.g. the chat
   // "open in compose" handoff) should win over a stale draft.
   // A reply opens with its people and its subject.
+  const ccChanged = !sameCc(cc, shown?.cc);
   const composeIsEmpty =
     bodyIsEmpty &&
-    (!!replyTo || (!to.trim() && !subject.trim() && cc.length === 0));
+    (replyTo
+      ? !ccChanged || cc.length === 0
+      : !to.trim() && !subject.trim() && cc.length === 0);
   const hasPrefill = !!(
     prefill &&
     (prefill.replyTo
@@ -449,7 +452,7 @@ export default function ComposeModal({
     restore: open && !hasPrefill,
     text: prefill?.text,
     session: prefill,
-    touched: () => touched.current,
+    touched: () => touched.current || ccChanged,
     values: draftValues,
     onRestore: (draft, notice) => {
       if (notice) setError(notice);
@@ -524,16 +527,16 @@ export default function ComposeModal({
     const context = sendContext;
     const idempotencyKey = beginSend(context);
     const draftKey = contextKey;
+    const author = copyOwner?.userId;
 
     const deliver = async (draft?: SentDraft) => {
+      const sent = { ...payload, idempotencyKey, draft, author };
       if (replyTo)
         await replyToEmail(replyTo.emailId, {
-          ...payload,
+          ...sent,
           recipient: replyTo.recipient,
-          idempotencyKey,
-          draft,
         });
-      else await sendEmail({ ...payload, to, subject, idempotencyKey, draft });
+      else await sendEmail({ ...sent, to, subject });
     };
     const origin = replyTo ? "reply" : "compose";
 

@@ -100,7 +100,11 @@ describe("rows shared between a granted and a private inbox", () => {
     it("a member marks only the granted inbox's rows read", async () => {
       const { member } = await users();
       await seedConversation();
-      expect(await mark(member)).toEqual({ success: true, affected: 1 });
+      expect(await mark(member)).toEqual({
+        success: true,
+        affected: 1,
+        emailIds: ["c-granted"],
+      });
       expect(await unread(["c-granted", "c-private"])).toEqual({
         "c-granted": false,
         "c-private": true,
@@ -110,7 +114,9 @@ describe("rows shared between a granted and a private inbox", () => {
     it("an admin marks every row read", async () => {
       const { admin } = await users();
       await seedConversation();
-      expect(await mark(admin)).toEqual({ success: true, affected: 2 });
+      const { emailIds, ...answer } = await mark(admin);
+      expect(answer).toEqual({ success: true, affected: 2 });
+      expect(emailIds.sort()).toEqual(["c-granted", "c-private"]);
       expect(await unread(["c-granted", "c-private"])).toEqual({
         "c-granted": false,
         "c-private": false,
@@ -262,7 +268,7 @@ describe("rows shared between a granted and a private inbox", () => {
         method: "POST",
         body: JSON.stringify({ personIds: ["p-both"], recipient: PRIVATE }),
       });
-      expect(denied).toEqual({ success: true, affected: 0 });
+      expect(denied).toEqual({ success: true, affected: 0, emailIds: [] });
       expect(await unread(["m-granted", "m-private"])).toEqual({
         "m-granted": true,
         "m-private": true,

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import { env } from "cloudflare:workers";
+import worker from "../index";
 import {
   applyMigrations,
   cleanDb,
@@ -18,6 +19,36 @@ import { MAX_VARIABLE_DEPTH } from "../lib/template-variables-schema";
 /** Builds a value nested `n` array-levels deep, terminating in a string leaf. */
 function buildNestedArray(n: number): unknown {
   return n <= 0 ? "leaf" : [buildNestedArray(n - 1)];
+}
+
+/** The database, where `first` happens right before a template is written. */
+function changedBefore(first: () => Promise<unknown>): D1Database {
+  const late = (statement: any): any =>
+    new Proxy(statement, {
+      get(target, prop) {
+        const value = target[prop];
+        if (typeof value !== "function") return value;
+        if (prop === "bind")
+          return (...args: unknown[]) => late(value.apply(target, args));
+        return async (...args: unknown[]) => {
+          await first();
+          return value.apply(target, args);
+        };
+      },
+    });
+  return new Proxy(env.DB, {
+    get(target, prop) {
+      if (prop === "prepare")
+        return (query: string) => {
+          const statement = target.prepare(query);
+          return /^(update|delete from) "email_templates"/.test(query)
+            ? late(statement)
+            : statement;
+        };
+      const value = (target as any)[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
 
 describe("email templates router", () => {
@@ -269,6 +300,56 @@ describe("email templates router", () => {
       });
       expect(good.status).toBe(200);
     });
+  });
+
+  it.each([
+    ["PUT", "changed", { subject: "From elsewhere", updatedAt: 9e9 }],
+    ["PUT", "replaced", { id: "tmpl-new", subject: "From elsewhere" }],
+    ["DELETE", "changed", { subject: "From elsewhere", updatedAt: 9e9 }],
+    ["DELETE", "replaced", { id: "tmpl-new", subject: "From elsewhere" }],
+  ])(
+    "%s leaves a template alone that was %s since it was read",
+    async (method, _, change) => {
+      await createTestTemplate({ slug: "welcome" });
+      const DB = changedBefore(() =>
+        getDb().update(emailTemplates).set(change),
+      );
+      const res = await worker.fetch!(
+        new Request("http://localhost/api/email-templates/welcome", {
+          method,
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+          },
+          ...(method === "PUT"
+            ? { body: JSON.stringify({ name: "Mine" }) }
+            : {}),
+        }) as never,
+        { ...(env as object), DB } as never,
+        { waitUntil() {}, passThroughOnException() {}, props: {} } as never,
+      );
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { error: string }).error).toContain(
+        "changed somewhere else",
+      );
+      expect(await getDb().select().from(emailTemplates)).toMatchObject([
+        { name: "Welcome", ...change },
+      ]);
+    },
+  );
+
+  it("gives every update a version of its own, also within one second", async () => {
+    const { updatedAt } = await createTestTemplate({ slug: "welcome" });
+    const versions = [updatedAt];
+    for (const name of ["One", "Two"]) {
+      const res = await authFetch("/api/email-templates/welcome", {
+        apiKey,
+        method: "PUT",
+        body: JSON.stringify({ name }),
+      });
+      versions.push(((await res.json()) as any).updatedAt);
+    }
+    expect(new Set(versions).size).toBe(3);
   });
 
   describe("DELETE /api/email-templates/:slug", () => {

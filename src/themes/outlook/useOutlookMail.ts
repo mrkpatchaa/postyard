@@ -6,8 +6,6 @@ import {
   fetchConversationEmails,
   fetchGroupedPeople,
   fetchPerson,
-  fetchPersonEmails,
-  markEmailRead,
   undoMailState,
   updateMailState,
   type DraftListItem,
@@ -18,7 +16,7 @@ import {
   type MailStateUndoStep,
   setCategoryOverride,
 } from "@/lib/api";
-import { markFolderRead, pinUndo } from "@/lib/folder-actions";
+import { markFolderRead, markRowsUnread, pinUndo } from "@/lib/folder-actions";
 import { emptyTrash } from "./folderOps";
 import { REPLY_REOPEN_EVENT } from "./InlineReply";
 import { usePreferences } from "@/lib/preferences";
@@ -689,23 +687,10 @@ export function useOutlookMail() {
       list.readStateChanged(items);
       list.patchLocal(items, { unreadCount: 1 });
       try {
-        await Promise.all(
-          items.map(async (it) => {
-            const emails =
-              it.type === "person"
-                ? (
-                    await fetchPersonEmails(it.id, {
-                      limit: 25,
-                      trashed: !!it.trashedAt || serverFolder === "trash",
-                    })
-                  ).emails
-                : (await fetchConversationEmails(it.id)).emails;
-            const latest = [...emails]
-              .sort((a, b) => b.timestamp - a.timestamp)
-              .find((e) => e.type === "received");
-            if (latest) await markEmailRead(latest.id, false);
-          }),
-        );
+        await markRowsUnread(items, {
+          recipient: query.recipient,
+          trashed: serverFolder === "trash",
+        });
         list.loadStats();
       } catch (e) {
         showToast({

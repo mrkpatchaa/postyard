@@ -205,6 +205,36 @@ describe("people router", () => {
     });
   });
 
+  it("POST /api/people/mark-read names what was unread for the caller, and only that", async () => {
+    await createTestPerson({ id: "s1", email: "a@test.com" });
+    for (const id of ["seen", "never", "again"])
+      await createTestEmail({
+        id,
+        personId: "s1",
+        messageId: `${id}@test.com`,
+      });
+    const patch = (id: string, isRead: boolean) =>
+      authFetch(`/api/emails/${id}`, {
+        apiKey,
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isRead }),
+      });
+    await patch("seen", true);
+    // Read, and then marked unread by the caller.
+    await patch("again", true);
+    await patch("again", false);
+
+    const res = await authFetch("/api/people/mark-read", {
+      apiKey,
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ personIds: ["s1"] }),
+    });
+    const { emailIds } = (await res.json()) as { emailIds: string[] };
+    expect(emailIds.sort()).toEqual(["again", "never"]);
+  });
+
   describe("GET /api/people/grouped?personId=", () => {
     it("returns only that person's row, in the caller's inboxes", async () => {
       const { apiKey: memberKey } = await createTestUser({

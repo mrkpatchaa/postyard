@@ -288,6 +288,12 @@ messages loaded in the open inbox tab. All of them call
 calls it without, and covers the whole conversation. A group conversation loads
 in full and is marked in full.
 
+That call and `POST /api/conversations/mark-read` answer with `emailIds`: the
+messages that were unread for you before. The Gmail layout's Undo of read and
+unread changes back only those messages. **Mark as unread** on a row is for the
+newest message received in it; in a list of one inbox, for the newest of that
+inbox.
+
 ### Folders
 
 - **All**: at least one eligible message not trashed.

@@ -63,6 +63,7 @@ import EmailHtmlModal from "@/components/EmailHtmlModal";
 import ImageAttachments, {
   splitAttachments,
 } from "@/components/ImageAttachments";
+import { MAYBE_SENT } from "@/lib/draft-copy";
 import type { ComposePrefill } from "@/pages/ComposeModal";
 import { cn } from "@/lib/utils";
 import { canArchiveRow } from "@/lib/archive-rows";
@@ -446,7 +447,7 @@ interface Props {
   stats: Stats | null;
   act: RowActions;
   onBack: () => void;
-  onCompose: (prefill?: ComposePrefill) => void;
+  onCompose: (prefill?: ComposePrefill, contextKey?: string) => void;
   /** "3 of 230" + older/newer. */
   position?: { index: number; total: number };
   onPrev?: () => void;
@@ -1279,13 +1280,14 @@ export default function Conversation({
                   onPopOut={(cur) => {
                     setInline(null);
                     if (inline.mode === "forward") {
-                      onCompose({
-                        from: inboxOf(target) ?? undefined,
-                        to: cur.to || undefined,
-                        cc: cur.cc,
-                        subject: `Fwd: ${cleanSubject(target.subject ?? subject)}`,
-                        bodyHtml: cur.bodyHtml,
-                      });
+                      onCompose(
+                        {
+                          ...cur,
+                          subject: `Fwd: ${cleanSubject(target.subject ?? subject)}`,
+                          ...(cur.text?.key ? { error: MAYBE_SENT } : {}),
+                        },
+                        cur.text && `forward:${target.id}`,
+                      );
                     } else {
                       setReplyTo({
                         id: target.id,

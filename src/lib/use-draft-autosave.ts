@@ -9,6 +9,7 @@ import {
   readInterrupted,
   readSending,
   registerComposer,
+  sameCc,
   sameValues,
   textId,
 } from "@/lib/draft-copy";
@@ -89,8 +90,9 @@ interface UseDraftAutosaveOptions {
    */
   session?: unknown;
   /**
-   * Whether something that is no text was changed since the composer opened: a
-   * draft that loads late does not replace that either.
+   * Whether something that `isEmpty` does not count (the sender, a removed
+   * recipient) was changed since the composer opened: a draft that loads late
+   * does not replace that either.
    */
   touched?: () => boolean;
   /** Debounce before writing, in ms. */
@@ -140,10 +142,6 @@ function draftOf(contextKey: string, values: DraftValues, at: number): Draft {
     updatedAt: at,
   };
 }
-
-/** The same people in the same order: a missing name is an empty one. */
-const sameCc = (a?: CcEntry[] | null, b?: CcEntry[] | null) =>
-  textId({ cc: a ?? [] }) === textId({ cc: b ?? [] });
 
 /** Whether a composer shows the server's draft as it is there. */
 function showsDraft(values: DraftValues, draft: Draft): boolean {
@@ -547,6 +545,19 @@ export function useDraftAutosave({
     );
   }
 
+  /**
+   * The text goes on in another composer, which opens with what this returns:
+   * closing this one saves nothing. Undefined when nothing is written yet.
+   */
+  function handOff(): UnsentText | undefined {
+    if (isEmptyRef.current) return undefined;
+    if (timer.current) clearTimeout(timer.current);
+    if (publishTimer.current) clearTimeout(publishTimer.current);
+    keep();
+    clearedRef.current = true;
+    return textRef.current;
+  }
+
   /** Deletes the draft, then closes the composer. It stays open on a failure. */
   function discard(ui: {
     close: () => void;
@@ -561,5 +572,5 @@ export function useDraftAutosave({
     });
   }
 
-  return { clear, holdForSend, closeAndKeep, discard, status };
+  return { clear, holdForSend, closeAndKeep, handOff, discard, status };
 }

@@ -279,32 +279,48 @@ export async function visibleRows(
   return out;
 }
 
+type SeenFilter = Pick<
+  MessageQuery,
+  "personIds" | "conversationIds" | "inboxes" | "messageRefs"
+>;
+
 /**
- * Mark as seen, for one user, the received messages they have not seen among
- * some people's or conversations' mail (the inbox list's "mark read"). The
- * caller still updates `emails.is_read`; this is what the list's unread count
- * reads (docs/mailbox-state.md § Rows in the inbox list).
+ * The received messages that one user has not seen among some people's or
+ * conversations' mail. A message they never touched follows `emails.is_read`,
+ * so "mark read" asks before it changes that.
  */
-export async function markSeenForViewer(
+export async function unseenForViewer(
   db: DrizzleD1Database<any>,
   userId: string,
   allowed: AllowedInboxes,
-  filter: Pick<
-    MessageQuery,
-    "personIds" | "conversationIds" | "inboxes" | "messageRefs"
-  >,
-): Promise<void> {
+  filter: SeenFilter,
+): Promise<string[]> {
   const built = buildMessageQuerySql(allowed, {
     ...filter,
     viewer: { userId },
     unseen: true,
     limit: null,
   });
-  if (!built) return;
+  if (!built) return [];
   const rows = await db.all<{ id: string }>(
     sql`SELECT id FROM (${built.statement}) WHERE kind = 'received'`,
   );
-  const refs: MessageRef[] = rows.map((r) => ({ kind: "received", id: r.id }));
+  return rows.map((r) => r.id);
+}
+
+/**
+ * Mark those as seen (the inbox list's "mark read"). The caller still updates
+ * `emails.is_read`; this is what the list's unread count reads
+ * (docs/mailbox-state.md § Rows in the inbox list).
+ */
+export async function markSeenForViewer(
+  db: DrizzleD1Database<any>,
+  userId: string,
+  allowed: AllowedInboxes,
+  filter: SeenFilter,
+): Promise<void> {
+  const ids = await unseenForViewer(db, userId, allowed, filter);
+  const refs: MessageRef[] = ids.map((id) => ({ kind: "received", id }));
   for (let start = 0; start < refs.length; start += MESSAGE_REFS_PER_QUERY) {
     await setUserState(
       db,
