@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A forward keeps its one draft.** Moving a forward to the full window in the Gmail layout goes on with the same draft.
 - **A message goes out as the person who pressed Send, or not at all.** A reply that comes back opens only for the person who wrote it.
 - **Nothing typed gets lost while a save runs.** The template editor takes no typing until the save is over, and **Write HTML** in a campaign waits for it.
-- **A conversation says when its messages could not be loaded.** In the default layout it shows "Couldn't load these messages." with **Try again**.
+- **A conversation says when its messages could not be loaded.** In the default layout it shows "Couldn't load these messages." with **Try again**. Another person's page starts empty, and linked addresses can be changed once they are loaded.
 - **A template is changed only as it was read.** `PUT` and `DELETE /api/email-templates/{slug}` answer `409` when the template was changed, deleted or replaced while the request ran.
 - **A sequence step that was accepted is not sent again.** **Retry** and **Cancel** in the outbox answer `409` for it, and its Sent copy stays sent.
 

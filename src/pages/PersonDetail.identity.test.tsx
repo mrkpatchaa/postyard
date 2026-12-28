@@ -65,19 +65,18 @@ const person = {
   linkedCount: 1,
 };
 
-function renderDetail() {
-  return render(
-    <MemoryRouter>
-      <AgentContextProvider>
-        <PersonDetail
-          person={person}
-          onEmailRead={() => {}}
-          onEmailDelete={() => {}}
-        />
-      </AgentContextProvider>
-    </MemoryRouter>,
-  );
-}
+const detail = (shown = person) => (
+  <MemoryRouter>
+    <AgentContextProvider>
+      <PersonDetail
+        person={shown}
+        onEmailRead={() => {}}
+        onEmailDelete={() => {}}
+      />
+    </AgentContextProvider>
+  </MemoryRouter>
+);
+const renderDetail = () => render(detail());
 
 describe("PersonDetail identity graph", () => {
   beforeEach(() => {
@@ -129,6 +128,31 @@ describe("PersonDetail identity graph", () => {
       expect(screen.queryByText("Couldn't load these messages.")).toBeNull();
     },
   );
+
+  it("shows nothing of the person before when the next one's links fail to load", async () => {
+    const { rerender } = renderDetail();
+    await screen.findByTestId("unlink-address-person-2");
+    fireEvent.click(screen.getByTestId("link-address-button"));
+
+    api.fetchCustomerByPerson.mockRejectedValueOnce(new Error("offline"));
+    rerender(detail({ ...person, id: "person-9", email: "nine@example.com" }));
+    await screen.findByText("Couldn't load these messages.");
+    const linked = screen.getByTestId("linked-addresses");
+    expect(linked.textContent).toContain("nine@example.com");
+    expect(linked.textContent).not.toContain("two@example.com");
+    expect(screen.queryByTestId("unlink-address-person-2")).toBeNull();
+    expect(screen.queryByTestId("link-address-picker")).toBeNull();
+    const link = screen.getByTestId("link-address-button");
+    expect(link).toHaveProperty("disabled", true);
+
+    api.fetchCustomerByPerson.mockResolvedValue({ customer: null });
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByText("No messages with this person yet.");
+    expect(screen.getByTestId("link-address-button")).toHaveProperty(
+      "disabled",
+      false,
+    );
+  });
 
   it("shows linked chips and defaults the customer timeline to all addresses", async () => {
     renderDetail();

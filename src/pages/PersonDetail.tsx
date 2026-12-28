@@ -139,7 +139,12 @@ function inboxLabel(email: string): string {
   return email.slice(0, at);
 }
 
-export default function PersonDetail({
+/** Everything here is about one person: another one starts from nothing. */
+export default function PersonDetail(props: PersonDetailProps) {
+  return <OnePerson key={props.person.id} {...props} />;
+}
+
+function OnePerson({
   person,
   onEmailRead,
   onEmailDelete,
@@ -193,7 +198,9 @@ export default function PersonDetail({
     Array<{ email: string; displayName: string | null }>
   >([]);
   const [activeInbox, setActiveInbox] = useState<string | null>(null);
-  const [customer, setCustomer] = useState<Customer | null>(null);
+  // Undefined until it is known who the person is linked to: no link can be
+  // changed before.
+  const [customer, setCustomer] = useState<Customer | null>();
   const [allAddresses, setAllAddresses] = useState(false);
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkQuery, setLinkQuery] = useState("");
@@ -258,7 +265,7 @@ export default function PersonDetail({
   }
 
   /** `replace`: other addresses are covered now, so nothing loaded stays. */
-  async function refetchEmails(
+  async function showEmails(
     useAllAddresses = allAddresses,
     opts?: { replace?: boolean },
   ) {
@@ -283,6 +290,10 @@ export default function PersonDetail({
     }
   }
 
+  /** The messages again, once it is known whose they are. */
+  const refetchEmails = () =>
+    customer === undefined ? loadPerson() : showEmails();
+
   /** Who the person is linked to, and with that which messages to show. */
   const loadId = useRef(0);
   async function loadPerson() {
@@ -295,7 +306,7 @@ export default function PersonDetail({
       setCustomer(identity.customer);
       const useAllAddresses = identity.customer !== null;
       setAllAddresses(useAllAddresses);
-      await refetchEmails(useAllAddresses, { replace: true });
+      await showEmails(useAllAddresses, { replace: true });
     } catch {
       if (id === loadId.current) setLoadFailed(true);
     } finally {
@@ -319,7 +330,9 @@ export default function PersonDetail({
   }, [person.id, trashed]);
 
   useEffect(() => {
-    if (refreshKey) refetchEmails();
+    // The first load is under way.
+    if (loading && customer === undefined) return;
+    if (refreshKey) void refetchEmails();
   }, [refreshKey]);
 
   useEffect(() => {
@@ -372,7 +385,7 @@ export default function PersonDetail({
       setAllAddresses(true);
       setLinkOpen(false);
       setLinkQuery("");
-      await refetchEmails(true, { replace: true });
+      await showEmails(true, { replace: true });
     } catch (error) {
       setLinkError(
         error instanceof Error ? error.message : "Couldn't link addresses",
@@ -388,14 +401,14 @@ export default function PersonDetail({
     setCustomer(identity.customer);
     const useAllAddresses = identity.customer !== null;
     setAllAddresses(useAllAddresses);
-    await refetchEmails(useAllAddresses, { replace: true });
+    await showEmails(useAllAddresses, { replace: true });
   }
 
   async function handleAllAddressesChange(value: boolean) {
     setAllAddresses(value);
     setLoading(true);
     try {
-      await refetchEmails(value, { replace: true });
+      await showEmails(value, { replace: true });
     } finally {
       setLoading(false);
     }
@@ -761,8 +774,9 @@ export default function PersonDetail({
           <button
             type="button"
             data-testid="link-address-button"
+            disabled={customer === undefined}
             onClick={() => setLinkOpen((open) => !open)}
-            className="inline-flex items-center gap-1 rounded-[6px] border border-border bg-card px-2 py-1 text-[11px] font-medium text-text-secondary hover:bg-bg-muted"
+            className="inline-flex items-center gap-1 rounded-[6px] border border-border bg-card px-2 py-1 text-[11px] font-medium text-text-secondary hover:bg-bg-muted disabled:opacity-50"
           >
             <Link2 size={11} />
             Link
@@ -911,7 +925,7 @@ export default function PersonDetail({
         {loadFailed && (
           <LoadError
             message="Couldn't load these messages."
-            onRetry={() => void (activeGroup ? refetchEmails() : loadPerson())}
+            onRetry={() => void refetchEmails()}
             inline={!!activeGroup}
             className={activeGroup ? undefined : "flex-1"}
           />
