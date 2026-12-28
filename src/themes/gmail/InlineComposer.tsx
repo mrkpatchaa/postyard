@@ -13,13 +13,20 @@ import { replyCustomer } from "@/components/saved-replies/customer";
 import SavedRepliesButton from "@/components/saved-replies/SavedRepliesButton";
 import { useSavedReplies } from "@/components/saved-replies/useSavedReplies";
 import CcInput, { ccProblem, useCc } from "@/components/CcInput";
-import { replyToEmail, sendEmail, type CcEntry, type Email } from "@/lib/api";
+import { replyToEmail, type CcEntry, type Email } from "@/lib/api";
 import { dispatchEmailSent } from "@/lib/email-events";
 import { sanitizeEmailHtml } from "@/lib/sanitize-html";
 import MailHtml from "@/components/MailHtml";
 import { useDraftAutosave } from "@/lib/use-draft-autosave";
 import { useCopyOwner } from "@/lib/use-copy-owner";
-import { dropSending, hasSignedOut, sameCc } from "@/lib/draft-copy";
+import { dropSending, sameCc } from "@/lib/draft-copy";
+import {
+  endForward,
+  forwardFailure,
+  forwardKey,
+  forwardRecipients,
+  sendForward,
+} from "@/lib/forward-send";
 import { keepAsDraft, returnText, type UnsentText } from "@/lib/unsent-text";
 import { sendWithUndo } from "@/lib/undo-send";
 import { showToast } from "@/lib/toast";
@@ -53,10 +60,6 @@ interface Identity {
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-// A forward goes to each recipient with its own key derived from the
-// message's; a retry skips the recipients its earlier attempts reached.
-const forwarded = new Map<string, Set<string>>();
 
 /**
  * Gmail's inline reply / forward box at the bottom of a conversation. It
@@ -240,10 +243,7 @@ export function InlineComposer({
     const finalBody = signature
       ? `${bodyHtml}<div data-signature>${signature}</div>`
       : bodyHtml;
-    const recipients = to
-      .split(/[,;\s]+/)
-      .map((x) => x.trim())
-      .filter(Boolean);
+    const recipients = forwardRecipients(to);
     if (isForward) {
       if (!recipients.length || !recipients.every((r) => EMAIL_RE.test(r))) {
         setError("Add a valid recipient");
@@ -260,14 +260,14 @@ export function InlineComposer({
     const payloadCc = showCc && cc.length ? cc : undefined;
     const text = bodyText.trim() ? { bodyText } : {};
     const idempotencyKey = beginSend(sendContext);
-    /** A forward is one request per recipient. */
-    const keyFor = (r: string) => `${idempotencyKey}:${encodeURIComponent(r)}`;
     // The draft is kept until the real send succeeds. This save replaces the
     // close-flush, and the draft goes once sent unless a newer one took the
     // slot.
     const hold = holdForSend(idempotencyKey, {
       save: true,
-      ...(isForward ? { lastKey: keyFor(recipients.at(-1)!) } : {}),
+      ...(isForward
+        ? { lastKey: forwardKey(idempotencyKey, recipients.at(-1)!) }
+        : {}),
     });
     const comeBack = (outcome: "undone" | { failed: unknown }) => {
       hold.release();
@@ -289,26 +289,15 @@ export function InlineComposer({
       send: async () => {
         const draft = await hold.draft();
         if (isForward) {
-          const reached = forwarded.get(idempotencyKey) ?? new Set<string>();
-          forwarded.set(idempotencyKey, reached);
-          for (const r of recipients) {
-            if (reached.has(r)) continue;
-            if (hasSignedOut(copyOwner))
-              throw new Error("You signed out before it was sent to everyone.");
-            await sendEmail({
-              idempotencyKey: keyFor(r),
-              author: copyOwner?.userId,
-              // It is a draft until everyone was sent to.
-              ...(r === recipients.at(-1) ? { draft } : {}),
-              to: r,
-              fromAddress,
-              cc: payloadCc,
-              subject: `Fwd: ${subject}`,
-              bodyHtml: finalBody,
-              ...text,
-            });
-            reached.add(r);
-          }
+          await sendForward(copyOwner, idempotencyKey, recipients, {
+            author: copyOwner?.userId,
+            draft,
+            fromAddress,
+            cc: payloadCc,
+            subject: `Fwd: ${subject}`,
+            bodyHtml: finalBody,
+            ...text,
+          });
         } else {
           await replyToEmail(target.id, {
             bodyHtml: finalBody,
@@ -324,13 +313,13 @@ export function InlineComposer({
       },
       onUndo: () => {
         finishSend(sendContext, idempotencyKey, "undone");
-        forwarded.delete(idempotencyKey);
+        endForward(idempotencyKey);
         comeBack("undone");
       },
       onSent: () => {
         finishSend(sendContext, idempotencyKey, "sent");
         dropSending(copyOwner, idempotencyKey);
-        forwarded.delete(idempotencyKey);
+        endForward(idempotencyKey);
         void hold.deleteIfUnchanged();
         dispatchEmailSent({
           fromAddress,
@@ -350,7 +339,7 @@ export function InlineComposer({
             message: "Message not sent",
             description: problem,
           });
-        comeBack({ failed: e });
+        comeBack(forwardFailure(idempotencyKey, e));
       },
     });
   };
