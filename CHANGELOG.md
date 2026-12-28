@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-28
+
+### Upgrading
+
+- `npx postyard@latest upgrade` applies the new migrations and deploys. If you deploy from a clone, run `yarn install`, then apply migrations `0103` to `0108` with `yarn db:migrate:prod` **before** deploying: without them, the people search and sequences do not work.
+- If something that receives your webhooks looks for `SaaSMail-Webhook/1`, change it to `Postyard-Webhook/1` first.
+- Members can no longer change sequences, the blocklist, or templates outside their inboxes: that now takes an admin. Read the blocklist before you use **Delete blocked mail**, because rules that members added earlier still count.
+
 ### Changed
 
 - **Single-letter shortcuts can be turned off.** One key archives, stars or trashes mail, which speech input can press by accident. **Settings → Keyboard shortcuts → Use single-letter shortcuts** turns them off in all three layouts and in `/mail`, on every device. They are on by default, start working once your settings have loaded, and are left out of tooltips and menus while they are off. Enter, Escape, the arrows, ⌘K and ⌘ + Enter always work. See [docs/appearance.md](docs/appearance.md#keyboard-and-screen-readers).
@@ -1054,7 +1062,8 @@ and admin tooling all changed; the data model is unchanged.
 - Demo deploy mode (`deploy:demo`) for DB-only demo instances.
 - Project scaffolding: Vite build, Vitest tests, Prettier, Husky + lint-staged, TypeScript strict mode.
 
-[Unreleased]: https://github.com/mrkpatchaa/postyard/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/mrkpatchaa/postyard/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/mrkpatchaa/postyard/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/mrkpatchaa/postyard/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/mrkpatchaa/postyard/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/mrkpatchaa/postyard/releases/tag/v1.0.0
