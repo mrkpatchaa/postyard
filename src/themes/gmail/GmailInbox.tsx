@@ -959,7 +959,7 @@ export default function GmailInbox() {
         else if (target === "starred") a.star(items, true);
         else if (target === "snoozed") a.pickSnooze(items);
         else if (target === "trash") a.requestDelete(items);
-        setSelectedKeys(new Set());
+        clearSelection();
       }),
     [],
   );

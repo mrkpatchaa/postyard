@@ -17,6 +17,7 @@ import {
   markPeopleRead,
 } from "@/lib/api";
 import { showToast } from "@/lib/toast";
+import { dropOn } from "@/themes/gmail/dnd";
 import GmailInbox from "@/themes/gmail/GmailInbox";
 
 /** What the read actions and "Select all" of the Gmail list are made to. */
@@ -33,6 +34,7 @@ vi.mock("@/lib/api", async (original) => ({
   markEmailsRead: vi.fn(async () => {}),
   markItemsUnread: vi.fn(),
   markPeopleRead: vi.fn(),
+  updateMailState: vi.fn(async () => ({ data: [], undo: [] })),
 }));
 vi.mock("@/lib/preferences", () => ({
   usePreferences: () => ({ accountKnown: true, setPreferences }),
@@ -189,6 +191,28 @@ it("says so when no conversation has a message to mark unread", async () => {
       message: "Nothing to mark as unread",
     }),
   );
+});
+
+it("Select all that is answered after a drop selects nothing", async () => {
+  list([person("p1", 0), person("p2", 0)], 60);
+  let answer = (_: never) => {};
+  vi.mocked(fetchGroupedIds).mockReturnValue(
+    new Promise((resolve) => (answer = resolve)),
+  );
+  open();
+  const first = await screen.findByRole("checkbox", { name: /Person p1/ });
+  fireEvent.click(first);
+  fireEvent.click(screen.getByRole("checkbox", { name: /Person p2/ }));
+  fireEvent.click(screen.getByRole("button", { name: /Select all 60/ }));
+  fireEvent.dragStart(first.closest("[draggable=true]")!, {
+    dataTransfer: { setData: () => {}, setDragImage: () => {} },
+  });
+  act(() => dropOn("starred"));
+  await act(async () =>
+    answer({ data: [{ type: "person", id: "x" }] } as never),
+  );
+  expect(first).toHaveProperty("checked", false);
+  expect(screen.queryByRole("button", { name: "Clear selection" })).toBeNull();
 });
 
 it("Select all that is answered after the selection changed selects nothing", async () => {

@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **A sequence with a deleted template is for admins only.** For a member it is missing, like a sequence on another inbox's template: not listed, `404`, and an enrollment shows no name, steps or variables but can be cancelled. An admin sees it and can repair it. See [docs/sequences.md](docs/sequences.md).
-- **A selection is for the rows on the screen.** In the default layout, another page, search, filter or order clears the rows you checked. **Select all N** stays on from page to page, and ends with another search or filter. In the Gmail layout, "Select all" that answers after you changed the selection selects nothing.
+- **A selection is for the rows on the screen.** In the default layout, another page, search, filter or order clears the rows you checked. **Select all N** stays on from page to page, and ends with another search or filter. In the Gmail layout, "Select all" that answers after you changed the selection, or dropped it on a folder, selects nothing.
 
 ### Fixed
 
