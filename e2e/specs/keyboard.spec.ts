@@ -216,6 +216,7 @@ test.describe("keyboard", () => {
     page,
     api,
   }) => {
+    test.slow(); // It loads ten pages.
     const changes = await catchChanges(page);
     for (const on of [true, false]) {
       await setPreferences(api, { common: { singleLetterShortcuts: on } });

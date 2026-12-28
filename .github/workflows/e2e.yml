@@ -9,6 +9,11 @@ jobs:
   playwright:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Each part has its own server and database.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     steps:
       - uses: actions/checkout@v7
 
@@ -56,7 +61,7 @@ jobs:
         run: yarn playwright install --with-deps chromium
 
       - name: Run E2E suite
-        run: yarn test:e2e
+        run: yarn test:e2e --shard=${{ matrix.part }}/2
         env:
           CI: "true"
 
@@ -64,6 +69,6 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.part }}
           path: playwright-report/
           retention-days: 7
