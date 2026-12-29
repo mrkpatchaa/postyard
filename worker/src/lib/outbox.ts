@@ -32,6 +32,7 @@ import {
   senderUnlessStopped,
   sequenceMailMaySend,
   sequenceMailStopped,
+  sequenceMailUnsent,
   settleStoppedSequenceMail,
 } from "./sequence-delivery";
 
@@ -541,7 +542,8 @@ export async function drainHeldOutbox(
 /**
  * Claim and re-attempt a single outbox row. Returns the resolution, or
  * null when the row couldn't be claimed (already resolved, status
- * `failed`, not due — e.g. a concurrent processor got there first — or its
+ * `failed`, not due — e.g. a concurrent processor got there first — or it is a
+ * sequence step that was accepted already, or its
  * campaign was cancelled or its enrollment stopped: `settleStoppedCampaignMail`
  * and `settleStoppedSequenceMail` end such a row), or when the enrollment
  * stopped during the attempt, which ends the row.
@@ -572,6 +574,7 @@ export async function attemptOutboxRow(
         lte(outboxEmails.nextRetryAt, now),
         outboxRowMaySend,
         sequenceMailMaySend,
+        sequenceMailUnsent,
       ),
     )
     .returning();

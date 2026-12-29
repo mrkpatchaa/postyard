@@ -10,6 +10,7 @@ import {
   createTestSentEmail,
   authFetch,
   getDb,
+  withWriteBefore,
 } from "./helpers";
 import { blocklist } from "../db/blocklist.schema";
 import { inboxPermissions } from "../db/inbox-permissions.schema";
@@ -203,6 +204,55 @@ describe("people router", () => {
       // The admin still has e2, e3 and the private one.
       expect(await unread(apiKey)).toBe(3);
     });
+  });
+
+  it("POST /api/people/mark-read names what was unread for the caller, and only that", async () => {
+    await createTestPerson({ id: "s1", email: "a@test.com" });
+    for (const id of ["seen", "never", "again"])
+      await createTestEmail({
+        id,
+        personId: "s1",
+        messageId: `${id}@test.com`,
+      });
+    const patch = (id: string, isRead: boolean) =>
+      authFetch(`/api/emails/${id}`, {
+        apiKey,
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isRead }),
+      });
+    await patch("seen", true);
+    // Read, and then marked unread by the caller.
+    await patch("again", true);
+    await patch("again", false);
+
+    const res = await authFetch("/api/people/mark-read", {
+      apiKey,
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ personIds: ["s1"] }),
+    });
+    const { emailIds } = (await res.json()) as { emailIds: string[] };
+    expect(emailIds.sort()).toEqual(["again", "never"]);
+  });
+
+  it("POST /api/people/mark-read leaves out what was read before it wrote", async () => {
+    await createTestPerson({ id: "s1", email: "a@test.com" });
+    for (const id of ["mine", "elsewhere"])
+      await createTestEmail({
+        id,
+        personId: "s1",
+        messageId: `${id}@test.com`,
+      });
+    const post = (path: string, method: string, body: object) =>
+      authFetch(path, { apiKey, method, body: JSON.stringify(body) });
+    // Another window reads one right before this request writes.
+    const res = await withWriteBefore(
+      /^\s*(update "?emails|insert into "?message_user_state)/i,
+      () => post("/api/emails/elsewhere", "PATCH", { isRead: true }),
+      () => post("/api/people/mark-read", "POST", { personIds: ["s1"] }),
+    );
+    expect(await res.json()).toMatchObject({ emailIds: ["mine"] });
   });
 
   describe("GET /api/people/grouped?personId=", () => {

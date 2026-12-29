@@ -288,6 +288,17 @@ messages loaded in the open inbox tab. All of them call
 calls it without, and covers the whole conversation. A group conversation loads
 in full and is marked in full.
 
+That call and `POST /api/conversations/mark-read` answer with `emailIds`: the
+messages that were unread for you and that it marked read. **Mark as unread**
+on a row calls `POST /api/mail-state/unread` with `items` (1–100
+`{ type, id }` rows), `folder` (`all`, `inbox`, `archive`, `snoozed` or
+`trash`) and `recipient` (one inbox). It marks the newest received message of
+each row, among the row's own messages in that folder and in the inboxes you can
+see, and answers with `items`, the rows that have such a message, and
+`emailIds`, the messages that were read for you before. The Gmail layout's Undo
+of read and unread changes back only the messages in `emailIds`. When one of
+several requests fails, what the others changed stays and can be undone.
+
 ### Folders
 
 - **All**: at least one eligible message not trashed.
@@ -333,10 +344,12 @@ The app replays them through `POST /api/messages/mailbox-state`,
 touches what the action changed. Undo of a pin puts back only the pins it
 flipped, for Select all N too: `GET /api/people/grouped/ids` returns each
 row's `pinned` (and `hasReceived`). If a whole-folder action fails part-way, the app drops its
-Undo and refetches the list and counts. In the Gmail and Outlook layouts, Undo
-(`z`, Ctrl+Z) is available at once, while the action is still in flight, and
-applies once the action's answer arrives; if the action fails, there is
-nothing to undo.
+Undo and refetches the list and counts. Undo (`z`, Ctrl+Z) is available at
+once, while the action is still in flight, and applies once the action's answer
+arrives; if the action fails, there is nothing to undo. The **Undo** button of a
+notice undoes its own action, once, whatever you did since. In the default and
+Gmail layouts `z` is for the last action only: after one that has no Undo, there
+is nothing to undo.
 
 ### Delete forever and Empty Trash
 

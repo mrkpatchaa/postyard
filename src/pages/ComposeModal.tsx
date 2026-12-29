@@ -39,8 +39,16 @@ import { answerOf, sendWithUndo } from "@/lib/undo-send";
 import { useCommonSettings } from "@/lib/default-layout-settings";
 import { useDraftAutosave } from "@/lib/use-draft-autosave";
 import { useCopyOwner } from "@/lib/use-copy-owner";
-import { dropSending, keepSending } from "@/lib/draft-copy";
+import { dropSending, keepSending, sameCc } from "@/lib/draft-copy";
 import { returnText, takeFiles, type UnsentText } from "@/lib/unsent-text";
+import {
+  endForward,
+  forwardFailure,
+  forwardKey,
+  forwardRecipients,
+  isForward,
+  sendForward,
+} from "@/lib/forward-send";
 import { replySubject } from "@/lib/subject";
 import { dispatchEmailSent } from "@/lib/email-events";
 import {
@@ -267,11 +275,14 @@ export default function ComposeModal({
     bodyHtml,
     attachmentBytes: files.reduce((s, f) => s + f.size, 0),
   };
+  // A forward can go to several people.
+  const findProblem = () =>
+    (isForward(null, contextKey) ? forwardRecipients(to) : [])
+      .map((each) => sendProblem({ ...message, to: each }))
+      .find(Boolean) ?? sendProblem(message);
   // It goes once its field is right.
   const problemText =
-    problem && sendProblem(message)?.field === problem.field
-      ? problem.text
-      : "";
+    problem && findProblem()?.field === problem.field ? problem.text : "";
 
   // Sanitize the signature once per change, then reuse for both the
   // preview pane and the outbound concatenation. The server also
@@ -406,9 +417,12 @@ export default function ComposeModal({
   // Restore only on a plain open — an explicit prefill (e.g. the chat
   // "open in compose" handoff) should win over a stale draft.
   // A reply opens with its people and its subject.
+  const ccChanged = !sameCc(cc, shown?.cc);
   const composeIsEmpty =
     bodyIsEmpty &&
-    (!!replyTo || (!to.trim() && !subject.trim() && cc.length === 0));
+    (replyTo
+      ? !ccChanged || cc.length === 0
+      : !to.trim() && !subject.trim() && cc.length === 0);
   const hasPrefill = !!(
     prefill &&
     (prefill.replyTo
@@ -449,7 +463,7 @@ export default function ComposeModal({
     restore: open && !hasPrefill,
     text: prefill?.text,
     session: prefill,
-    touched: () => touched.current,
+    touched: () => touched.current || ccChanged,
     values: draftValues,
     onRestore: (draft, notice) => {
       if (notice) setError(notice);
@@ -486,7 +500,7 @@ export default function ComposeModal({
 
   function handleSend() {
     if (sending || noInbox) return;
-    const found = sendProblem(message);
+    const found = findProblem();
     setProblem(found);
     if (found) return focusField(found.field);
     if (!replyTo && !subjectIsMeant(subject)) return focusField("subject");
@@ -524,16 +538,25 @@ export default function ComposeModal({
     const context = sendContext;
     const idempotencyKey = beginSend(context);
     const draftKey = contextKey;
+    const author = copyOwner?.userId;
+    const forwardTo =
+      !replyTo && isForward(copyOwner, contextKey, idempotencyKey)
+        ? forwardRecipients(to)
+        : null;
 
     const deliver = async (draft?: SentDraft) => {
+      const sent = { ...payload, idempotencyKey, draft, author };
       if (replyTo)
         await replyToEmail(replyTo.emailId, {
-          ...payload,
+          ...sent,
           recipient: replyTo.recipient,
-          idempotencyKey,
-          draft,
         });
-      else await sendEmail({ ...payload, to, subject, idempotencyKey, draft });
+      else if (forwardTo)
+        await sendForward(copyOwner, idempotencyKey, forwardTo, {
+          ...sent,
+          subject,
+        });
+      else await sendEmail({ ...sent, to, subject });
     };
     const origin = replyTo ? "reply" : "compose";
 
@@ -544,6 +567,7 @@ export default function ComposeModal({
       answerOf(() => deliver())
         .then(() => {
           finishSend(context, idempotencyKey, "sent");
+          endForward(idempotencyKey);
           dropSending(copyOwner, idempotencyKey);
           dispatchEmailSent({ fromAddress, to, origin });
           clearDraft().catch(() => {});
@@ -563,7 +587,11 @@ export default function ComposeModal({
     // Undo Send: the composer closes at once without saving the message
     // over its draft (a new message must not reopen it), the saved draft is
     // kept until the message goes, and Undo reopens it from the snapshot.
-    const hold = holdForSend(idempotencyKey);
+    const hold = holdForSend(idempotencyKey, {
+      ...(forwardTo
+        ? { lastKey: forwardKey(idempotencyKey, forwardTo.at(-1)!) }
+        : {}),
+    });
     onClose();
     sendWithUndo({
       seconds: undoSendSeconds,
@@ -571,6 +599,7 @@ export default function ComposeModal({
       send: async () => deliver(await hold.draft()),
       onUndo: () => {
         finishSend(context, idempotencyKey, "undone");
+        endForward(idempotencyKey);
         hold.release();
         const text = returnText(
           copyOwner,
@@ -583,6 +612,7 @@ export default function ComposeModal({
       },
       onSent: () => {
         finishSend(context, idempotencyKey, "sent");
+        endForward(idempotencyKey);
         dropSending(copyOwner, idempotencyKey);
         dispatchEmailSent({ fromAddress, to, origin });
         // The message went out: drop its draft, unless a newer draft (the
@@ -599,7 +629,7 @@ export default function ComposeModal({
           idempotencyKey,
           draftKey,
           draftValues,
-          { failed: sendError },
+          forwardFailure(idempotencyKey, sendError),
         );
         const error = sendKeyProblem(sendError, context) ?? failure;
         onReopen({ ...snapshot, text, error }, draftKey);

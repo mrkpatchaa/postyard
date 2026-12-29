@@ -142,7 +142,7 @@ async function handToOutbox(
 
 /**
  * An older version wrote the Sent row of an accepted retry first and deleted
- * the outbox row last: one still waiting next to a `sent` row went out.
+ * the outbox row last: one left next to a `sent` row went out.
  */
 export async function recordOlderRetries(db: Db): Promise<void> {
   const accepted = await db
@@ -160,7 +160,10 @@ export async function recordOlderRetries(db: Db): Promise<void> {
     )
     .innerJoin(sentEmails, eq(sentEmails.id, outboxEmails.sentEmailId))
     .where(
-      and(eq(outboxEmails.status, "pending"), eq(sentEmails.status, "sent")),
+      and(
+        inArray(outboxEmails.status, ["pending", "failed"]),
+        eq(sentEmails.status, "sent"),
+      ),
     )
     .limit(SETTLE_LIMIT);
   for (const row of accepted) {

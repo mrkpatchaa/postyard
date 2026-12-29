@@ -13,13 +13,20 @@ import { replyCustomer } from "@/components/saved-replies/customer";
 import SavedRepliesButton from "@/components/saved-replies/SavedRepliesButton";
 import { useSavedReplies } from "@/components/saved-replies/useSavedReplies";
 import CcInput, { ccProblem, useCc } from "@/components/CcInput";
-import { replyToEmail, sendEmail, type CcEntry, type Email } from "@/lib/api";
+import { replyToEmail, type CcEntry, type Email } from "@/lib/api";
 import { dispatchEmailSent } from "@/lib/email-events";
 import { sanitizeEmailHtml } from "@/lib/sanitize-html";
 import MailHtml from "@/components/MailHtml";
 import { useDraftAutosave } from "@/lib/use-draft-autosave";
 import { useCopyOwner } from "@/lib/use-copy-owner";
-import { dropSending, hasSignedOut } from "@/lib/draft-copy";
+import { dropSending, sameCc } from "@/lib/draft-copy";
+import {
+  endForward,
+  forwardFailure,
+  forwardKey,
+  forwardRecipients,
+  sendForward,
+} from "@/lib/forward-send";
 import { keepAsDraft, returnText, type UnsentText } from "@/lib/unsent-text";
 import { sendWithUndo } from "@/lib/undo-send";
 import { showToast } from "@/lib/toast";
@@ -30,6 +37,7 @@ import {
   sendKeyProblem,
 } from "@/lib/send-key";
 import { cn } from "@/lib/utils";
+import type { ComposePrefill } from "@/pages/ComposeModal";
 import { Avatar } from "./ui";
 
 export type InlineMode = "reply" | "replyAll" | "forward";
@@ -52,10 +60,6 @@ interface Identity {
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-// A forward goes to each recipient with its own key derived from the
-// message's; a retry skips the recipients its earlier attempts reached.
-const forwarded = new Map<string, Set<string>>();
 
 /**
  * Gmail's inline reply / forward box at the bottom of a conversation. It
@@ -106,7 +110,8 @@ export function InlineComposer({
   onModeChange: (m: InlineMode) => void;
   onClose: () => void;
   onSent: () => void;
-  onPopOut: (current: { bodyHtml: string; to: string; cc: CcEntry[] }) => void;
+  /** A forward goes on in the window it opens, with its draft (`text`). */
+  onPopOut: (current: ComposePrefill) => void;
 }) {
   const isForward = mode === "forward";
   const ours = useMemo(
@@ -133,6 +138,10 @@ export function InlineComposer({
   const [cc, setCc, ccInput] = useCc(
     () => initial?.cc ?? (mode === "replyAll" ? replyAllCc : []),
   );
+  // The Cc that this reply type opens with.
+  const [openedCc, setOpenedCc] = useState(() =>
+    mode === "replyAll" ? replyAllCc : [],
+  );
   const [showCc, setShowCc] = useState(
     initial?.showCc ?? (mode === "replyAll" && cc.length > 0),
   );
@@ -156,6 +165,7 @@ export function InlineComposer({
     const added = cc.filter((c) => !replyAll.has(c.email.toLowerCase()));
     const next = mode === "replyAll" ? [...replyAllCc, ...added] : added;
     setCc(next);
+    setOpenedCc(mode === "replyAll" ? replyAllCc : []);
     setShowCc(next.length > 0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
@@ -194,10 +204,14 @@ export function InlineComposer({
         bodyText,
         replyToEmailId: target.id,
       };
-  const { discard, holdForSend } = useDraftAutosave({
+  const ccChanged = !sameCc(cc, openedCc);
+  const { discard, handOff, holdForSend } = useDraftAutosave({
     contextKey,
     enabled: true,
-    isEmpty: isForward ? bodyHtml === forwardHtml || empty : empty,
+    isEmpty:
+      !(ccChanged && cc.length > 0) &&
+      (isForward ? !to.trim() && (bodyHtml === forwardHtml || empty) : empty),
+    touched: () => ccChanged,
     restore,
     text: initial?.text,
     values: draftValues,
@@ -205,9 +219,9 @@ export function InlineComposer({
       if (notice) setError(notice);
       if (d.bodyHtml) setBodyHtml(d.bodyHtml);
       if (d.bodyText) setBodyText(d.bodyText);
-      if (d.cc?.length) {
+      if (d.cc) {
         setCc(d.cc);
-        setShowCc(true);
+        setShowCc(d.cc.length > 0);
       }
       if (d.fromAddress) setFromAddress(d.fromAddress);
       if (isForward && d.toAddress) setTo(d.toAddress);
@@ -229,10 +243,7 @@ export function InlineComposer({
     const finalBody = signature
       ? `${bodyHtml}<div data-signature>${signature}</div>`
       : bodyHtml;
-    const recipients = to
-      .split(/[,;\s]+/)
-      .map((x) => x.trim())
-      .filter(Boolean);
+    const recipients = forwardRecipients(to);
     if (isForward) {
       if (!recipients.length || !recipients.every((r) => EMAIL_RE.test(r))) {
         setError("Add a valid recipient");
@@ -249,14 +260,14 @@ export function InlineComposer({
     const payloadCc = showCc && cc.length ? cc : undefined;
     const text = bodyText.trim() ? { bodyText } : {};
     const idempotencyKey = beginSend(sendContext);
-    /** A forward is one request per recipient. */
-    const keyFor = (r: string) => `${idempotencyKey}:${encodeURIComponent(r)}`;
     // The draft is kept until the real send succeeds. This save replaces the
     // close-flush, and the draft goes once sent unless a newer one took the
     // slot.
     const hold = holdForSend(idempotencyKey, {
       save: true,
-      ...(isForward ? { lastKey: keyFor(recipients.at(-1)!) } : {}),
+      ...(isForward
+        ? { lastKey: forwardKey(idempotencyKey, recipients.at(-1)!) }
+        : {}),
     });
     const comeBack = (outcome: "undone" | { failed: unknown }) => {
       hold.release();
@@ -278,25 +289,15 @@ export function InlineComposer({
       send: async () => {
         const draft = await hold.draft();
         if (isForward) {
-          const reached = forwarded.get(idempotencyKey) ?? new Set<string>();
-          forwarded.set(idempotencyKey, reached);
-          for (const r of recipients) {
-            if (reached.has(r)) continue;
-            if (hasSignedOut(copyOwner))
-              throw new Error("You signed out before it was sent to everyone.");
-            await sendEmail({
-              idempotencyKey: keyFor(r),
-              // It is a draft until everyone was sent to.
-              ...(r === recipients.at(-1) ? { draft } : {}),
-              to: r,
-              fromAddress,
-              cc: payloadCc,
-              subject: `Fwd: ${subject}`,
-              bodyHtml: finalBody,
-              ...text,
-            });
-            reached.add(r);
-          }
+          await sendForward(copyOwner, idempotencyKey, recipients, {
+            author: copyOwner?.userId,
+            draft,
+            fromAddress,
+            cc: payloadCc,
+            subject: `Fwd: ${subject}`,
+            bodyHtml: finalBody,
+            ...text,
+          });
         } else {
           await replyToEmail(target.id, {
             bodyHtml: finalBody,
@@ -306,18 +307,19 @@ export function InlineComposer({
             recipient: "sender",
             idempotencyKey,
             draft,
+            author: copyOwner?.userId,
           });
         }
       },
       onUndo: () => {
         finishSend(sendContext, idempotencyKey, "undone");
-        forwarded.delete(idempotencyKey);
+        endForward(idempotencyKey);
         comeBack("undone");
       },
       onSent: () => {
         finishSend(sendContext, idempotencyKey, "sent");
         dropSending(copyOwner, idempotencyKey);
-        forwarded.delete(idempotencyKey);
+        endForward(idempotencyKey);
         void hold.deleteIfUnchanged();
         dispatchEmailSent({
           fromAddress,
@@ -337,7 +339,7 @@ export function InlineComposer({
             message: "Message not sent",
             description: problem,
           });
-        comeBack({ failed: e });
+        comeBack(forwardFailure(idempotencyKey, e));
       },
     });
   };
@@ -416,7 +418,16 @@ export function InlineComposer({
             className="gm-icon-btn gm-sm"
             aria-label="Pop out reply"
             title="Pop out reply"
-            onClick={() => onPopOut({ bodyHtml, to, cc })}
+            onClick={() =>
+              onPopOut({
+                from: fromAddress || undefined,
+                to: to || undefined,
+                cc,
+                bodyHtml,
+                bodyText,
+                text: isForward ? handOff() : undefined,
+              })
+            }
             data-testid="gmail-inline-popout"
           >
             <Maximize2 size={16} />

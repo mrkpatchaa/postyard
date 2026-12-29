@@ -10,7 +10,8 @@ Build multi-step drip campaigns. Enroll a contact into a sequence and Postyard s
 sequences; a member gets `403`. A member sees, and enrolls contacts in, the
 sequences whose templates they may [all use](templates.md): a sequence with a
 step on a template of another inbox is not listed for them and answers `404`,
-also when that step is skipped. To open one to a member, clear the template's
+also when that step is skipped. So does one with a step whose template was
+deleted, and only an admin can repair it. To open one to a member, clear the template's
 inbox or give the member that inbox. Members enroll from their own inboxes, and
 see and cancel only the enrollments that send from those; the **Sequenced** filter
 of the inbox counts only those too. When such an enrollment

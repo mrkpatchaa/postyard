@@ -6,6 +6,7 @@ import {
   assertInboxAllowed,
   inboxFilter,
   jsonList,
+  type AllowedInboxes,
 } from "../lib/inbox-permissions";
 import { emailTemplates } from "../db/email-templates.schema";
 import { json200Response, json201Response } from "../lib/helpers";
@@ -257,6 +258,30 @@ emailTemplatesRouter.openapi(getTemplateRoute, async (c) => {
   return c.json(rows[0], 200);
 });
 
+const TEMPLATE_CHANGED_ERROR =
+  "This template was changed somewhere else meanwhile. Reload the page to see the change, or try again to apply yours.";
+const templateChangedResponse = {
+  409: {
+    description:
+      "The template was changed, deleted or replaced while this request ran. Nothing was done.",
+    content: { "application/json": { schema: ErrorSchema } },
+  },
+};
+
+/**
+ * The very version that a request read, and only while the caller may still use
+ * it. Every update gives a template an `updatedAt` of its own.
+ */
+const sameVersion = (
+  allowed: AllowedInboxes,
+  read: { id: string; updatedAt: number },
+) =>
+  and(
+    eq(emailTemplates.id, read.id),
+    eq(emailTemplates.updatedAt, read.updatedAt),
+    inboxFilter(allowed, emailTemplates.fromAddress),
+  );
+
 const updateTemplateRoute = createRoute({
   method: "put",
   path: "/{slug}",
@@ -294,6 +319,7 @@ const updateTemplateRoute = createRoute({
       content: { "application/json": { schema: ErrorSchema } },
     },
     ...templateNotFoundResponse,
+    ...templateChangedResponse,
     422: {
       description:
         "An HTML template cannot be converted to blocks. The reverse conversion is allowed and is one-way.",
@@ -360,8 +386,7 @@ emailTemplatesRouter.openapi(updateTemplateRoute, async (c) => {
     fromAddress: _from,
     ...rest
   } = updates;
-  // The right is part of the statement too, in case an admin moves the
-  // template to another inbox at the same moment.
+  // The body above was made from the version that was read.
   const updated = await db
     .update(emailTemplates)
     .set({
@@ -372,17 +397,12 @@ emailTemplatesRouter.openapi(updateTemplateRoute, async (c) => {
       format: resolved.format,
       bodyHtml: resolved.bodyHtml,
       bodyJson: resolved.bodyJson,
-      updatedAt: now,
+      updatedAt: Math.max(now, existing[0].updatedAt + 1),
     })
-    .where(
-      and(
-        eq(emailTemplates.slug, slug),
-        inboxFilter(allowed, emailTemplates.fromAddress),
-      ),
-    )
+    .where(sameVersion(allowed, existing[0]))
     .returning();
   if (updated.length === 0) {
-    return c.json({ error: "Template not found" }, 404);
+    return c.json({ error: TEMPLATE_CHANGED_ERROR }, 409);
   }
   return c.json(updated[0], 200);
 });
@@ -405,6 +425,7 @@ const deleteTemplateRoute = createRoute({
       content: { "application/json": { schema: ErrorSchema } },
     },
     ...templateNotFoundResponse,
+    ...templateChangedResponse,
   },
 });
 
@@ -428,15 +449,10 @@ emailTemplatesRouter.openapi(deleteTemplateRoute, async (c) => {
 
   const deleted = await db
     .delete(emailTemplates)
-    .where(
-      and(
-        eq(emailTemplates.slug, slug),
-        inboxFilter(allowed, emailTemplates.fromAddress),
-      ),
-    )
+    .where(sameVersion(allowed, existing[0]))
     .returning({ id: emailTemplates.id });
   if (deleted.length === 0) {
-    return c.json({ error: "Template not found" }, 404);
+    return c.json({ error: TEMPLATE_CHANGED_ERROR }, 409);
   }
   return c.json({ success: true }, 200);
 });

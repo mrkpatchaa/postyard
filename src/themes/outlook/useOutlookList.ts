@@ -3,8 +3,6 @@ import {
   deletePerson,
   fetchGroupedPeople,
   fetchStats,
-  markConversationsRead,
-  markPeopleRead,
   updateMailState,
   type GroupedItem,
   type GroupedPerson,
@@ -15,7 +13,7 @@ import {
 } from "@/lib/api";
 import { itemKey, itemRef } from "@/hooks/useMailList";
 import { useUnreadCount } from "@/hooks/useUnreadCount";
-import { markMessagesRead } from "@/lib/folder-actions";
+import { markMessagesRead, markRowsRead } from "@/lib/folder-actions";
 import { useRealtimeUpdates } from "@/hooks/useRealtimeUpdates";
 import { onInboxRefresh } from "@/lib/inbox-events";
 import { showToast } from "@/lib/toast";
@@ -333,21 +331,15 @@ export function useOutlookList(query: OutlookListQuery, enabled = true) {
       if (!t.length) return;
       readStateChanged(t);
       patchLocal(t, { unreadCount: 0 });
-      try {
-        const people = t.filter((x) => x.type === "person").map((x) => x.id);
-        const groups = t.filter((x) => x.type === "group").map((x) => x.id);
-        await Promise.all([
-          people.length ? markPeopleRead(people) : null,
-          groups.length ? markConversationsRead(groups) : null,
-        ]);
-        loadStats();
-      } catch (e) {
-        showToast({
-          kind: "error",
-          message: e instanceof Error ? e.message : "Could not mark read",
-        });
-        void load({ silent: true });
-      }
+      const { error: failed } = await markRowsRead(t);
+      loadStats();
+      if (!failed) return;
+      showToast({
+        kind: "error",
+        message:
+          failed instanceof Error ? failed.message : "Could not mark read",
+      });
+      void load({ silent: true });
     },
     [patchLocal, loadStats, load, readStateChanged],
   );

@@ -32,6 +32,22 @@ afterEach(() => {
 });
 
 const mail = { fromAddress: "support@acme.dev", bodyHtml: "<p>x</p>" };
+const byAuthor = { ...mail, author: "u1" };
+it.each([
+  [
+    "a new message",
+    () => sendEmail({ ...byAuthor, to: "a@b.co", subject: "" }),
+  ],
+  ["a reply", () => replyToEmail("em_1", byAuthor)],
+])("%s goes as its author after somebody else signed in", async (_, send) => {
+  answer.mockResolvedValue(new Response("{}"));
+  setPageUser("u2");
+  await send();
+  const [, { headers, body }] = answer.mock.calls[0];
+  expect(new Headers(headers).get("X-Expected-User")).toBe("u1");
+  expect(JSON.parse(body.get("payload"))).not.toHaveProperty("author");
+});
+
 it.each([
   ["a new message", () => sendEmail({ ...mail, to: "a@b.co", subject: "" })],
   ["a reply", () => replyToEmail("em_1", mail)],

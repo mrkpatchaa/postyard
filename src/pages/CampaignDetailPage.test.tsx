@@ -209,6 +209,26 @@ describe("CampaignDetailPage", () => {
     },
   );
 
+  it("starts no HTML while the campaign turns into blocks", async () => {
+    stored = { ...CAMPAIGN, bodyHtml: "" };
+    let answer = () => {};
+    api.updateCampaign.mockImplementation(
+      (_id, body) =>
+        new Promise((resolve) => {
+          answer = () => resolve({ ...stored, ...body });
+        }),
+    );
+    await renderAndType("Old subject");
+    fireEvent.click(screen.getByRole("button", { name: "Use blocks" }));
+    const html = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Write HTML",
+    });
+    expect(html.disabled).toBe(true);
+    await waitFor(() => expect(api.updateCampaign).toHaveBeenCalled());
+    answer();
+    await waitFor(() => expect(html.isConnected).toBe(false));
+  });
+
   it("sends a test to the filled-in address", async () => {
     const fetchMock = vi.fn(async () => Response.json({ sent: true }));
     vi.stubGlobal("fetch", fetchMock);

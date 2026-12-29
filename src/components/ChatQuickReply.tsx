@@ -439,6 +439,7 @@ export default function ChatQuickReply({
           // reply goes to the sender, never to a Reply-To the user didn't see.
           recipient,
           idempotencyKey,
+          author: copyOwner?.userId,
         });
       } else {
         await sendEmail({
@@ -450,6 +451,7 @@ export default function ChatQuickReply({
           bodyText: sentText,
           ...filesPayload,
           idempotencyKey,
+          author: copyOwner?.userId,
         });
       }
     };

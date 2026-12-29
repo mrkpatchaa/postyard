@@ -1,11 +1,11 @@
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
-import { eq, sql, and } from "drizzle-orm";
+import { sql, and } from "drizzle-orm";
 import { emails } from "../db/emails.schema";
 import { people } from "../db/people.schema";
 import { json200Response } from "../lib/helpers";
 import { inboxFilter, jsonList } from "../lib/inbox-permissions";
 import { queryMessages } from "../lib/messages/query";
-import { markSeenForViewer } from "../lib/messages/row-state";
+import { markRowsRead } from "../lib/messages/row-state";
 import {
   addFollowUpRecipients,
   applyReplyGuard,
@@ -167,6 +167,10 @@ const bulkMarkConversationsReadRoute = createRoute({
       z.object({
         success: z.boolean(),
         affected: z.number(),
+        emailIds: z.array(z.string()).openapi({
+          description:
+            "The messages that were unread for you before. Mark these unread to undo.",
+        }),
       }),
       "Marked unread emails in the conversations as read",
     ),
@@ -179,7 +183,7 @@ conversationsRouter.openapi(bulkMarkConversationsReadRoute, async (c) => {
   const allowed = c.get("allowedInboxes")!;
 
   if (conversationIds.length === 0) {
-    return c.json({ success: true, affected: 0 }, 200);
+    return c.json({ success: true, affected: 0, emailIds: [] }, 200);
   }
 
   // Scope: drop any conversations whose recipient inbox isn't in the
@@ -189,7 +193,7 @@ conversationsRouter.openapi(bulkMarkConversationsReadRoute, async (c) => {
   let inScopeIds = conversationIds;
   if (!allowed.isAdmin) {
     if (allowed.inboxes.length === 0) {
-      return c.json({ success: true, affected: 0 }, 200);
+      return c.json({ success: true, affected: 0, emailIds: [] }, 200);
     }
     const inScope = await db
       .select({ conversationId: emails.conversationId })
@@ -205,33 +209,23 @@ conversationsRouter.openapi(bulkMarkConversationsReadRoute, async (c) => {
       .map((r) => r.conversationId)
       .filter((x): x is string => !!x);
     if (inScopeIds.length === 0) {
-      return c.json({ success: true, affected: 0 }, 200);
+      return c.json({ success: true, affected: 0, emailIds: [] }, 200);
     }
   }
 
-  // Count + flip the caller's unread emails in those conversations. A
-  // conversation id can span inboxes: rows in inboxes outside the grant are
-  // never touched, whatever else the conversation holds.
-  const where = and(
-    sql`${emails.conversationId} IN ${jsonList(inScopeIds)}`,
-    eq(emails.isRead, 0),
-    inboxFilter(allowed, emails.recipient),
-  )!;
-  const countRows = await db
-    .select({ count: sql<number>`COUNT(*)` })
-    .from(emails)
-    .where(where);
-  const affected = countRows[0]?.count ?? 0;
-  if (affected > 0) {
-    await db.update(emails).set({ isRead: 1 }).where(where);
-  }
   // The inbox list reads the caller's own seen state (docs/mailbox-state.md).
-  const user = c.get("user");
-  if (user) {
-    await markSeenForViewer(db, user.id, allowed, {
-      conversationIds: inScopeIds,
-    });
-  }
+  // A conversation id can span inboxes: rows in inboxes outside the grant are
+  // never touched, whatever else the conversation holds.
+  const { affected, changed } = await markRowsRead(
+    db,
+    c.get("user")?.id,
+    allowed,
+    { conversationIds: inScopeIds },
+    and(
+      sql`${emails.conversationId} IN ${jsonList(inScopeIds)}`,
+      inboxFilter(allowed, emails.recipient),
+    )!,
+  );
 
-  return c.json({ success: true, affected }, 200);
+  return c.json({ success: true, affected, emailIds: changed }, 200);
 });

@@ -55,16 +55,22 @@ export async function templatesBySlug(
   return new Map(rows.map(({ slug, ...template }) => [slug, template]));
 }
 
-/** Whether none of these slugs names a template hidden from the caller. */
-function hidesNothing(
+/**
+ * Whether the caller may use the template of each of these slugs. A template
+ * that is gone could have been anyone's, so only an admin still sees its steps.
+ */
+function mayUseAll(
   allowed: AllowedInboxes,
   templates: Map<string, TemplateOwner>,
   slugs: string[],
 ): boolean {
-  return slugs.every((slug) => {
-    const template = templates.get(slug);
-    return !template || canUseTemplate(allowed, template);
-  });
+  return (
+    allowed.isAdmin ||
+    slugs.every((slug) => {
+      const template = templates.get(slug);
+      return !!template && canUseTemplate(allowed, template);
+    })
+  );
 }
 
 const StoredStepsSchema = z.array(
@@ -89,8 +95,8 @@ export function readSequenceSteps(stored: string): SequenceStep[] | null {
  * The stored sequences the caller may see and use, with their steps read:
  * those with no step on a template hidden from them. A sequence mails its
  * templates' content to whoever is enrolled, so using one is a way to read
- * them. A step whose template was deleted hides nothing. A sequence whose
- * steps cannot be read is left out for everybody. One query for all the
+ * them. A step whose template was deleted hides the sequence too, from everybody
+ * but an admin. A sequence whose steps cannot be read is left out for everybody. One query for all the
  * sequences together.
  */
 export async function usableSequences<T extends { steps: string }>(
@@ -106,9 +112,7 @@ export async function usableSequences<T extends { steps: string }>(
   const slugsOf = (row: { steps: SequenceStep[] }) =>
     row.steps.map((step) => step.templateSlug);
   const templates = await templatesBySlug(db, readable.flatMap(slugsOf));
-  return readable.filter((row) =>
-    hidesNothing(allowed, templates, slugsOf(row)),
-  );
+  return readable.filter((row) => mayUseAll(allowed, templates, slugsOf(row)));
 }
 
 // Which template a step was enrolled with, and when it was queued, is for the
@@ -127,7 +131,7 @@ type ScheduledEmail = Omit<
  * Per enrollment id, the name of its sequence and its scheduled emails. A
  * caller who may not see the sequence gets no name and no emails, and must not
  * be shown the enrollment's variables: the sequence itself is hidden, or a step
- * scheduled for this enrollment is on a hidden template (the sequence may have
+ * scheduled for this enrollment is on a hidden or deleted template (the sequence may have
  * been edited since). One round of queries for all the enrollments together.
  */
 export async function visibleSchedules(
@@ -175,7 +179,7 @@ export async function visibleSchedules(
       const sequenceName = names.get(sequenceId);
       const visible =
         sequenceName !== undefined &&
-        hidesNothing(
+        mayUseAll(
           allowed,
           templates,
           emails.map((email) => email.templateSlug),

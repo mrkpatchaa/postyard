@@ -663,4 +663,150 @@ describe("mail-state router", () => {
     ).first<{ n: number }>();
     expect(pins!.n).toBe(0);
   });
+
+  describe("POST /api/mail-state/unread", () => {
+    async function unread(apiKey: string, body: Record<string, unknown>) {
+      const res = await authFetch("/api/mail-state/unread", {
+        method: "POST",
+        apiKey,
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as { items: RowRef[]; emailIds: string[] };
+    }
+    const mail = async (
+      id: string,
+      at: number,
+      more: Partial<Parameters<typeof createTestEmail>[0]> = {},
+    ) => {
+      await createTestEmail({
+        id,
+        personId: "p1",
+        recipient: INBOX,
+        messageId: `<${id}@postyard.test>`,
+        isRead: 1,
+        ...more,
+      });
+      await receivedAt(id, at);
+    };
+    beforeEach(() => createTestPerson({ id: "p1", email: "p1@example.com" }));
+
+    it("marks the newest received message of the row itself, under any number of sent ones", async () => {
+      const { apiKey } = await admin();
+      await mail("old", NOW - 500);
+      await mail("own", NOW - 400);
+      await mail("in-group", NOW - 300, { conversationId: "g1" });
+      for (let i = 0; i < 60; i++)
+        await createTestSentEmail({ id: `s${i}`, personId: "p1" });
+
+      expect(await unread(apiKey, { items: [person("p1")] })).toEqual({
+        items: [person("p1")],
+        emailIds: ["own"],
+      });
+      expect(await unread(apiKey, { items: [group("g1")] })).toEqual({
+        items: [group("g1")],
+        emailIds: ["in-group"],
+      });
+      const { data } = await grouped(apiKey, "?folder=inbox");
+      expect(data.map((r) => [r.id, r.unreadCount]).sort()).toEqual([
+        ["g1", 1],
+        ["p1", 1],
+      ]);
+    });
+
+    it("stays in the inbox and the folder the list shows", async () => {
+      const { apiKey, userId } = await admin();
+      await mail("here", NOW - 500);
+      await mail("archived", NOW - 400);
+      await mail("elsewhere", NOW - 300, { recipient: OTHER });
+      await mail("trashed", NOW - 200);
+      await mail("g-here", NOW - 500, { conversationId: "g1" });
+      await mail("g-elsewhere", NOW - 300, {
+        conversationId: "g1",
+        recipient: OTHER,
+      });
+      const allowed = { isAdmin: true, inboxes: [] as string[] } as never;
+      const ref = (id: string) => [{ kind: "received" as const, id }];
+      const db = getDb();
+      await setMailboxState(db, allowed, userId, ref("archived"), {
+        archived: true,
+      });
+      await setMailboxState(db, allowed, userId, ref("trashed"), {
+        trashed: true,
+      });
+      const ids = async (scope: object, items = [person("p1")]) =>
+        (await unread(apiKey, { items, ...scope })).emailIds.sort();
+
+      expect(
+        await ids({ folder: "inbox", recipient: INBOX }, [
+          person("p1"),
+          group("g1"),
+        ]),
+      ).toEqual(["g-here", "here"]);
+      expect(await ids({ folder: "archive" })).toEqual(["archived"]);
+      expect(await ids({ folder: "all" })).toEqual(["elsewhere"]);
+      expect(await ids({ folder: "trash" })).toEqual(["trashed"]);
+      expect(await unread(apiKey, { items: [person("nobody")] })).toEqual({
+        items: [],
+        emailIds: [],
+      });
+    });
+
+    it("names only what the caller had read, whatever others did", async () => {
+      const { apiKey, userId } = await admin();
+      const { apiKey: other } = await createTestUser({
+        id: "ms-other",
+        email: "ms-other@example.com",
+      });
+      await mail("e1", NOW - 100, { isRead: 0 });
+      const seen = (key: string, isRead: boolean) =>
+        authFetch("/api/emails/e1", {
+          method: "PATCH",
+          apiKey: key,
+          body: JSON.stringify({ isRead }),
+        });
+      const mark = async () =>
+        (await unread(apiKey, { items: [person("p1")] })).emailIds;
+
+      await seen(apiKey, false);
+      await seen(other, true);
+      expect(await mark()).toEqual([]);
+
+      await seen(apiKey, true);
+      await seen(other, false);
+      expect(await mark()).toEqual(["e1"]);
+      // The star is a state of its own.
+      await setUserState(getDb(), userId, [{ kind: "received", id: "e1" }], {
+        starred: true,
+      });
+      await seen(apiKey, true);
+      expect(await mark()).toEqual(["e1"]);
+      expect((await grouped(apiKey)).data[0]).toMatchObject({
+        starred: true,
+        unreadCount: 1,
+      });
+    });
+
+    it("reaches no message outside the caller's inboxes", async () => {
+      const { apiKey, userId } = await createTestUser({
+        id: "ms-member",
+        email: "ms-member@example.com",
+        role: "member",
+      });
+      await grant(userId, INBOX);
+      await mail("granted", NOW - 500);
+      await mail("private", NOW - 100, { recipient: OTHER });
+      expect(
+        await unread(apiKey, { items: [person("p1")], recipient: OTHER }),
+      ).toEqual({ items: [], emailIds: [] });
+      expect(await unread(apiKey, { items: [person("p1")] })).toEqual({
+        items: [person("p1")],
+        emailIds: ["granted"],
+      });
+      const row = await env.DB.prepare(
+        "SELECT is_read FROM emails WHERE id = 'private'",
+      ).first();
+      expect(row).toEqual({ is_read: 1 });
+    });
+  });
 });

@@ -1077,6 +1077,41 @@ export async function markEmailRead(
   });
 }
 
+/** The folders whose rows "mark unread" looks in; `all` is all but Trash. */
+export type UnreadFolder = Extract<
+  MailFolder,
+  "all" | "inbox" | "archive" | "snoozed" | "trash"
+>;
+
+/** Mark the newest received message of each row unread (at most 100 rows). */
+export async function markItemsUnread(
+  items: MailItemRef[],
+  /** Where the list shows them. */
+  scope: { folder: UnreadFolder; recipient?: string },
+): Promise<{
+  /** The rows that have an unread message now. */
+  items: MailItemRef[];
+  /** The messages that were read for this user before (for Undo). */
+  emailIds: string[];
+}> {
+  return apiFetch(`/api/mail-state/unread`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items, ...scope }),
+  });
+}
+
+export async function markEmailsRead(
+  ids: string[],
+  isRead: boolean,
+): Promise<void> {
+  await apiFetch(`/api/emails/bulk`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ids, isRead }),
+  });
+}
+
 export async function deleteEmail(
   id: string,
 ): Promise<{ success: boolean; attachmentsDeleted: number }> {
@@ -1121,6 +1156,13 @@ export async function deletePerson(id: string): Promise<{ success: boolean }> {
   return apiFetch(`/api/people/${id}`, { method: "DELETE" });
 }
 
+export interface MarkedRead {
+  success: boolean;
+  affected: number;
+  /** The messages that were unread for this user before (for Undo). */
+  emailIds: string[];
+}
+
 /** Mark all unread emails for the given people as read.
  *  Optional `recipient` narrows the scope to a single inbox, `emailIds`
  *  (at most 500) to these messages. */
@@ -1128,7 +1170,7 @@ export async function markPeopleRead(
   personIds: string[],
   recipient?: string,
   emailIds?: string[],
-): Promise<{ success: boolean; affected: number }> {
+): Promise<MarkedRead> {
   return apiFetch(`/api/people/mark-read`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1139,7 +1181,7 @@ export async function markPeopleRead(
 /** Mark all unread emails in the given group conversations as read. */
 export async function markConversationsRead(
   conversationIds: string[],
-): Promise<{ success: boolean; affected: number }> {
+): Promise<MarkedRead> {
   return apiFetch(`/api/conversations/mark-read`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1163,8 +1205,10 @@ export async function sendEmail(data: {
   /** The same on every attempt of one message (see `sendKeyFor`). */
   idempotencyKey?: string;
   draft?: SentDraft;
+  /** Who pressed Send: the message goes as them, or not at all. */
+  author?: string;
 }): Promise<{ id: string; attachmentIds: string[]; status: string }> {
-  const { files = [], idempotencyKey, ...payload } = data;
+  const { files = [], idempotencyKey, author, ...payload } = data;
   const fd = new FormData();
   // Manually composed emails are 1:1 transactional messages: no unsubscribe
   // footer or List-Unsubscribe headers, and they bypass the suppression list
@@ -1173,7 +1217,10 @@ export async function sendEmail(data: {
   for (const af of files) fd.append("files", af.file, af.file.name);
   return apiFetch("/api/send", {
     method: "POST",
-    headers: { ...idempotencyHeaders(idempotencyKey), ...asPageUser() },
+    headers: {
+      ...idempotencyHeaders(idempotencyKey),
+      ...asPageUser(author),
+    },
     body: fd, // do not set Content-Type; the browser sets the multipart boundary
   });
 }
@@ -1203,6 +1250,8 @@ export async function replyToEmail(
     /** The same on every attempt of one reply (see `sendKeyFor`). */
     idempotencyKey?: string;
     draft?: SentDraft;
+    /** Who pressed Send, as for `sendEmail`. */
+    author?: string;
   },
 ): Promise<{
   id: string;
@@ -1214,13 +1263,16 @@ export async function replyToEmail(
   cc: string[];
   repliedTo: ReplyRecipient;
 }> {
-  const { files = [], idempotencyKey, ...payload } = data;
+  const { files = [], idempotencyKey, author, ...payload } = data;
   const fd = new FormData();
   fd.append("payload", JSON.stringify(payload));
   for (const af of files) fd.append("files", af.file, af.file.name);
   return apiFetch(`/api/send/reply/${emailId}`, {
     method: "POST",
-    headers: { ...idempotencyHeaders(idempotencyKey), ...asPageUser() },
+    headers: {
+      ...idempotencyHeaders(idempotencyKey),
+      ...asPageUser(author),
+    },
     body: fd,
   });
 }

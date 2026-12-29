@@ -7,15 +7,20 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
+import { MemoryRouter } from "react-router-dom";
+import ReplyComposer from "@/components/ReplyComposer";
 import ComposeModal, { type ComposePrefill } from "@/pages/ComposeModal";
 import OutlookComposeForm from "@/themes/outlook/ComposeForm";
 import OutlookInlineReply from "@/themes/outlook/InlineReply";
+import GmailConversation from "@/themes/gmail/Conversation";
 import { InlineComposer, type InlineMode } from "@/themes/gmail/InlineComposer";
 import {
   replyToEmail,
   sendEmail,
   fetchDraft,
+  fetchEmail,
+  fetchPersonEmails,
   fetchStats,
   fetchTemplates,
   saveDraft,
@@ -39,6 +44,8 @@ vi.mock("@/lib/api", () => ({
   replyToEmail: vi.fn(),
   sendEmail: vi.fn(),
   fetchDraft: vi.fn(),
+  fetchEmail: vi.fn(),
+  fetchPersonEmails: vi.fn(),
   fetchStats: vi.fn(),
   fetchTemplates: vi.fn(),
   saveDraft: vi.fn(),
@@ -47,10 +54,15 @@ vi.mock("@/lib/api", () => ({
 }));
 vi.mock("@/lib/toast", () => ({ showToast: vi.fn() }));
 vi.mock("@/lib/default-layout-settings", () => ({
+  useKeyHint: () => (key: string) => key,
   useCommonSettings: () => [
     { undoSendSeconds: settings.seconds, hideSignatures: false },
     () => {},
   ],
+}));
+vi.mock("@/themes/gmail/state", async (original) => ({
+  ...(await original<object>()),
+  useCommonSettings: () => [{ undoSendSeconds: settings.seconds }, () => {}],
 }));
 vi.mock("@/themes/outlook/sendUndo", () => ({
   useUndoSendSetting: () => [{ undoSendSeconds: 0.05 }, () => {}],
@@ -101,6 +113,7 @@ beforeEach(() => {
   mToast.mockReset();
   mSend.mockReset().mockResolvedValue({} as never);
   mReply.mockReset().mockResolvedValue({} as never);
+  vi.mocked(fetchEmail).mockReset().mockResolvedValue(original);
   vi.mocked(fetchTemplates).mockReset().mockResolvedValue([]);
   vi.mocked(fetchStats)
     .mockReset()
@@ -344,4 +357,212 @@ describe("Gmail layout", () => {
       cc: [{ email: "carol@example.com", name: "Carol" }],
     });
   });
+});
+
+/** A conversation, and the full window that it opens. */
+function ForwardHost() {
+  const [full, setFull] = useState<{
+    prefill?: ComposePrefill;
+    contextKey?: string;
+  } | null>(null);
+  return (
+    <>
+      <GmailConversation
+        item={
+          {
+            type: "person",
+            id: "p1",
+            email: "buyer@example.com",
+            name: "Buyer",
+            unreadCount: 0,
+            latestSubject: "Invoice",
+          } as never
+        }
+        stats={
+          {
+            recipients: ["support@acme.dev"],
+            senderIdentities: [
+              { email: "support@acme.dev", displayName: null },
+            ],
+          } as never
+        }
+        act={{ markShown: () => {}, markRead: () => {} } as never}
+        onBack={() => {}}
+        onChanged={() => {}}
+        onMarkedUnread={() => {}}
+        onCompose={(prefill, contextKey) => setFull({ prefill, contextKey })}
+        mobile={false}
+      />
+      <ComposeModal
+        open={!!full}
+        prefill={full?.prefill}
+        contextKey={full?.contextKey}
+        onClose={() => setFull(null)}
+        onReopen={(prefill, contextKey) => setFull({ prefill, contextKey })}
+      />
+    </>
+  );
+}
+
+async function openForward() {
+  vi.mocked(fetchPersonEmails).mockResolvedValue({
+    emails: [original],
+    inboxes: [],
+    nextCursor: null,
+  } as never);
+  render(
+    <MemoryRouter>
+      <ForwardHost />
+    </MemoryRouter>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Forward" }));
+}
+
+async function popOut() {
+  fireEvent.click(await screen.findByTestId("gmail-inline-popout"));
+  await waitFor(() =>
+    expect(document.getElementById("compose-to")).toBeTruthy(),
+  );
+}
+
+it("Gmail layout: a forward goes on in the full window with its one draft", async () => {
+  await openForward();
+  await typeGmail("See below");
+  await wait(1600);
+  expect(rows.size).toBe(1);
+
+  await popOut();
+  await typeGmail("See below, please");
+  await wait(1700);
+  expect(table.texts()).toEqual(["See below, please"]);
+});
+
+it.each([
+  ["got no answer", new Error("network down")],
+  ["was refused", Object.assign(new Error("Not allowed"), { status: 403 })],
+])(
+  "Gmail layout: a forward that %s is sent again in the full window to nobody twice",
+  async (_, failure) => {
+    settings.seconds = 0.05;
+    mSend.mockResolvedValueOnce({} as never).mockRejectedValueOnce(failure);
+    await openForward();
+    fireEvent.change(await screen.findByLabelText("To"), {
+      target: { value: "a@example.com, b@example.com" },
+    });
+    fireEvent.click(screen.getByTestId("gmail-inline-send"));
+    await wait(200);
+    expect(mSend).toHaveBeenCalledTimes(2);
+
+    // The full window loses the answer too, and comes back.
+    mSend.mockRejectedValueOnce(new Error("network down"));
+    await popOut();
+    for (const attempts of [3, 4]) {
+      fireEvent.click(await screen.findByTestId("compose-send-button"));
+      await wait(200);
+      expect(mSend).toHaveBeenCalledTimes(attempts);
+    }
+    const requests = mSend.mock.calls.map(([mail]) => mail);
+    expect(requests.map((mail) => mail.to)).toEqual([
+      "a@example.com",
+      "b@example.com",
+      "b@example.com",
+      "b@example.com",
+    ]);
+    const [first, ...retries] = requests.slice(1);
+    expect(first.idempotencyKey).toBeTruthy();
+    for (const { draft: _draft, ...retry } of retries) {
+      const { draft: _first, ...same } = first;
+      expect(retry).toEqual(same);
+    }
+  },
+);
+
+const none = () => {};
+const identities = [{ email: "support@acme.dev", displayName: null }];
+const repliesToAll: Array<[string, () => ReactNode]> = [
+  [
+    "ReplyComposer",
+    () => (
+      <ReplyComposer
+        emailId="em_1"
+        personName={null}
+        personEmail="buyer@example.com"
+        recipients={["support@acme.dev"]}
+        senderIdentities={identities}
+        onClose={none}
+        onSent={none}
+      />
+    ),
+  ],
+  [
+    "Outlook InlineReply",
+    () => (
+      <OutlookInlineReply
+        email={original}
+        mode="replyAll"
+        itemKey="i"
+        counterpart="buyer@example.com"
+        onClose={none}
+        onSent={none}
+      />
+    ),
+  ],
+  ["Gmail InlineComposer", () => <GmailHost initialMode="replyAll" />],
+  [
+    "ComposeModal",
+    () => (
+      <ComposeModal
+        open
+        contextKey="reply:em_1"
+        prefill={{
+          from: "support@acme.dev",
+          to: "buyer@example.com",
+          cc: original.cc,
+          subject: "Re: Invoice",
+          replyTo: { emailId: "em_1", recipient: "sender" },
+        }}
+        onClose={none}
+        onReopen={none}
+      />
+    ),
+  ],
+];
+
+it.each(repliesToAll)(
+  "%s: a reply that everyone in Cc was removed from comes back without them",
+  async (_, ui) => {
+    const first = render(ui());
+    await screen.findByText("Carol");
+    await typeGmail("Just for you");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove carol@example.com" }),
+    );
+    await wait(10);
+    first.unmount();
+    await waitFor(() => expect(table.texts()).toEqual(["Just for you"]));
+
+    // On another device: only the server has it.
+    sessionStorage.clear();
+    render(ui());
+    await waitFor(() =>
+      expect(screen.getByTestId("editor")).toHaveProperty(
+        "value",
+        "<p>Just for you</p>",
+      ),
+    );
+    await wait(10);
+    expect(screen.queryByText("Carol")).toBeNull();
+  },
+);
+
+it("a reply that the assistant drafted opens with the Cc of its message", async () => {
+  putDraft({ contextKey: "reply:em_1", bodyHtml: "<p>Drafted</p>" });
+  render(<GmailHost initialMode="replyAll" />);
+  await waitFor(() =>
+    expect(screen.getByTestId("editor")).toHaveProperty(
+      "value",
+      "<p>Drafted</p>",
+    ),
+  );
+  expect(screen.getByText("Carol")).toBeTruthy();
 });

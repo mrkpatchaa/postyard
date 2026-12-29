@@ -378,7 +378,13 @@ function TemplateEditor({ slug }: { slug?: string }) {
         </div>
       )}
 
-      <form id={FORM_ID} onSubmit={handleSave} className="space-y-5">
+      {/* A save ends on another page: nothing can be typed while it runs. */}
+      <form
+        id={FORM_ID}
+        onSubmit={handleSave}
+        inert={saving}
+        className="space-y-5"
+      >
         {/* --- Details card --- */}
         <section className="pt-card p-5">
           <SectionHeader

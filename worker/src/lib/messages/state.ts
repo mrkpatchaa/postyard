@@ -283,6 +283,27 @@ export async function setUserState(
   await runWriteBatches(db, statements);
 }
 
+/**
+ * The same for `seen` of every received message that `messages` selects (its
+ * `id`), in one statement: for a transaction with other changes. The rows it
+ * answers with are the messages it wrote. The caller scopes `messages` to the
+ * user's inboxes.
+ */
+export function setSeenStatement(
+  userId: string,
+  messages: SQL,
+  seen: boolean,
+): SQL {
+  const now = Math.floor(Date.now() / 1000);
+  return sql`INSERT INTO message_user_state
+      (user_id, message_kind, message_id, seen_at, starred_at, updated_at)
+    SELECT ${userId}, 'received', m.id, ${seen ? now : null}, NULL, ${now}
+    FROM (${messages}) m WHERE true
+    ON CONFLICT (user_id, message_kind, message_id) DO UPDATE SET
+      seen_at = excluded.seen_at, updated_at = excluded.updated_at
+    RETURNING message_id AS id`;
+}
+
 export async function setSystemSpamState(
   db: DrizzleD1Database<any>,
   inbox: string,

@@ -762,7 +762,8 @@ function CampaignView({ id }: { id: string }) {
                 <button
                   type="button"
                   onClick={() => setDraftHtml("<p></p>")}
-                  className="pointer-coarse:min-h-11 rounded-[6px] border border-border px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-muted"
+                  disabled={working}
+                  className="pointer-coarse:min-h-11 rounded-[6px] border border-border px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-muted disabled:opacity-50"
                 >
                   Write HTML
                 </button>

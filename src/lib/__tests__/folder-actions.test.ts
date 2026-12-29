@@ -51,10 +51,16 @@ function rows(people: number, groups: number): Row[] {
   ];
 }
 
+const read = (emailIds: string[]) => ({
+  success: true,
+  affected: emailIds.length,
+  emailIds,
+});
+
 beforeEach(() => {
   mIds.mockReset();
-  mPeopleRead.mockReset().mockResolvedValue(undefined as never);
-  mConvRead.mockReset().mockResolvedValue(undefined as never);
+  mPeopleRead.mockReset().mockResolvedValue(read([]));
+  mConvRead.mockReset().mockResolvedValue(read([]));
   mState.mockReset().mockResolvedValue({ data: [], undo: [] });
   mUndo.mockReset().mockResolvedValue(undefined);
 });

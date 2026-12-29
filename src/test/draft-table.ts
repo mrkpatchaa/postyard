@@ -20,7 +20,7 @@ export function draftTable() {
       contextKey: input.contextKey,
       fromAddress: input.fromAddress || null,
       toAddress: input.to || null,
-      cc: input.cc?.length ? input.cc : null,
+      cc: input.cc ?? null,
       subject: input.subject || null,
       bodyHtml: input.bodyHtml || null,
       bodyText: input.bodyText || null,

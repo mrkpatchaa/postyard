@@ -6,8 +6,6 @@ import {
   fetchConversationEmails,
   fetchGroupedPeople,
   fetchPerson,
-  fetchPersonEmails,
-  markEmailRead,
   undoMailState,
   updateMailState,
   type DraftListItem,
@@ -18,7 +16,7 @@ import {
   type MailStateUndoStep,
   setCategoryOverride,
 } from "@/lib/api";
-import { markFolderRead, pinUndo } from "@/lib/folder-actions";
+import { markFolderRead, markRowsUnread, pinUndo } from "@/lib/folder-actions";
 import { emptyTrash } from "./folderOps";
 import { REPLY_REOPEN_EVENT } from "./InlineReply";
 import { usePreferences } from "@/lib/preferences";
@@ -532,9 +530,13 @@ export function useOutlookMail() {
       pending: Promise<MailStateUndoStep[] | null>,
     ): UndoEntry => {
       const pins = pinUndo(items, patch.pinned);
+      let used = false;
       return {
         label: labelText,
+        // Once, by the toast's button or by Ctrl+Z.
         run: async () => {
+          if (used) return false;
+          used = true;
           const steps = await pending;
           if (!steps) return false;
           await undoMailState(steps);
@@ -688,32 +690,20 @@ export function useOutlookMail() {
       if (!items.length) return;
       list.readStateChanged(items);
       list.patchLocal(items, { unreadCount: 1 });
-      try {
-        await Promise.all(
-          items.map(async (it) => {
-            const emails =
-              it.type === "person"
-                ? (
-                    await fetchPersonEmails(it.id, {
-                      limit: 25,
-                      trashed: !!it.trashedAt || serverFolder === "trash",
-                    })
-                  ).emails
-                : (await fetchConversationEmails(it.id)).emails;
-            const latest = [...emails]
-              .sort((a, b) => b.timestamp - a.timestamp)
-              .find((e) => e.type === "received");
-            if (latest) await markEmailRead(latest.id, false);
-          }),
-        );
-        list.loadStats();
-      } catch (e) {
+      // A conversation opened by its address can be in another folder.
+      const listed = items.every((it) => byKey.has(itemKey(it)));
+      const { marked, error } = await markRowsUnread(items, {
+        recipient: query.recipient,
+        folder: listed ? serverFolder : "all",
+      });
+      if (error)
         showToast({
           kind: "error",
-          message: e instanceof Error ? e.message : "Could not mark unread",
+          message:
+            error instanceof Error ? error.message : "Could not mark unread",
         });
-        list.refresh();
-      }
+      if (marked.length < items.length) list.refresh();
+      else list.loadStats();
     },
     toggleRead: (items: GroupedItem[]) => {
       if (items.some((i) => i.unreadCount > 0)) ops.markRead(items);
@@ -891,6 +881,7 @@ export function useOutlookMail() {
         });
       } catch {
         showToast({ kind: "error", message: "Couldn't mark all as read" });
+        list.refresh();
       }
     },
     /** Outlook Sweep: archive or delete everything in the Inbox from a sender. */

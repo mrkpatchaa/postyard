@@ -130,6 +130,48 @@ test.describe.serial("templates CRUD", () => {
     await expect(cm2).toContainText("Updated body content");
   });
 
+  test("takes no typing while a save runs, and takes it again if it fails", async ({
+    page,
+    api,
+    uniqueName,
+  }) => {
+    const slug = uniqueName("busy")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-");
+    await createTemplate(api, {
+      slug,
+      name: "Busy",
+      subject: "Hello",
+      bodyHtml: "<p>Hello</p>",
+    });
+    let fail = () => {};
+    const failed = new Promise<void>((resolve) => (fail = resolve));
+    await page.route(`**/api/email-templates/${slug}`, async (route) => {
+      if (route.request().method() !== "PUT") return route.fallback();
+      await failed;
+      await route.fulfill({ status: 500, json: { error: "Not saved" } });
+    });
+
+    await page.goto(`/templates/${slug}/edit`);
+    const name = page.getByPlaceholder("Welcome email");
+    await expect(name).toHaveValue("Busy");
+    await name.click();
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await expect(page.getByRole("button", { name: "Saving…" })).toBeVisible();
+    await name.focus();
+    await page.keyboard.type("lost");
+    await expect(name).toHaveValue("Busy");
+
+    fail();
+    await expect(
+      page.getByRole("button", { name: "Save changes" }),
+    ).toBeVisible();
+    await name.focus();
+    await name.press("End");
+    await page.keyboard.type(" again");
+    await expect(name).toHaveValue("Busy again");
+  });
+
   // ── 3. Delete template — removed from list ───────────────────────────────
 
   test("delete template removed from list", async ({

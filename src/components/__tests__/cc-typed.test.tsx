@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { cloneElement, type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   act,
@@ -12,9 +12,16 @@ import ComposeModal from "@/pages/ComposeModal";
 import OutlookComposeForm from "@/themes/outlook/ComposeForm";
 import OutlookInlineReply from "@/themes/outlook/InlineReply";
 import { InlineComposer } from "@/themes/gmail/InlineComposer";
-import { replyToEmail, sendEmail, type Email } from "@/lib/api";
+import {
+  fetchDraft,
+  replyToEmail,
+  saveDraft,
+  sendEmail,
+  type Draft,
+  type Email,
+} from "@/lib/api";
 
-/** ⌘/Ctrl + Enter while a CC address is still being typed. */
+/** A CC address counts from its first letter: for sending and for the draft. */
 const email: Email = {
   id: "em_1",
   type: "received",
@@ -44,6 +51,9 @@ vi.mock("@/lib/api", () => ({
   })),
   fetchTemplates: vi.fn(async () => []),
   fetchGroupedPeople: vi.fn(async () => ({ data: [] })),
+}));
+vi.mock("@/lib/auth-client", () => ({
+  useSession: () => ({ data: { user: { id: "u1" } } }),
 }));
 vi.mock("@/lib/toast", () => ({ showToast: vi.fn() }));
 vi.mock("@/lib/default-layout-settings", () => ({
@@ -143,6 +153,16 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+function typeCc(address: string) {
+  const showCc = screen.queryByRole("button", { name: "Cc" });
+  if (showCc) fireEvent.click(showCc);
+  const input =
+    document.querySelector<HTMLInputElement>('[data-testid*="cc"]') ??
+    screen.getByPlaceholderText("Add people");
+  fireEvent.change(input, { target: { value: address } });
+  return input;
+}
+
 describe.each(composers)("%s: a CC address being typed", (_, ui) => {
   async function typeAndSend(address: string) {
     render(ui);
@@ -150,12 +170,7 @@ describe.each(composers)("%s: a CC address being typed", (_, ui) => {
     fireEvent.change(screen.getByTestId("editor"), {
       target: { value: "hello" },
     });
-    const showCc = screen.queryByRole("button", { name: "Cc" });
-    if (showCc) fireEvent.click(showCc);
-    const input =
-      document.querySelector<HTMLInputElement>('[data-testid*="cc"]') ??
-      screen.getByPlaceholderText("Add people");
-    fireEvent.change(input, { target: { value: address } });
+    const input = typeCc(address);
     fireEvent.keyDown(input, { key: "Enter", metaKey: true });
     await settle();
   }
@@ -181,3 +196,62 @@ describe.each(composers)("%s: a CC address being typed", (_, ui) => {
     ).toBeTruthy();
   });
 });
+
+const replies: Array<[string, ReactNode]> = [
+  [
+    "ComposeModal with a reply",
+    <ComposeModal
+      open
+      contextKey="reply:em_1"
+      prefill={{
+        ...prefill,
+        replyTo: { emailId: "em_1", recipient: "sender" },
+      }}
+      onClose={none}
+      onReopen={none}
+    />,
+  ],
+  ...composers.slice(2),
+];
+const gmail = composers.at(-1)![1] as ReactElement<{ mode: string }>;
+const typed: Array<[string, ReactNode, () => void, object]> = [
+  ...replies.map(([name, ui]): (typeof typed)[number] => [
+    `the CC in ${name}`,
+    ui,
+    () => void typeCc("carol@example.com"),
+    { cc: [{ email: "carol@example.com" }] },
+  ]),
+  [
+    "the To of a Gmail forward",
+    cloneElement(gmail, { mode: "forward" }),
+    () =>
+      void fireEvent.change(screen.getByLabelText("To"), {
+        target: { value: "carol@example.com" },
+      }),
+    { to: "carol@example.com" },
+  ],
+];
+
+it.each(typed)(
+  "%s is kept without a text, also when a draft loads late",
+  async (_, ui, type, kept) => {
+    let load = (_: Draft) => {};
+    vi.mocked(fetchDraft).mockReturnValueOnce(
+      new Promise((resolve) => (load = resolve)),
+    );
+    vi.mocked(saveDraft).mockClear();
+    const { unmount } = render(ui);
+    await settle();
+    type();
+    load({
+      contextKey: "reply:em_1",
+      toAddress: "old@example.com",
+      cc: [{ email: "old@example.com" }],
+      bodyHtml: "<p>old</p>",
+    } as Draft);
+    await settle();
+    unmount();
+    await settle();
+    expect(vi.mocked(saveDraft).mock.lastCall?.[0]).toMatchObject(kept);
+  },
+);

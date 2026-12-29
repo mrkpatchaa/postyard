@@ -169,6 +169,34 @@ describe("InboxPage list", () => {
     },
   );
 
+  it.each([
+    [
+      "page",
+      () => fireEvent.click(screen.getByRole("button", { name: /next/i })),
+    ],
+    [
+      "search",
+      () =>
+        fireEvent.change(screen.getByPlaceholderText(/search/i), {
+          target: { value: "a" },
+        }),
+    ],
+  ])("a change of %s ends the selection", async (_, change) => {
+    api.fetchGroupedPeople.mockResolvedValue({
+      ...page(person("ann", "Ann")),
+      total: 90,
+    });
+    renderInbox();
+    fireEvent.click(
+      await screen.findByRole("checkbox", { name: "Select Ann" }),
+    );
+    change();
+    await waitFor(() =>
+      expect(api.fetchGroupedPeople).toHaveBeenCalledTimes(2),
+    );
+    await screen.findByRole("checkbox", { name: "Select Ann", checked: false });
+  });
+
   it("archives one conversation on a double click, not the next one too", async () => {
     api.fetchGroupedPeople.mockResolvedValue(
       page(person("ann", "Ann"), person("bob", "Bob")),

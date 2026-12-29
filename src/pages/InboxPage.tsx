@@ -24,8 +24,6 @@ import {
   fetchPerson,
   fetchStats,
   fetchGroupedPeople,
-  markPeopleRead,
-  markConversationsRead,
   setCategoryOverride,
   undoMailState,
   updateMailState,
@@ -43,6 +41,7 @@ import {
   applyToFolder,
   deleteFolderForever,
   markFolderRead,
+  markRowsRead,
   pinUndo,
   undoFolderChange,
 } from "@/lib/folder-actions";
@@ -81,6 +80,7 @@ import {
   activeMailView,
   folderFromParams,
 } from "@/components/shell/nav";
+import { undoButton, useLastUndo } from "@/hooks/useLastUndo";
 import { useUnreadCount } from "@/hooks/useUnreadCount";
 import { useUnsentDrafts } from "@/hooks/useUnsentDrafts";
 import { refreshMailCounts } from "@/components/shell/useMailCounts";
@@ -167,7 +167,7 @@ export default function InboxPage() {
   const cursorKeyRef = useRef(cursorKey);
   cursorKeyRef.current = cursorKey;
   // The most recent undoable change, for the "z" shortcut.
-  const lastUndoRef = useRef<(() => void) | null>(null);
+  const lastUndo = useLastUndo();
   const [snoozeTargets, setSnoozeTargets] = useState<GroupedItem[] | null>(
     null,
   );
@@ -310,12 +310,6 @@ export default function InboxPage() {
     sortSpec.key,
   ]);
 
-  // Switching folder starts a fresh selection.
-  useEffect(() => {
-    setSelectedIds(new Set());
-    setSelectedConversationIds(new Set());
-  }, [queryFolder, filters.drafts, filters.sequenced]);
-
   // The current people query, derived from search + filters + sort + page.
   // Shared by the debounced auto-load below and the manual refresh path so
   // both always hit the same parameters.
@@ -354,6 +348,12 @@ export default function InboxPage() {
   // "Select all N": the selection is every row matching folderQuery.
   const [allMatching, setAllMatching] = useState(false);
   useEffect(() => setAllMatching(false), [folderQuery]);
+  // The rows checked by hand are rows on the screen: another page, search,
+  // filter or order starts a fresh selection.
+  useEffect(() => {
+    setSelectedIds(new Set());
+    setSelectedConversationIds(new Set());
+  }, [peopleQuery]);
 
   // Fetch the people list at the InboxPage level so both Table view
   // (PeopleTable) and List view (PersonList sidebar) see the same data.
@@ -543,6 +543,7 @@ export default function InboxPage() {
   // fire APIs in parallel, roll back on failure.
   async function applyMarkRead(personIds: string[], conversationIds: string[]) {
     if (personIds.length === 0 && conversationIds.length === 0) return;
+    lastUndo.clear();
     setBulkBusy(true);
     const before = items;
     readStateChanged(personIds.map((id) => ({ type: "person", id })));
@@ -557,22 +558,18 @@ export default function InboxPage() {
         return it;
       }),
     );
-    try {
-      await Promise.all([
-        personIds.length > 0
-          ? markPeopleRead(personIds)
-          : Promise.resolve(undefined),
-        conversationIds.length > 0
-          ? markConversationsRead(conversationIds)
-          : Promise.resolve(undefined),
-      ]);
-      incrementRefreshKey();
-      refreshMailCounts();
-    } catch {
+    const { error: failed } = await markRowsRead([
+      ...personIds.map((id) => ({ type: "person" as const, id })),
+      ...conversationIds.map((id) => ({ type: "group" as const, id })),
+    ]);
+    if (failed) {
+      // A part of them can be read now.
       setItems(before);
-    } finally {
-      setBulkBusy(false);
+      refreshPeople();
     }
+    incrementRefreshKey();
+    refreshMailCounts();
+    setBulkBusy(false);
   }
 
   // ── Star / pin / archive / snooze ──────────────────────────────────
@@ -683,50 +680,46 @@ export default function InboxPage() {
             apply(selectedConversation) as GroupedConversation,
           );
       }
-      const refs = targets.map(itemRef);
+      const pending = updateMailState(targets.map(itemRef), patch);
+      // Undo puts back exactly what changed (docs/mailbox-state.md). "z"
+      // undoes the most recent change, toast or not.
+      const pins = pinUndo(targets, patch.pinned);
+      if (!opts.undo) lastUndo.clear();
+      const runUndo = opts.undo
+        ? lastUndo.arm(() => {
+            void pending.then(
+              (res) =>
+                undoMailState(res.undo)
+                  .then(() =>
+                    pins
+                      ? updateMailState(pins.items, { pinned: pins.pinned })
+                      : undefined,
+                  )
+                  .then(() => {
+                    refreshPeople();
+                    refreshMailCounts();
+                  })
+                  .catch(() =>
+                    showToast({ kind: "error", message: "Couldn't undo" }),
+                  ),
+              () => undefined,
+            );
+          })
+        : null;
       try {
-        const res = await updateMailState(refs, patch);
+        await pending;
         refreshMailCounts();
         // Pinned rows sort first in the inbox: refetch to reorder.
         if (patch.pinned !== undefined) refreshPeople();
-        // Undo puts back exactly what changed (docs/mailbox-state.md).
-        const pins = pinUndo(targets, patch.pinned);
-        const runUndo = opts.undo
-          ? () => {
-              lastUndoRef.current = null;
-              undoMailState(res.undo)
-                .then(() =>
-                  pins
-                    ? updateMailState(pins.items, { pinned: pins.pinned })
-                    : undefined,
-                )
-                .then(() => {
-                  refreshPeople();
-                  refreshMailCounts();
-                })
-                .catch(() =>
-                  showToast({ kind: "error", message: "Couldn't undo" }),
-                );
-            }
-          : null;
-        // "z" undoes the most recent change, toast or not.
-        lastUndoRef.current = runUndo;
         if (opts.message) {
           showToast({
             kind: "success",
             message: opts.message,
-            action: runUndo
-              ? {
-                  label: "Undo",
-                  onClick: (dismiss) => {
-                    dismiss();
-                    runUndo();
-                  },
-                }
-              : undefined,
+            action: runUndo ? undoButton(runUndo) : undefined,
           });
         }
       } catch {
+        lastUndo.drop(runUndo);
         // Only what this change touched goes back: another one can have been
         // saved meanwhile.
         const undo = <T extends GroupedItem>(cur: T, was: GroupedItem): T => ({
@@ -838,6 +831,7 @@ export default function InboxPage() {
       )
     )
       return;
+    lastUndo.clear();
     setBulkBusy(true);
     const gone = new Set<string>();
     try {
@@ -879,6 +873,7 @@ export default function InboxPage() {
   /** "Move to Primary / Promotions / …": a per-user correction by sender. */
   async function moveToCategory(it: GroupedPerson, to: MailCategory) {
     const sender = it.email.toLowerCase();
+    lastUndo.clear();
     try {
       await setCategoryOverride([sender], to);
       setItems((prev) =>
@@ -999,47 +994,42 @@ export default function InboxPage() {
   ): boolean {
     if (!allMatching) return false;
     setBulkBusy(true);
-    applyToFolder(folderQuery, patch)
+    const pending = applyToFolder(folderQuery, patch);
+    if (!opts.undo) lastUndo.clear();
+    const runUndo = opts.undo
+      ? lastUndo.arm(() => {
+          void pending.then(
+            (res) =>
+              undoFolderChange(res)
+                .then(() => {
+                  refreshPeople();
+                  refreshMailCounts();
+                })
+                .catch(() =>
+                  showToast({ kind: "error", message: "Couldn't undo" }),
+                ),
+            () => undefined,
+          );
+        })
+      : null;
+    pending
       .then((res) => {
+        if (res.rows === 0) lastUndo.drop(runUndo);
         clearSelection();
         refreshPeople();
         refreshMailCounts();
-        const runUndo =
-          opts.undo && res.rows > 0
-            ? () => {
-                lastUndoRef.current = null;
-                undoFolderChange(res)
-                  .then(() => {
-                    refreshPeople();
-                    refreshMailCounts();
-                  })
-                  .catch(() =>
-                    showToast({ kind: "error", message: "Couldn't undo" }),
-                  );
-              }
-            : null;
-        lastUndoRef.current = runUndo;
         showToast({
           kind: "success",
           message:
             res.rows === 0 && (patch.archived || patch.snoozedUntil)
               ? SENT_ONLY_HINT
               : opts.message(res.rows),
-          action: runUndo
-            ? {
-                label: "Undo",
-                onClick: (dismiss) => {
-                  dismiss();
-                  runUndo();
-                },
-              }
-            : undefined,
+          action: runUndo && res.rows > 0 ? undoButton(runUndo) : undefined,
         });
       })
       .catch(() => {
-        // A failure part-way leaves some rows changed, and an older Undo
-        // no longer matches them: refetch and drop it.
-        lastUndoRef.current = null;
+        // A failure part-way leaves some rows changed: refetch them.
+        lastUndo.drop(runUndo);
         refreshPeople();
         refreshMailCounts();
         showToast({
@@ -1115,6 +1105,7 @@ export default function InboxPage() {
       )
     )
       return;
+    lastUndo.clear();
     setMarkingAll(true);
     try {
       const done = await markFolderRead(folderQuery);
@@ -1132,6 +1123,8 @@ export default function InboxPage() {
       });
     } catch {
       showToast({ kind: "error", message: "Couldn't mark as read" });
+      refreshPeople();
+      refreshMailCounts();
     } finally {
       setMarkingAll(false);
     }
@@ -1151,6 +1144,7 @@ export default function InboxPage() {
       )
     )
       return;
+    lastUndo.clear();
     setBulkBusy(true);
     try {
       const res = await deleteFolderForever(query, deletePerson);
@@ -1525,10 +1519,11 @@ export default function InboxPage() {
       if (target.type === "person") toggleSelected(target.id);
       else toggleSelectedConversation(target.id);
     } else if (k === "z") {
-      if (lastUndoRef.current) {
-        lastUndoRef.current();
-        showToast({ kind: "info", message: "Undone" });
-      } else showToast({ kind: "info", message: "Nothing to undo" });
+      const undone = lastUndo.run();
+      showToast({
+        kind: "info",
+        message: undone ? "Undone" : "Nothing to undo",
+      });
     } else if (targets.length === 0) {
       handled = false;
     } else if (k === "#") {

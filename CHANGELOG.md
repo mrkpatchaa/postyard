@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A sequence with a deleted template is for admins only.** For a member it is missing, like a sequence on another inbox's template: not listed, `404`, and an enrollment shows no name, steps or variables but can be cancelled. An admin sees it and can repair it. See [docs/sequences.md](docs/sequences.md).
+- **A selection is for the rows on the screen.** In the default layout, another page, search, filter or order clears the rows you checked. **Select all N** stays on from page to page, and ends with another search or filter. In the Gmail layout, "Select all" that answers after you changed the selection, or dropped it on a folder, selects nothing.
+
+### Fixed
+
+- **Undo of read and unread changes back only what the action changed.** In the Gmail layout, messages that were read or unread before stay as they were. `POST /api/people/mark-read` and `POST /api/conversations/mark-read` return `emailIds`, the messages that were unread for you and that the call marked read. When a part of the action fails, the rest stays and can be undone.
+- **An Undo button undoes its own action, once.** It no longer matters what you did since. In the default and Gmail layouts, `z` undoes the last action only, and nothing after an action that has no Undo.
+- **Mark as unread is for the newest message of the row.** In the Gmail and Outlook layouts it marks the newest message received in that conversation, in the inbox and folder of the list, however much you sent since. It uses the new `POST /api/mail-state/unread`.
+- **Recipients you typed are kept.** An address added to Cc or To is saved with the draft before you write any text, and a saved draft that loads late does not replace it. This holds in every reply box and in the full composer. A reply whose Cc you emptied comes back with an empty Cc.
+- **A forward keeps its one draft.** Moving a forward to the full window in the Gmail layout goes on with the same draft, to every recipient. When it is sent again after a failure, there or in the conversation, nobody gets it twice.
+- **A message goes out as the person who pressed Send, or not at all.** A reply that comes back opens only for the person who wrote it.
+- **Nothing typed gets lost while a save runs.** The template editor takes no typing until the save is over, and **Write HTML** in a campaign waits for it.
+- **A conversation says when its messages could not be loaded.** In the default layout it shows "Couldn't load these messages." with **Try again**. Another person's page starts empty, and linked addresses can be changed once they are loaded.
+- **A template is changed only as it was read.** `PUT` and `DELETE /api/email-templates/{slug}` answer `409` when the template was changed, deleted or replaced while the request ran.
+- **A sequence step that was accepted is not sent again.** **Retry** and **Cancel** in the outbox answer `409` for it, and its Sent copy stays sent.
+
 ## [1.3.0] - 2026-12-28
 
 ### Upgrading
