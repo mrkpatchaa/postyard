@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-31
+
+### Upgrading
+
+- `npx postyard@latest upgrade` deploys it. There is no new migration. If you deploy from a clone, run `yarn install` first.
+
 ### Changed
 
 - **A sequence with a deleted template is for admins only.** For a member it is missing, like a sequence on another inbox's template: not listed, `404`, and an enrollment shows no name, steps or variables but can be cancelled. An admin sees it and can repair it. See [docs/sequences.md](docs/sequences.md).
@@ -1080,7 +1086,8 @@ and admin tooling all changed; the data model is unchanged.
 - Demo deploy mode (`deploy:demo`) for DB-only demo instances.
 - Project scaffolding: Vite build, Vitest tests, Prettier, Husky + lint-staged, TypeScript strict mode.
 
-[Unreleased]: https://github.com/mrkpatchaa/postyard/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/mrkpatchaa/postyard/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/mrkpatchaa/postyard/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/mrkpatchaa/postyard/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/mrkpatchaa/postyard/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/mrkpatchaa/postyard/compare/v1.0.0...v1.1.0
