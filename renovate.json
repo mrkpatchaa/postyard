@@ -15,9 +15,8 @@
     "schedule": ["before 6am on the first day of the month"]
   },
   "vulnerabilityAlerts": {
-    "labels": ["dependencies", "patch", "security"],
-    "schedule": ["at any time"],
-    "minimumReleaseAge": null
+    "description": "Dependabot makes the security updates, in one grouped PR (.github/dependabot.yml).",
+    "enabled": false
   },
   "packageRules": [
     {
