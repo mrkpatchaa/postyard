@@ -1,0 +1,14 @@
+# Security updates only, all in one pull request. Renovate makes the routine updates (renovate.json), so version
+# updates are off here (limit 0). The pr-labels workflow needs exactly one of major, minor and patch.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    labels: [dependencies, patch]
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ["*"]
